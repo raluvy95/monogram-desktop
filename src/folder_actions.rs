@@ -121,6 +121,38 @@ impl Ui {
         self.notice(&format!("Added to \u{201c}{folder}\u{201d}"));
         true
     }
+    /// Creates the group "<chat title> group" and puts the conversation in it.
+    pub fn add_chat_to_new_folder(self: &Rc<Self>, chat_id: &str) -> Option<String> {
+        let snapshot = self.folder_snapshot();
+        let result = {
+            let mut state = self.state.borrow_mut();
+            let Some(title) = state.chats.iter().find(|c| c.id == chat_id).map(|c| c.display_name().to_owned()) else {
+                drop(state);
+                self.notice("Conversation not found");
+                return None;
+            };
+            let wanted = state.new_group_name_for(&title);
+            state
+                .add_folder(&wanted)
+                .and_then(|name| state.add_chat_to_folder(&name, chat_id).map(|()| name))
+        };
+        let name = match result {
+            Ok(name) => name,
+            Err(message) => {
+                self.folder_restore(snapshot);
+                self.notice(&message);
+                return None;
+            }
+        };
+        if !self.persist() {
+            self.folder_restore(snapshot);
+            return None;
+        }
+        self.rebuild_folders();
+        self.refresh_chats(None);
+        self.notice(&format!("Added to new group \u{201c}{name}\u{201d}"));
+        Some(name)
+    }
     pub fn begin_folder_rename(self: &Rc<Self>, name: &str) {
         let weak = Rc::downgrade(self);
         let name = name.to_owned();
@@ -582,7 +614,8 @@ mod tests {
         let (items, submenus) = ui.chat_menu(&chat);
         assert_eq!(items.len(), 5);
         assert_eq!(items[0], ("Open".to_string(), "chat-open:menu-chat".to_string()));
-        assert!(submenus.iter().all(|(title, _)| title != "Add to Group"));
+        assert_eq!(submenus[0].1.len(), 1, "only Add to new group without any group");
+        assert_eq!(submenus[0].1[0].1, "chat-newgroup:menu-chat");
         let first = ui.create_folder().unwrap();
         let second = ui.create_folder().unwrap();
         let (items, submenus) = ui.chat_menu(&chat);
@@ -592,17 +625,18 @@ mod tests {
         assert_eq!(
             submenus[0].1,
             vec![
-                (first.clone(), format!("chat-addgroup:menu-chat\u{1f}{first}")),
-                (second.clone(), format!("chat-addgroup:menu-chat\u{1f}{second}")),
+                (first.clone(), format!("chat-addgroup:menu-chat\u{1f}{first}"), String::new()),
+                (second.clone(), format!("chat-addgroup:menu-chat\u{1f}{second}"), String::new()),
+                ("Add to new group".to_string(), "chat-newgroup:menu-chat".to_string(), "list-add-symbolic".to_string()),
             ]
         );
         assert!(ui.add_chat_to_folder(&first, "menu-chat"));
         let (_, submenus) = ui.chat_menu(&chat);
-        assert_eq!(submenus[0].1.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), [second.as_str()]);
+        assert_eq!(submenus[0].1.iter().map(|(n, _, _)| n.as_str()).collect::<Vec<_>>(), [second.as_str(), "Add to new group"]);
         // A group whose type rules already show the chat is not offered.
         assert!(ui.update_folder(&second, |f| f.regex = "^menu".into()));
         let (_, submenus) = ui.chat_menu(&chat);
-        assert!(submenus.is_empty());
+        assert_eq!(submenus[0].1.len(), 1, "only Add to new group is left");
     }
 
     #[test]
@@ -651,7 +685,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(groups, vec![first.clone(), second.clone()]);
+        assert_eq!(groups, vec![first.clone(), second.clone(), "Add to new group".to_string()]);
         let key = submenus[0].1[0].1.clone();
         menu.activate_action("context.activate", Some(&key.to_variant())).unwrap();
         settle();

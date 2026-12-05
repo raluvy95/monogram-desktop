@@ -14,7 +14,8 @@ pub struct MenuSpec {
     /// (title, key): a plain entry; `key` is handed to the activate callback.
     pub items: Vec<(String, String)>,
     /// (title, entries): a native submenu after the plain entries; an empty one is skipped.
-    pub submenus: Vec<(String, Vec<(String, String)>)>,
+    /// An entry is (title, key, icon name); an empty icon name means no icon.
+    pub submenus: Vec<(String, Vec<(String, String, String)>)>,
 }
 
 impl MenuSpec {
@@ -22,7 +23,7 @@ impl MenuSpec {
         Self { items, submenus: Vec::new() }
     }
 
-    pub fn with_submenu(mut self, title: &str, entries: Vec<(String, String)>) -> Self {
+    pub fn with_submenu(mut self, title: &str, entries: Vec<(String, String, String)>) -> Self {
         self.submenus.push((title.to_owned(), entries));
         self
     }
@@ -165,14 +166,14 @@ mod tests {
         assert!(!MenuSpec::new(vec![pair("Open", "open")]).is_empty());
         assert!(MenuSpec::new(vec![]).with_submenu("More", vec![]).is_empty());
         assert!(!MenuSpec::new(vec![])
-            .with_submenu("More", vec![pair("Pin", "pin")])
+            .with_submenu("More", vec![("Pin".into(), "pin".into(), String::new())])
             .is_empty());
     }
 
     #[test]
     fn with_submenu_appends_in_order() {
         let spec = MenuSpec::new(vec![pair("Open", "open")])
-            .with_submenu("A", vec![pair("One", "1")])
+            .with_submenu("A", vec![("One".into(), "1".into(), String::new())])
             .with_submenu("B", vec![]);
         assert_eq!(spec.items, vec![pair("Open", "open")]);
         assert_eq!(spec.submenus.len(), 2);
@@ -333,7 +334,7 @@ mod gtk_tests {
         attach_simple(
             &button,
             MenuSpec::new(vec![pair("Open", "open")])
-                .with_submenu("Move to", vec![pair("Work", "work")])
+                .with_submenu("Move to", vec![("Work".into(), "work".into(), String::new())])
                 .with_submenu("Empty", vec![]),
         );
         let widget = button.upcast_ref::<gtk::Widget>();

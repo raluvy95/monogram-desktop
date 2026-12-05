@@ -1297,9 +1297,19 @@ pub(crate) fn context_menu(items:&[(String,String)], activate:impl Fn(&str)+'sta
     context_menu_with(items,&[],activate)
 }
 
+/// Adds the `destructive-item` class to the menu buttons labelled with one of `titles`.
+fn mark_destructive(widget:&gtk::Widget, titles:&[String]) {
+    if widget.css_name()=="modelbutton" && widget.find_property("text").is_some() {
+        let text=widget.property::<Option<String>>("text").unwrap_or_default();
+        if titles.contains(&text) {widget.add_css_class("destructive-item");}
+    }
+    let mut child=widget.first_child();
+    while let Some(w)=child {mark_destructive(&w,titles);child=w.next_sibling();}
+}
+
 /// Like `context_menu`, with native GMenu submenus (Nautilus "Open With" pattern) after the flat
 /// items. Submenu entries use the same `context.activate` action; empty submenus are skipped.
-pub(crate) fn context_menu_with(items:&[(String,String)], submenus:&[(String,Vec<(String,String)>)], activate:impl Fn(&str)+'static)->gtk::PopoverMenu {
+pub(crate) fn context_menu_with(items:&[(String,String)], submenus:&[(String,Vec<(String,String,String)>)], activate:impl Fn(&str)+'static)->gtk::PopoverMenu {
     fn entry(title:&str,key:&str)->gio::MenuItem {
         let item=gio::MenuItem::new(Some(title),None);
         item.set_action_and_target_value(Some("context.activate"),Some(&key.to_variant()));
@@ -1310,11 +1320,20 @@ pub(crate) fn context_menu_with(items:&[(String,String)], submenus:&[(String,Vec
     for (title,entries) in submenus {
         if entries.is_empty() {continue;}
         let sub=gio::Menu::new();
-        for (title,key) in entries {sub.append_item(&entry(title,key));}
+        for (title,key,icon) in entries {
+            let item=entry(title,key);
+            if !icon.is_empty() {item.set_icon(&gio::ThemedIcon::new(icon));}
+            sub.append_item(&item);
+        }
         model.append_submenu(Some(title),&sub);
     }
     let popup=gtk::PopoverMenu::from_model(Some(&model));
     popup.set_has_arrow(false);popup.set_halign(gtk::Align::Start);popup.set_width_request(200);
+    // GMenu has no per-item style, so mark destructive entries once the buttons exist.
+    let destructive:Vec<String>=items.iter().filter(|(_,key)|key.starts_with("folder-delete:")).map(|(title,_)|title.clone()).collect();
+    if !destructive.is_empty() {
+        popup.connect_map(move|popup|mark_destructive(popup.upcast_ref(),&destructive));
+    }
     let group=gio::SimpleActionGroup::new();
     let action=gio::SimpleAction::new("activate",Some(glib::VariantTy::STRING));
     let weak=popup.downgrade();
@@ -1409,7 +1428,7 @@ mod submenu_tests {
         let popup=context_menu_with(
             &[("Open".into(),"open".into())],
             &[
-                ("Add to Group".into(),vec![("Work".into(),"w".into()),("Family".into(),"f".into())]),
+                ("Add to Group".into(),vec![("Work".into(),"w".into(),String::new()),("Family".into(),"f".into(),"starred-symbolic".into())]),
                 ("Empty".into(),vec![]),
             ],
             |_|{},
@@ -1432,13 +1451,31 @@ mod submenu_tests {
         let got=Rc::new(RefCell::new(Vec::<String>::new()));let sink=got.clone();
         let popup=context_menu_with(
             &[("Open".into(),"open".into())],
-            &[("Add to Group".into(),vec![("Work".into(),"w".into()),("Family".into(),"f".into())])],
+            &[("Add to Group".into(),vec![("Work".into(),"w".into(),String::new()),("Family".into(),"f".into(),"starred-symbolic".into())])],
             move|key|sink.borrow_mut().push(key.to_owned()),
         );
         let window=anchored(&popup);
         assert!(got.borrow().is_empty());
         popup.activate_action("context.activate",Some(&"f".to_variant())).unwrap();
         assert_eq!(got.borrow().as_slice(),["f".to_owned()]);
+        window.destroy();
+    }
+
+    #[test]
+    #[ignore = "requires a private GTK display and D-Bus"]
+    fn only_the_delete_entry_is_marked_destructive() {
+        adw::init().unwrap();
+        let popup=context_menu(&[("Rename".into(),"folder-rename:x".into()),("Delete folder…".into(),"folder-delete:x".into())],|_|{});
+        let window=anchored(&popup);
+        mark_destructive(popup.upcast_ref(),&["Delete folder…".to_owned()]);
+        fn marked(widget:&gtk::Widget,out:&mut Vec<String>) {
+            if widget.has_css_class("destructive-item") {out.push(widget.property::<Option<String>>("text").unwrap_or_default());}
+            let mut child=widget.first_child();
+            while let Some(w)=child {marked(&w,out);child=w.next_sibling();}
+        }
+        let mut found=Vec::new();
+        marked(popup.upcast_ref(),&mut found);
+        assert_eq!(found,["Delete folder…"]);
         window.destroy();
     }
 

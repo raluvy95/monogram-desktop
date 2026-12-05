@@ -695,6 +695,18 @@ impl State {
             .find(|candidate| !self.folder_name_taken(candidate))
             .expect("unbounded counter always finds a free name")
     }
+    /// Name for a group created from a conversation: "<title> group", made unique and short
+    /// enough to be a valid group name.
+    pub fn new_group_name_for(&self, title: &str) -> String {
+        const SUFFIX: &str = " group";
+        let clean: String = title.chars().filter(|c| !c.is_control()).collect();
+        let clean = clean.trim();
+        let room = FOLDER_NAME_MAX_CHARS - SUFFIX.chars().count() - 3; // 3: room for " 99" when taken
+        let clean: String = clean.chars().take(room).collect();
+        let clean = clean.trim_end();
+        let base = if clean.is_empty() { "New group".to_string() } else { format!("{clean}{SUFFIX}") };
+        self.unique_folder_name(&base)
+    }
     pub fn add_folder(&mut self, name: &str) -> Result<String, String> {
         let name = validate_folder_name(name)?;
         if self.folder_name_taken(&name) {
@@ -896,6 +908,19 @@ mod tests {
         assert!(f.regex.is_empty());
         assert!(f.types.contains("groups"));
     }
+    #[test]
+    fn new_group_name_uses_the_title_and_stays_valid() {
+        let mut state = folder_state(&["All"]);
+        assert_eq!(state.new_group_name_for("Alice"), "Alice group");
+        state.add_folder("Alice group").unwrap();
+        assert_eq!(state.new_group_name_for("Alice"), "Alice group 2");
+        assert_eq!(state.new_group_name_for("  \n "), "New group");
+        let long = state.new_group_name_for(&"x".repeat(200));
+        assert!(long.chars().count() <= FOLDER_NAME_MAX_CHARS);
+        assert!(long.ends_with(" group"));
+        assert!(validate_folder_name(&long).is_ok());
+    }
+
     #[test]
     fn unique_folder_name_skips_taken_names() {
         let s = folder_state(&["All"]);

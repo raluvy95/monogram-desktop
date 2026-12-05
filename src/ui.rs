@@ -1285,8 +1285,9 @@ impl Ui {
         if let Some(direction)=changed {self.refresh_chats(Some(direction));self.persist();}
     }
     /// Chat-row context menu: the flat items plus an "Add to Group" submenu listing the custom
-    /// groups the conversation is not shown in (omitted when there are none).
-    pub(crate) fn chat_menu(&self, chat: &Chat) -> (Vec<(String, String)>, Vec<(String, Vec<(String, String)>)>) {
+    /// groups the conversation is not shown in, each with its icon when one is set, then an
+    /// "Add to new group" entry (so the submenu is never empty).
+    pub(crate) fn chat_menu(&self, chat: &Chat) -> (Vec<(String, String)>, Vec<(String, Vec<(String, String, String)>)>) {
         let actions = vec![
             ("Open".into(), format!("chat-open:{}", chat.id)),
             (
@@ -1321,18 +1322,18 @@ impl Ui {
                 format!("chat-mute:{}", chat.id),
             ),
         ];
-        let groups: Vec<(String, String)> = self
-            .state
-            .borrow()
+        let state = self.state.borrow();
+        let mut groups: Vec<(String, String, String)> = state
             .addable_folders(&chat.id)
             .into_iter()
             .map(|group| {
                 let key = format!("chat-addgroup:{}\u{1f}{}", chat.id, group);
-                (group, key)
+                let icon = state.folders.get(&group).map(|f| f.icon_name.clone()).unwrap_or_default();
+                (group, key, icon)
             })
             .collect();
-        let submenus = if groups.is_empty() { vec![] } else { vec![("Add to Group".to_string(), groups)] };
-        (actions, submenus)
+        groups.push(("Add to new group".into(), format!("chat-newgroup:{}", chat.id), "list-add-symbolic".into()));
+        (actions, vec![("Add to Group".to_string(), groups)])
     }
     pub fn refresh_chats(self: &Rc<Self>, direction: Option<bool>) {
         let list = gtk::ListBox::new();

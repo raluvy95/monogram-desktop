@@ -553,7 +553,7 @@ impl Ui {
         self: &Rc<Self>,
         widget: &impl IsA<gtk::Widget>,
         items: Vec<(String, String)>,
-        submenus: Vec<(String, Vec<(String, String)>)>,
+        submenus: Vec<(String, Vec<(String, String, String)>)>,
     ) {
         let weak = Rc::downgrade(self);
         crate::context_menu::attach(
@@ -572,7 +572,7 @@ impl Ui {
     /// Pops a context menu up on `parent`. Choosing an item may rebuild the very widget the menu
     /// hangs on (a new folder rebuilds the whole tab bar), so the menu lets go of it as soon as
     /// it is destroyed; see `widgets::attach_popover`.
-    pub(crate) fn open_context_menu(self: &Rc<Self>, parent: &gtk::Widget, items: &[(String, String)], submenus: &[(String, Vec<(String, String)>)], x: f64, y: f64) -> gtk::PopoverMenu {
+    pub(crate) fn open_context_menu(self: &Rc<Self>, parent: &gtk::Widget, items: &[(String, String)], submenus: &[(String, Vec<(String, String, String)>)], x: f64, y: f64) -> gtk::PopoverMenu {
         let weak = Rc::downgrade(self);
         let spec = crate::context_menu::MenuSpec { items: items.to_vec(), submenus: submenus.to_vec() };
         crate::context_menu::open(
@@ -649,6 +649,9 @@ impl Ui {
                 }
             }
             "chat-open" => self.select_chat(id),
+            "chat-newgroup" => {
+                self.add_chat_to_new_folder(id);
+            }
             "chat-addgroup" => {
                 if let Some((chat_id, folder)) = id.split_once('\u{1f}') {
                     self.add_chat_to_folder(folder, chat_id);

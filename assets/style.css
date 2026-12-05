@@ -341,3 +341,5 @@
   outline-offset: -6px;
   background-color: alpha(@accent_bg_color, 0.08);
 }
+
+modelbutton.destructive-item { color: @destructive_color; }
