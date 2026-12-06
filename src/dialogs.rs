@@ -1663,6 +1663,21 @@ impl Ui {
             });
             privacy.add(&row)
         }
+        let clean_links = adw::SwitchRow::builder()
+            .title("Clean pasted links")
+            .subtitle("Remove tracking parameters such as utm_source and fbclid when you paste a link")
+            .active(self.store.pref(crate::link_cleaner::PREFERENCE, "true") == "true")
+            .build();
+        let weak = Rc::downgrade(self);
+        clean_links.connect_active_notify(move |row| {
+            if let Some(ui) = weak.upgrade() {
+                let _ = ui.store.set_pref(
+                    crate::link_cleaner::PREFERENCE,
+                    if row.is_active() { "true" } else { "false" },
+                );
+            }
+        });
+        privacy.add(&clean_links);
         if !owner.is_empty() {
             let read = adw::SwitchRow::builder()
                 .title("Send read receipts")

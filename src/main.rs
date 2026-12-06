@@ -10,6 +10,7 @@ mod avatar_ui;
 mod blocking;
 mod blocking_ui;
 mod clipboard_upload;
+mod link_cleaner;
 mod drop_files;
 mod chat_groups_ui;
 mod chat_states;
