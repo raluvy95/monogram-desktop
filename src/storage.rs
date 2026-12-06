@@ -225,7 +225,32 @@ impl Store {
         }
         tx.commit()
     }
+    /// Saves a queued row. Another connection (a history sync, a snapshot write) can hold the write
+    /// lock for longer than the 250 ms busy timeout; that is not a failure to save, so retry a
+    /// couple of times before reporting it. Any other error is returned at once.
     pub(crate) fn save_outbox_row(
+        &self,
+        account: &str,
+        peer: &str,
+        message: &Message,
+    ) -> rusqlite::Result<()> {
+        let mut attempt = 0;
+        loop {
+            match self.save_outbox_row_once(account, peer, message) {
+                Err(rusqlite::Error::SqliteFailure(error, _))
+                    if attempt < 2
+                        && matches!(
+                            error.code,
+                            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                        ) =>
+                {
+                    attempt += 1;
+                }
+                result => return result,
+            }
+        }
+    }
+    fn save_outbox_row_once(
         &self,
         account: &str,
         peer: &str,
