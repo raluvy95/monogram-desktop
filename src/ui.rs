@@ -50,6 +50,8 @@ pub struct Ui {
     pub folder_bar: FolderBar,
     pub chat_stack: gtk::Stack,
     pub stories: gtk::Box,
+    /// Avatars of whoever has a story, shown in the sidebar title once the story strip scrolls away.
+    pub story_peek: gtk::Box,
     pub sidebar_titles: gtk::Stack,
     pub sidebar_scroll: gtk::ScrolledWindow,
     pub story_reveal: RefCell<Option<adw::TimedAnimation>>,
@@ -346,6 +348,7 @@ impl Ui {
                 .hhomogeneous(true)
                 .build(),
             stories: bx(false, 8),
+            story_peek: bx(false, 2),
             sidebar_titles: gtk::Stack::builder()
                 .transition_type(gtk::StackTransitionType::Crossfade)
                 .transition_duration(150)
@@ -1098,17 +1101,7 @@ impl Ui {
             .add_named(&label("Monogram", "heading"), Some("title"));
         let mini = gtk::Button::builder().tooltip_text("Show stories").build();
         mini.add_css_class("flat");
-        let people = bx(false, 2);
-        for name in ["Mira", "Sam", "Alex"] {
-            people.append(&avatar(
-                &Chat {
-                    name: name.into(),
-                    ..Default::default()
-                },
-                22,
-            ));
-        }
-        mini.set_child(Some(&people));
+        mini.set_child(Some(&self.story_peek));
         self.weak_button(&mini, |ui| ui.show_stories());
         self.sidebar_titles.add_named(&mini, Some("stories"));
         let weak = Rc::downgrade(self);
@@ -1117,7 +1110,7 @@ impl Ui {
             .connect_value_changed(move |a| {
                 if let Some(ui) = weak.upgrade() {
                     ui.sidebar_titles.set_visible_child_name(
-                        if ui.stories.is_visible() && a.value() >= 80. {
+                        if ui.stories.is_visible() && a.value() >= 80. && ui.story_peek.first_child().is_some() {
                             "stories"
                         } else {
                             "title"

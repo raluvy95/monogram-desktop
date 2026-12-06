@@ -402,6 +402,8 @@ impl Ui {
     }
     pub fn refresh_stories(self: &Rc<Self>) {
         clear(&self.stories);
+        clear(&self.story_peek);
+        let mut peek: Vec<(Chat, bool)> = Vec::new();
         let account=self.state.borrow().account.clone();
         let key=|story:&Story|if story.jid.is_empty(){story.owner.clone()}else{story.jid.clone()};
         let mut owners = vec![if account.is_empty(){"You".to_string()}else{account.clone()}];
@@ -437,6 +439,9 @@ impl Ui {
             };
             let icon = crate::components::StoryAvatar::new(&self.chat_avatar(&who, 44));
             icon.set_unseen(stories.iter().any(|s| !s.seen));
+            if !stories.is_empty() {
+                peek.push((who.clone(), stories.iter().any(|s| !s.seen)));
+            }
             if owner == "You" {
                 icon.set_add_badge(true);
                 self.context_actions(&b, vec![("Add Story…".into(), "story-new".into()),("Story History".into(),"story-history".into())]);
@@ -464,6 +469,14 @@ impl Ui {
                 }
             });
             self.stories.append(&content)
+        }
+        // Unseen stories first; the sort is stable, so the strip's own order is kept otherwise.
+        peek.sort_by_key(|(_, unseen)| !unseen);
+        for (who, _) in peek.into_iter().take(3) {
+            self.story_peek.append(&self.chat_avatar(&who, 22));
+        }
+        if self.story_peek.first_child().is_none() {
+            self.sidebar_titles.set_visible_child_name("title");
         }
     }
     pub fn show_stories(&self) {
