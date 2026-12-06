@@ -99,6 +99,14 @@ pub fn catalog_entry(value: &str) -> Option<&'static EmojiEntry> {
     lookup.get(&key).and_then(|position| index().get(*position))
 }
 
+/// Orders `(match tier, catalog index)` pairs. Usage comes first: the emoji the user has used most
+/// leads, even over an exact name (`rank` is its position in their usage list, smaller is more
+/// used, `usize::MAX` if never used). Emoji with the same usage keep the usual order: exact name,
+/// prefix, then catalog order.
+fn order_matches(matches: &mut [(u8, usize)], rank: impl Fn(usize) -> usize) {
+    matches.sort_by_cached_key(|&(tier, index)| (rank(index), tier, index));
+}
+
 pub fn search(query: &str) -> Vec<EmojiEntry> {
     let query = normalized(query);
     let words: Vec<_> = query.split_whitespace().collect();
@@ -204,6 +212,8 @@ pub struct Completion {
     matches: RefCell<Vec<Suggestion>>,
     selected: Cell<usize>,
     mentions: Option<Box<dyn Fn() -> Vec<String>>>,
+    /// Present in a chat: ranks suggestions by use and counts an accepted emoji as a use.
+    ui: Option<std::rc::Weak<crate::ui::Ui>>,
 }
 impl Completion {
     fn current_token(&self, view: &gtk::TextView) -> Option<Token> {
@@ -270,7 +280,17 @@ impl Completion {
                 Some((score, index))
             })
             .collect();
-        matches.sort_by_key(|&(score, index)| (score, index));
+        // Most used first, using the device-wide usage list the picker also keeps.
+        let used: std::collections::HashMap<String, usize> = self
+            .ui
+            .as_ref()
+            .and_then(|ui| ui.upgrade())
+            .and_then(|ui| ui.store.emoji_preferences().ok())
+            .map(|prefs| prefs.recent.into_iter().enumerate().map(|(rank, emoji)| (emoji, rank)).collect())
+            .unwrap_or_default();
+        order_matches(&mut matches, |index| {
+            used.get(&canonical(&data[index].text)).copied().unwrap_or(usize::MAX)
+        });
         matches.truncate(6);
         matches.into_iter().map(|(_, index)| Suggestion::Emoji(index)).collect()
         };
@@ -348,6 +368,18 @@ impl Completion {
         let text = match suggestion {
             Suggestion::Emoji(index) => {
                 let Some(emoji) = EMOJI.get().and_then(|data| data.get(index)) else { return; };
+                if let Some(ui) = self.ui.as_ref().and_then(|ui| ui.upgrade()) {
+                    let used = emoji.text.clone();
+                    glib::spawn_future_local(async move {
+                        let saved = ui
+                            .store
+                            .write_snapshot(move |store| store.record_emoji_recent(&used))
+                            .await;
+                        if saved.is_ok() {
+                            crate::emoji_picker_ui::mark_recent_stale(&ui);
+                        }
+                    });
+                }
                 emoji.text.clone()
             }
             Suggestion::Mention(nick) => {
@@ -407,12 +439,12 @@ impl Completion {
 }
 
 pub fn attach(view: &gtk::TextView) -> Rc<Completion> {
-    attach_with_mentions(view, None)
+    attach_with_mentions(view, None, None)
 }
 
 pub fn attach_for_chat(view: &gtk::TextView, ui: &Rc<crate::ui::Ui>) -> Rc<Completion> {
     let weak = Rc::downgrade(ui);
-    attach_with_mentions(view, Some(Box::new(move || {
+    attach_with_mentions(view, Some(Box::new({ let weak = weak.clone(); move || {
         let Some(ui) = weak.upgrade() else { return Vec::new(); };
         let state = ui.state.borrow();
         let chat = state.current();
@@ -421,10 +453,14 @@ pub fn attach_for_chat(view: &gtk::TextView, ui: &Rc<crate::ui::Ui>) -> Rc<Compl
             .filter(|member| !member.own && !member.nick.is_empty() && member.nick.chars().count() <= 128
                 && crate::text_safety::visible(&member.nick, 128) == member.nick)
             .map(|member| member.nick.clone()).collect()
-    })))
+    }})), Some(weak))
 }
 
-fn attach_with_mentions(view: &gtk::TextView, mentions: Option<Box<dyn Fn() -> Vec<String>>>) -> Rc<Completion> {
+fn attach_with_mentions(
+    view: &gtk::TextView,
+    mentions: Option<Box<dyn Fn() -> Vec<String>>>,
+    ui: Option<std::rc::Weak<crate::ui::Ui>>,
+) -> Rc<Completion> {
     view.set_input_hints(view.input_hints() | gtk::InputHints::EMOJI);
     let list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::Single)
@@ -447,6 +483,7 @@ fn attach_with_mentions(view: &gtk::TextView, mentions: Option<Box<dyn Fn() -> V
         matches: RefCell::new(Vec::new()),
         selected: Cell::new(0),
         mentions,
+        ui,
     });
     let state = completion.clone();
     view.buffer().connect_changed(move |_| state.update());
@@ -539,6 +576,19 @@ pub(crate) fn only_emojis(body: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn most_used_first_even_over_an_exact_name() {
+        // (tier, index): index 7 is an exact name, 2 and 5 and 9 are prefix matches.
+        let mut matches = vec![(1, 2), (0, 7), (1, 5), (2, 9)];
+        // The user has used 9 most, then 5; 2 and 7 never.
+        let rank = |index: usize| match index { 9 => 0, 5 => 1, _ => usize::MAX };
+        super::order_matches(&mut matches, rank);
+        assert_eq!(matches, [(2, 9), (1, 5), (0, 7), (1, 2)]);
+        // Nothing used: exact name, prefix, then catalog order.
+        super::order_matches(&mut matches, |_| usize::MAX);
+        assert_eq!(matches, [(0, 7), (1, 2), (1, 5), (2, 9)]);
+    }
+
     #[test]
     fn stable_ids_ignore_emoji_presentation_and_keep_sequences_distinct() {
         assert_eq!(super::emoji_id("☠"), "u:2620");
