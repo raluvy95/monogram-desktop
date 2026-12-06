@@ -212,6 +212,10 @@ struct EmojiSurface {
     /// created on every message right-click, and rebuilding every category there made the
     /// context menu appear late.
     lazy: Cell<bool>,
+    /// Only the Recent list is out of date (an emoji was just used). Rebuilding the whole catalog
+    /// on every click froze the picker for about a second and reset its scroll position, so it is
+    /// rebuilt the next time the picker is shown instead.
+    stale: Cell<bool>,
     batched: bool,
     refresh_revision: Cell<u64>,
     ui: Weak<Ui>,
@@ -334,6 +338,7 @@ impl EmojiSurface {
             root.append(&favorite_preview);
             Self {
                 lazy: Cell::new(lazy),
+                stale: Cell::new(false),
                 batched: height.is_none(),
                 refresh_revision: Cell::new(0),
                 ui: Rc::downgrade(ui),
@@ -385,6 +390,14 @@ impl EmojiSurface {
         if !lazy {
             surface.refresh();
         }
+        let weak = Rc::downgrade(&surface);
+        surface.root.connect_map(move |_| {
+            if let Some(surface) = weak.upgrade() {
+                if surface.stale.replace(false) && !surface.lazy.get() {
+                    surface.refresh();
+                }
+            }
+        });
         surface
     }
 
@@ -502,6 +515,7 @@ impl EmojiSurface {
     }
 
     fn refresh(self: &Rc<Self>) {
+        self.stale.set(false);
         let revision = self.refresh_revision.get().wrapping_add(1);
         self.refresh_revision.set(revision);
         if let Some(page) = self.custom_page.borrow().as_ref().cloned() {
@@ -695,7 +709,7 @@ impl EmojiSurface {
                         .await
                         .is_ok()
                     {
-                        refresh_emoji_surfaces(&ui);
+                        mark_recent_stale(&ui);
                     }
                 }
             });
@@ -1048,8 +1062,15 @@ fn emoji_factory(surface: &Weak<EmojiSurface>) -> gtk::SignalListItemFactory {
     factory
 }
 
-pub(crate) fn refresh_emoji_surfaces(ui: &Rc<Ui>) {
-    let surfaces = EMOJI_SURFACES.with(|registry| {
+/// An emoji was used: its Recent list is out of date. Cheap; each picker rebuilds when next shown.
+pub(crate) fn mark_recent_stale(ui: &Rc<Ui>) {
+    for surface in live_surfaces(ui) {
+        surface.stale.set(true);
+    }
+}
+
+fn live_surfaces(ui: &Rc<Ui>) -> Vec<Rc<EmojiSurface>> {
+    EMOJI_SURFACES.with(|registry| {
         let mut registry = registry.borrow_mut();
         registry
             .retain(|(owner, surface)| owner.upgrade().is_some() && surface.upgrade().is_some());
@@ -1062,8 +1083,11 @@ pub(crate) fn refresh_emoji_surfaces(ui: &Rc<Ui>) {
                     .and_then(|_| surface.upgrade())
             })
             .collect::<Vec<_>>()
-    });
-    for surface in surfaces {
+    })
+}
+
+pub(crate) fn refresh_emoji_surfaces(ui: &Rc<Ui>) {
+    for surface in live_surfaces(ui) {
         surface.refresh();
     }
 }
