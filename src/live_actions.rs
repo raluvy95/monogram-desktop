@@ -17,8 +17,10 @@ impl Ui {
     ) -> bool {
         let state = self.state.borrow();
         let selected = self.sending_mode(state.current());
-        !state.current().group
-            && (current.mode() == crate::encryption_policy::Mode::Legacy
+        // Direct chats and group rooms alike: Legacy OMEMO has no protected reactions, so a
+        // reaction there is a public XEP-0444 reaction, sent only after this conversation's
+        // explicit consent.
+        (current.mode() == crate::encryption_policy::Mode::Legacy
                 || selected == Some(crate::encryption_policy::Mode::Legacy))
             && !matches!(base.mode(), crate::encryption_policy::Mode::Omemo2 | crate::encryption_policy::Mode::Pq)
             && !matches!(selected, Some(crate::encryption_policy::Mode::Omemo2 | crate::encryption_policy::Mode::Pq))
@@ -170,16 +172,18 @@ impl Ui {
         let legacy = !protected_original && (current.mode() == crate::encryption_policy::Mode::Legacy
             || self.sending_mode(self.state.borrow().current())
                 == Some(crate::encryption_policy::Mode::Legacy));
-        if legacy && kind != "correct" && self.state.borrow().current().group {
+        // Legacy reactions carry public XEP-0444 metadata, as on mobile.
+        let public_reaction =
+            kind == "react" && self.public_legacy_reaction(&owner, &peer, id, &base, &current);
+        // A Legacy room has no protected reactions or deletions. A reaction may still go out as a
+        // public one (below, after consent); everything else is refused.
+        if legacy && kind != "correct" && self.state.borrow().current().group && !public_reaction {
             self.notice("Legacy OMEMO does not support protected message actions here");
             return false;
         }
         let protected_reaction = kind == "react" && self.store.action_protected(&owner, &peer, id);
         let encrypted =
             current.encrypted || self.state.borrow().current().encryption || protected_reaction;
-        // Legacy reactions carry public XEP-0444 metadata, as on mobile.
-        let public_reaction =
-            kind == "react" && self.public_legacy_reaction(&owner, &peer, id, &base, &current);
         if public_reaction
             && self
                 .store

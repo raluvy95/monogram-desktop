@@ -33,7 +33,10 @@ that author's room messages. Replaying the structured control removes cached
 fallback rows and scrubs the original text/media; matching ordinary fallback text
 alone never deletes anything. Legacy controls cannot retract Classic/PQ originals.
 Legacy reactions use public XEP-0444 metadata after explicit per-chat consent,
-matching mobile. Other rich actions remain unavailable. Direct live, own-device carbons and MAM ciphertext route
+matching mobile, in direct chats and in group rooms that use Legacy OMEMO alike.
+Deleting a message in such a room stays refused ("Legacy OMEMO does not support
+protected message actions here"), because an unprotected retraction cannot be relied
+on to reach everyone. Other rich actions remain unavailable. Direct live, own-device carbons and MAM ciphertext route
 according to the received namespace. Incoming ratchets, decoded bodies and key
 transport acknowledgements are committed to a separate authenticated journal
 before visible history is accepted. Missing or untrusted device keys can leave

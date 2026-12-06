@@ -282,13 +282,22 @@ pub fn room_reply_address(message: &Message, room: &str) -> String {
         .map(|jid| jid.to_string()).unwrap_or_default()
 }
 pub fn reaction_reference(message: &Message) -> Option<String> {
+    // XEP-0444: in a group chat a reaction points at the id the room assigned (its stanza-id),
+    // which is the only one every occupant can resolve. Direct chats never carry that alias.
     message
         .aliases
         .iter()
         .find_map(|v| {
-            v.strip_prefix("origin:")
+            v.strip_prefix("room-archive:")
                 .filter(|v| valid_id(v))
                 .map(str::to_string)
+        })
+        .or_else(|| {
+            message.aliases.iter().find_map(|v| {
+                v.strip_prefix("origin:")
+                    .filter(|v| valid_id(v))
+                    .map(str::to_string)
+            })
         })
         .or_else(|| original_wire(message))
 }
@@ -314,6 +323,19 @@ fn match_reaction(message: &Message, target: &str) -> bool {
             .aliases
             .iter()
             .any(|v| v.strip_prefix("origin:") == Some(target))
+        // Only room messages carry this alias, so it cannot match in a direct chat.
+        || message
+            .aliases
+            .iter()
+            .any(|v| v.strip_prefix("room-archive:") == Some(target))
+}
+/// Who a reaction set belongs to. Our own reactions are one set per message; in a room every
+/// other occupant has a set of their own, instead of sharing (and overwriting) a single "peer" set.
+fn reactor(event: &Message) -> String {
+    match &event.legacy_room_sender {
+        Some(sender) if !event.own => sender.author.clone(),
+        _ => String::new(),
+    }
 }
 #[derive(Clone, Debug)]
 pub struct Event {
@@ -456,7 +478,7 @@ pub fn project(
         value.retracted = true;
     }
     let mut vote_latest: BTreeMap<(String, bool), (bool, BTreeSet<String>)> = BTreeMap::new();
-    let mut latest: BTreeMap<(String, bool), (String, bool, BTreeSet<String>, i64)> =
+    let mut latest: BTreeMap<(String, bool, String), (String, bool, BTreeSet<String>, i64)> =
         BTreeMap::new();
     let correction_refs: Vec<_> = events
         .iter()
@@ -490,7 +512,7 @@ pub fn project(
         }
         let id = candidates.pop_first().unwrap();
         event.resolved = Some(id.clone());
-        let key = (id, m.own);
+        let key = (id, m.own, reactor(m));
         if latest.get(&key).is_some_and(|v| v.1 && !m.encrypted) {
             continue;
         }
@@ -509,9 +531,9 @@ pub fn project(
         if value.poll.is_some()
             && m.timestamp.as_str() <= cutoff
             && (!original.encrypted || m.encrypted)
-            && !vote_latest.get(&key).is_some_and(|v| v.0 && !m.encrypted)
+            && !vote_latest.get(&(key.0.clone(), key.1)).is_some_and(|v| v.0 && !m.encrypted)
         {
-            vote_latest.insert(key.clone(), (m.encrypted, known.clone()));
+            vote_latest.insert((key.0.clone(), key.1), (m.encrypted, known.clone()));
         }
         latest.insert(
             key,
@@ -531,7 +553,7 @@ pub fn project(
             continue;
         }
         let mut counts: BTreeMap<String, u32> = BTreeMap::new();
-        for ((id, own), (_, _, emojis, _)) in &latest {
+        for ((id, own, _), (_, _, emojis, _)) in &latest {
             if id == &value.id {
                 for emoji in emojis {
                     *counts.entry(emoji.clone()).or_default() += 1;
@@ -606,6 +628,59 @@ mod tests {
                 .parse::<Element>()
                 .unwrap(),
         )
+    }
+    /// In a room each occupant has a reaction set of their own, and reactions name the room's
+    /// stanza-id. Occupants used to share one "peer" set, so the last reaction replaced the others.
+    #[test]
+    fn room_reactions_count_each_occupant_once_by_stanza_id() {
+        const ROOM: &str = "room@conference.example.invalid";
+        const OWNER: &str = "owner@example.invalid";
+        let base = Message {
+            id: "base".into(),
+            wire_id: "wire-1".into(),
+            aliases: vec!["wire:wire-1".into(), "room-archive:server-1".into()],
+            sender: format!("{ROOM}/alice"),
+            text: "hello".into(),
+            ..Default::default()
+        };
+        assert_eq!(reaction_reference(&base).as_deref(), Some("server-1"));
+        let react = |id: &str, nick: &str, author: &str, own: bool, emoji: &str, row: i64| Event {
+            row,
+            failed: false,
+            resolved: None,
+            message: Message {
+                id: id.into(),
+                wire_id: id.into(),
+                sender: format!("{ROOM}/{nick}"),
+                own,
+                timestamp: "2026-12-06T10:00:00Z".into(),
+                legacy_room_sender: Some(crate::rooms::members::RoomSender {
+                    room: ROOM.into(),
+                    occupant: format!("{ROOM}/{nick}"),
+                    author: author.into(),
+                }),
+                action: Some(Action::React {
+                    target: "server-1".into(),
+                    emojis: [emoji.to_owned()].into(),
+                }),
+                ..Default::default()
+            },
+        };
+        let events = vec![
+            react("r1", "bob", "bob@example.invalid", false, "\u{1f44d}", 1),
+            react("r2", "carol", "carol@example.invalid", false, "\u{1f44d}", 2),
+            react("r3", "me", OWNER, true, "\u{1f44d}", 3),
+            // Bob changes his mind: only his own set is replaced.
+            react("r4", "bob", "bob@example.invalid", false, "\u{2764}", 4),
+        ];
+        let projection = project(vec![base], events, OWNER, ROOM);
+        let message = &projection.messages[0];
+        assert_eq!(message.reactions.len(), 2, "{:?}", message.reactions);
+        assert!(message.reactions.contains(&"\u{1f44d} 2".to_owned()), "carol and I: {:?}", message.reactions);
+        let heart = canonical_emoji("\u{2764}").unwrap();
+        assert!(message.reactions.contains(&format!("{heart} 1")), "bob: {:?}", message.reactions);
+        assert!(message.my_reactions.contains("\u{1f44d}"));
+        assert!(projection.events.iter().all(|event| event.resolved.is_some()), "every reaction resolves");
     }
     #[test]
     fn legacy_public_reactions_and_author_scoped_cross_device_retractions() {

@@ -686,7 +686,11 @@ impl Rooms {
             None
         } else {
             crate::message_actions::parse(xml).ok()?.filter(|action| {
-                matches!(action, crate::message_actions::Action::Retract { .. })
+                matches!(
+                    action,
+                    crate::message_actions::Action::Retract { .. }
+                        | crate::message_actions::Action::React { .. }
+                )
             })
         };
         let room_sender = self.sender(xml, archive.is_some()).ok().or_else(|| {
@@ -816,7 +820,10 @@ impl Rooms {
             Some(Membership::Joined { .. }) => {}
             _ => return Err(Error::NotJoined),
         }
-        if (message.text.trim().is_empty() && message.attachment.is_none())
+        // A reaction is the one action a room carries: a public XEP-0444 `<reactions/>` that
+        // names the room's stanza-id. It has no body, so empty text is expected for it.
+        let reaction = matches!(message.action, Some(crate::message_actions::Action::React { .. }));
+        if (message.text.trim().is_empty() && message.attachment.is_none() && !reaction)
             || message.text.len() > 256 * 1024
             || message.wire_id.is_empty()
             || message.wire_id.len() > 4096
@@ -828,7 +835,8 @@ impl Rooms {
                 .is_some_and(|file| !file.valid_outgoing(false))
             || message.upload.is_some()
             || message.poll.is_some()
-            || message.action.is_some()
+            || (message.action.is_some() && !reaction)
+            || (reaction && (message.attachment.is_some() || !message.text.is_empty()))
             || message.forwarded.is_some()
             || (!message.reply_id.is_empty()
                 && !crate::message_actions::valid_id(&message.reply_id))
@@ -1007,23 +1015,49 @@ mod transport_tests {
             ..Default::default()
         }
     }
-
-    /// A room can carry a plain text message but not a reaction (or any other action): this is why
-    /// reacting in a Legacy OMEMO room cannot be offered as a public reaction. If this starts to
-    /// pass for a reaction, see `a_reaction_in_a_legacy_room_is_refused_and_never_queued`.
-    #[test]
-    fn a_room_carries_plain_text_but_not_a_reaction() {
-        let rooms = joined();
-        assert!(rooms.outgoing(ROOM, &plain("hello"), "").is_ok());
-        let mut reaction = plain("");
-        reaction.action = Some(crate::message_actions::Action::React {
-            target: "stanza-1".into(),
+    fn reaction(target: &str) -> Message {
+        let mut message = plain("");
+        message.action = Some(crate::message_actions::Action::React {
+            target: target.into(),
             emojis: ["\u{1f44d}".to_owned()].into(),
         });
-        assert!(matches!(rooms.outgoing(ROOM, &reaction, ""), Err(Error::UnsupportedMessage)));
-        // Not even with text next to it.
-        let mut with_text = plain("\u{1f44d}");
-        with_text.action = reaction.action.clone();
+        message
+    }
+
+    /// A room carries plain text and a public XEP-0444 reaction that names the room's stanza-id.
+    /// Reactions were once refused here, so reacting in a Legacy OMEMO room failed on every try even
+    /// after public reactions were allowed.
+    #[test]
+    fn a_room_carries_a_public_reaction() {
+        let rooms = joined();
+        assert!(rooms.outgoing(ROOM, &plain("hello"), "").is_ok());
+        let wire = rooms.outgoing(ROOM, &reaction("server-1"), "").unwrap();
+        assert_eq!(wire.attr("type"), Some("groupchat"));
+        assert_eq!(wire.attr("to"), Some(ROOM));
+        let set = wire
+            .get_child("reactions", crate::message_actions::REACTIONS)
+            .expect("a reactions element");
+        assert_eq!(set.attr("id"), Some("server-1"));
+        assert_eq!(set.children().map(|c| c.text()).collect::<Vec<_>>(), ["\u{1f44d}"]);
+        assert!(wire.get_child("body", CLIENT).is_none(), "a reaction has no body");
+        assert!(wire.get_child("request", "urn:xmpp:receipts").is_none());
+    }
+
+    /// Other actions, and a reaction that also carries content or is encrypted, stay refused.
+    #[test]
+    fn a_room_still_refuses_other_actions() {
+        let rooms = joined();
+        let mut retract = plain("");
+        retract.action = Some(crate::message_actions::Action::Retract { target: "server-1".into(), legacy: false });
+        assert!(matches!(rooms.outgoing(ROOM, &retract, ""), Err(Error::UnsupportedMessage)));
+        let mut correct = plain("edited");
+        correct.action = Some(crate::message_actions::Action::Correct { target: "wire-0".into() });
+        assert!(matches!(rooms.outgoing(ROOM, &correct, ""), Err(Error::UnsupportedMessage)));
+        let mut with_text = reaction("server-1");
+        with_text.text = "\u{1f44d}".into();
         assert!(matches!(rooms.outgoing(ROOM, &with_text, ""), Err(Error::UnsupportedMessage)));
+        let mut secret = reaction("server-1");
+        secret.set_encryption(Mode::Legacy, "fingerprint".into());
+        assert!(matches!(rooms.outgoing(ROOM, &secret, ""), Err(Error::Encryption)));
     }
 }
