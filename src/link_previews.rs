@@ -1213,7 +1213,7 @@ fn platform_page(host: &str) -> bool {
 fn platform_media_host(host: &str) -> bool {
     let host = host.to_ascii_lowercase();
     platform_page(&host)
-        || ["twimg.com", "cdninstagram.com", "fbcdn.net"]
+        || ["x.com", "twitter.com", "instagram.com", "twimg.com", "cdninstagram.com", "fbcdn.net"]
             .iter()
             .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
 }
@@ -1732,10 +1732,10 @@ mod tests {
         for page in ["kkinstagram.com", "kkclip.com", "evilx.com", "x.com.evil.org", "notinstagram.com", "t.co", "example.com"] {
             assert!(!platform_page(page), "{page}");
         }
-        for media in ["pbs.twimg.com", "video.twimg.com", "scontent.cdninstagram.com", "instagram.fbcdn.net", "twimg.com"] {
+        for media in ["jf.x.com", "pbs.twimg.com", "video.twimg.com", "scontent.cdninstagram.com", "instagram.fbcdn.net", "twimg.com"] {
             assert!(platform_media_host(media), "{media}");
         }
-        for media in ["evil-twimg.com", "twimg.com.evil.org", "fbcdn.net.evil.org", "cdninstagram.com.attacker.example", "example.com"] {
+        for media in ["evil-x.com", "jf.x.com.evil.org", "evil-twimg.com", "twimg.com.evil.org", "fbcdn.net.evil.org", "cdninstagram.com.attacker.example", "example.com"] {
             assert!(!platform_media_host(media), "{media}");
         }
     }
