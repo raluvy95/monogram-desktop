@@ -368,6 +368,18 @@ impl Ui {
             })
             .collect()
     }
+    /// Opens the picture viewer on one local picture, for instance a link preview's, where the
+    /// picture can be looked at in full and zoomed. `source` is the widget it opens from.
+    pub(crate) fn view_picture(self: &Rc<Self>, title: &str, path: std::path::PathBuf, source: Option<gtk::Widget>) {
+        let old = self.active_media.borrow().clone();
+        if let Some(old) = old {
+            old.close()
+        }
+        let viewer = MediaViewer::new(self, source, vec![MediaItem::file(title, path)], 0);
+        self.active_media.replace(Some(viewer.clone()));
+        self.overlay.add_overlay(&viewer.root);
+        viewer.open();
+    }
     pub fn media_viewer(self: &Rc<Self>, source: Option<gtk::Widget>) {
         let old = self.active_media.borrow().clone();
         if let Some(old) = old {
@@ -732,6 +744,15 @@ pub struct MediaItem {
     message: Option<Message>,
 }
 impl MediaItem {
+    /// A picture that is just a local file, such as a link preview's.
+    fn file(title: &str, path: std::path::PathBuf) -> Self {
+        Self {
+            id: String::new(),
+            title: title.into(),
+            path,
+            message: None,
+        }
+    }
     fn live(message: Message) -> Self {
         Self {
             id: message.id.clone(),

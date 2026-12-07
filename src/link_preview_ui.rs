@@ -60,6 +60,27 @@ fn preview_picture(thumbnail: &Thumbnail, large: bool, video: bool) -> gtk::Widg
     overlay.upcast()
 }
 
+/// Makes a picture open `view` when clicked, without the card also opening its link.
+fn view_on_click(picture: &gtk::Widget, thumbnail: Thumbnail, view: Rc<dyn Fn(&Thumbnail, gtk::Widget)>) {
+    let click = gtk::GestureClick::builder()
+        .button(1)
+        .propagation_phase(gtk::PropagationPhase::Capture)
+        .build();
+    // The card is a link button: claiming the press keeps it from activating on release.
+    click.connect_pressed(|gesture, _, _, _| {
+        gesture.set_state(gtk::EventSequenceState::Claimed);
+    });
+    let weak = picture.downgrade();
+    click.connect_released(move |_, _, _, _| {
+        if let Some(picture) = weak.upgrade() {
+            view(&thumbnail, picture);
+        }
+    });
+    picture.add_controller(click);
+    picture.set_cursor_from_name(Some("zoom-in"));
+    picture.set_tooltip_text(Some("View picture"));
+}
+
 fn metadata(preview: &Preview) -> gtk::Box {
     let words = bx(true, 2);
     words.set_hexpand(true);
@@ -96,6 +117,15 @@ fn metadata(preview: &Preview) -> gtk::Box {
 /// Native preview surface. The validated destination is opened only by the
 /// user's click; no player, iframe, or remote image is loaded here.
 pub(crate) fn link_preview_card(preview: &Preview) -> gtk::LinkButton {
+    link_preview_card_with(preview, None)
+}
+
+/// A large picture is clicked to look at it: `view` gets its file and the picture itself, and the
+/// rest of the card still opens the link. Without `view` the whole card opens the link.
+pub(crate) fn link_preview_card_with(
+    preview: &Preview,
+    view: Option<Rc<dyn Fn(&Thumbnail, gtk::Widget)>>,
+) -> gtk::LinkButton {
     let content = bx(true, 6);
     let large = !matches!(&preview.kind, Kind::Article);
     let video = matches!(&preview.kind, Kind::Video);
@@ -103,7 +133,11 @@ pub(crate) fn link_preview_card(preview: &Preview) -> gtk::LinkButton {
     if large {
         content.append(&words);
         if let Some(thumbnail) = preview.thumbnail.as_ref() {
-            content.append(&preview_picture(thumbnail, true, video));
+            let picture = preview_picture(thumbnail, true, video);
+            if let Some(view) = view {
+                view_on_click(&picture, thumbnail.clone(), view);
+            }
+            content.append(&picture);
         }
     } else {
         let row = bx(false, 9);
@@ -675,4 +709,61 @@ mod tests {
         assert!(minimum<=360,"a long link raised the timeline's minimum width to {minimum}px");
     }
 
+    /// Clicking a large picture opens it in the viewer; a card built without a viewer has no such
+    /// click, and the viewer really opens on the picture's file.
+    #[test]
+    #[ignore = "requires private GTK display"]
+    fn a_large_picture_opens_the_viewer() {
+        adw::init().unwrap();
+        let app = adw::Application::builder()
+            .application_id("com.negzero.PreviewViewerFixture")
+            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gtk::gio::Cancellable>).unwrap();
+        let ui = Ui::new(&app, true);
+        ui.window.present();
+        let directory = std::env::temp_dir().join(format!("monogram-preview-viewer-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("picture.png");
+        let texture = gtk::gdk::MemoryTexture::new(
+            64,
+            48,
+            gtk::gdk::MemoryFormat::B8g8r8a8Premultiplied,
+            &glib::Bytes::from_owned(vec![200u8; 64 * 48 * 4]),
+            64 * 4,
+        );
+        texture.save_to_png(&path).unwrap();
+        let preview = Preview {
+            url: "https://x.com/a/status/1".into(),
+            display_url: "x.com".into(),
+            site_name: "X".into(),
+            title: "Post".into(),
+            description: String::new(),
+            kind: Kind::Photo,
+            thumbnail: Some(Thumbnail { path: path.clone(), width: 64, height: 48 }),
+            media: None,
+            enhanced: false,
+        };
+        let clicks = |card: &gtk::LinkButton| {
+            let mut found = Vec::new();
+            pictures(card.upcast_ref(), &mut found);
+            let picture = found.first().expect("the large picture").clone();
+            picture
+                .observe_controllers()
+                .iter::<glib::Object>()
+                .flatten()
+                .filter(|controller| controller.is::<gtk::GestureClick>())
+                .count()
+        };
+        let card = link_preview_card_with(&preview, Some(Rc::new(|_, _| {})));
+        assert_eq!(clicks(&card), 1, "the picture is clickable");
+        assert_eq!(clicks(&link_preview_card(&preview)), 0, "without a viewer the card only links");
+        assert!(ui.active_media.borrow().is_none());
+        ui.view_picture("Post", path.clone(), None);
+        assert!(ui.active_media.borrow().is_some(), "the viewer opened");
+        let viewer = ui.active_media.borrow().clone().unwrap();
+        viewer.close();
+        let _ = std::fs::remove_dir_all(directory);
+        ui.window.close();
+    }
 }

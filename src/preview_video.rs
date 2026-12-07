@@ -6,9 +6,10 @@
 //! hands the final address to the player, which streams it: no copy on disk, and playback starts
 //! at once. The player still refuses every network address it finds *inside* a media file.
 use crate::{
-    link_preview_ui::link_preview_card,
-    link_previews::{Media, Preview, safe_url},
+    link_preview_ui::link_preview_card_with,
+    link_previews::{Media, Preview, Thumbnail, safe_url},
     platform_media::{platform_media_host, resolve_stream},
+    ui::Ui,
     video_ui::Playback,
 };
 use adw::prelude::*;
@@ -27,9 +28,18 @@ fn streamable(media: &Media) -> Option<Url> {
     platform_media_host(url.host_str()?).then_some(url)
 }
 
-/// The preview card, with a play button under it when its video can be streamed.
-pub(crate) fn card(preview: &Preview) -> gtk::Widget {
-    let card = link_preview_card(preview);
+/// The preview card: its large picture opens in the picture viewer when clicked, and a play
+/// button sits under it when its video can be streamed.
+pub(crate) fn card(ui: &Rc<Ui>, preview: &Preview) -> gtk::Widget {
+    let view: Rc<dyn Fn(&Thumbnail, gtk::Widget)> = {
+        let (ui, title) = (Rc::downgrade(ui), preview.title.clone());
+        Rc::new(move |thumbnail, source| {
+            if let Some(ui) = ui.upgrade() {
+                ui.view_picture(&title, thumbnail.path.clone(), Some(source));
+            }
+        })
+    };
+    let card = link_preview_card_with(preview, Some(view));
     let Some((media, url)) = preview
         .media
         .as_ref()

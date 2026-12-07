@@ -1098,7 +1098,7 @@ impl Ui {
                         l.set_max_width_chars(-1);
                         if let Some(preview)=preview {
                             if let Some(inline)=inline.as_ref(){bubble.append(inline);}else{crate::formatting_ui::FormattedLabel::new(&l,rich.clone());bubble.append(&l);}
-                            bubble.append(&crate::preview_video::card(&preview));
+                            bubble.append(&crate::preview_video::card(self, &preview));
                         }else if let Some(inline)=inline{bubble.append(&inline);}else{bubble.append(&MessageText::with_rich(&l,&meta,rich.clone()));}
                         }
                     }
