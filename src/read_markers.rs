@@ -495,13 +495,9 @@ impl Store {
 
 pub async fn load_policy(owner: &str) -> Policy {
     let owner = owner.to_owned();
-    tokio::task::spawn_blocking(move || {
-        Store::open(false)
-            .map(|s| s.read_receipts(&owner))
-            .unwrap_or_default()
-    })
-    .await
-    .unwrap_or_default()
+    Store::run(move |s| Ok(s.read_receipts(&owner)))
+        .await
+        .unwrap_or_default()
 }
 pub fn prepare(
     owner: String,
@@ -511,11 +507,8 @@ pub fn prepare(
     network: tokio::sync::mpsc::UnboundedSender<crate::protocol::Command>,
 ) {
     tokio::spawn(async move {
-        let resolved = tokio::task::spawn_blocking(move || {
-            Store::open(false)?.displayed_candidate(&owner, &peer, &id)
-        })
-        .await;
-        if let Ok(Ok(Some(candidate))) = resolved {
+        let resolved = Store::run(move |s| s.displayed_candidate(&owner, &peer, &id)).await;
+        if let Ok(Some(candidate)) = resolved {
             let _ = network.send(crate::protocol::Command::DisplayedReady { candidate, epoch });
         }
     });
@@ -531,18 +524,17 @@ pub fn flush(
         return;
     }
     tokio::spawn(async move {
-        let resolved = tokio::task::spawn_blocking(move || {
-            let store = Store::open(false)?;
+        let resolved = Store::run(move |store| {
             let mut candidates = Vec::new();
             for c in store.pending_displayed(&owner)? {
                 if store.displayed_candidate(&owner, &c.peer, &c.id)?.as_ref() == Some(&c) {
                     candidates.push(c);
                 }
             }
-            Ok::<_, rusqlite::Error>(candidates)
+            Ok(candidates)
         })
         .await;
-        if let Ok(Ok(candidates)) = resolved {
+        if let Ok(candidates) = resolved {
             for candidate in candidates {
                 if network
                     .send(crate::protocol::Command::DisplayedReady { candidate, epoch })
@@ -556,10 +548,8 @@ pub fn flush(
     });
 }
 pub fn acknowledge(owner: String, candidate: Candidate) {
-    tokio::task::spawn_blocking(move || {
-        if let Ok(store) = Store::open(false) {
-            let _ = store.acknowledge_displayed(&owner, &candidate);
-        }
+    tokio::spawn(async move {
+        let _ = Store::run(move |store| store.acknowledge_displayed(&owner, &candidate)).await;
     });
 }
 impl Store {

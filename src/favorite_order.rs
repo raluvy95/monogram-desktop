@@ -55,7 +55,9 @@ impl Ui {
         glib::spawn_future_local(async move {
             let result = ui
                 .store
-                .write_snapshot(move |store| save_move(&store.db, kind, keys, &source, &target))
+                .write_snapshot(move |store| {
+                    save_move(&store.db, kind, keys.clone(), &source, &target)
+                })
                 .await;
             feedback.dismiss();
             if ui.generation.get() != generation {

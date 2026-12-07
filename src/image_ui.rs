@@ -269,13 +269,14 @@ impl Ui {
             file.clone(),
             mime.to_owned(),
         );
-        gio::spawn_blocking(move || {
-            let Ok(db) = rusqlite::Connection::open(path) else {
-                return;
-            };
-            let _ = db.busy_timeout(std::time::Duration::from_millis(250));
-            let store = crate::storage::Store { db };
-            let _ = store.remember_image(&owner, &peer, &id, &file, &mime, width, height, animated);
+        glib::MainContext::default().spawn_local(async move {
+            let _ = crate::storage::Store::retry_blocking(std::sync::Arc::new(move || {
+                let db = rusqlite::Connection::open(&path)?;
+                let _ = db.busy_timeout(std::time::Duration::from_millis(250));
+                let store = crate::storage::Store { db };
+                store.remember_image(&owner, &peer, &id, &file, &mime, width, height, animated)
+            }))
+            .await;
         });
     }
     pub(crate) fn attachment_is_current(

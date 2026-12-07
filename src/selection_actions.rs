@@ -638,7 +638,7 @@ impl Ui {
             let rows = ui
                 .store
                 .read_snapshot(move |store| {
-                    let mut candidates: Vec<_> = fallback.into_iter().collect();
+                    let mut candidates: Vec<_> = fallback.iter().cloned().collect();
                     candidates.sort();
                     let valid = |id: &str| {
                         store.message(&a, &p, id).is_some_and(|m| {
@@ -646,7 +646,7 @@ impl Ui {
                         })
                     };
                     let id = if valid(&id) {
-                        Some(id)
+                        Some(id.clone())
                     } else {
                         candidates.into_iter().find(|id| valid(id))
                     }

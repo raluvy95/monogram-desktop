@@ -417,13 +417,17 @@ impl Ui {
         async move {
             let (previous, epoch, serial, db) = prepared?;
             let account = owner.clone();
-            let result = gtk::gio::spawn_blocking(move || -> Result<(), String> {
-                let store = open_store(&db, true)
-                    .map_err(|_| "Link preview settings could not be saved")?;
-                save_permissions(&store, &account, enabled, encrypted, serial)
-            })
+            let result = match Store::retry_blocking(std::sync::Arc::new(
+                move || -> rusqlite::Result<Result<(), String>> {
+                    let store = open_store(&db, true)?;
+                    Ok(save_permissions(&store, &account, enabled, encrypted, serial))
+                },
+            ))
             .await
-            .unwrap_or_else(|_| Err("Link preview settings could not be saved".into()));
+            {
+                Ok(result) => result,
+                Err(_) => Err("Link preview settings could not be saved".into()),
+            };
             let Some(ui) = weak
                 .upgrade()
                 .filter(|ui| ui.state.borrow().account == owner)
@@ -611,9 +615,10 @@ impl Ui {
         let weak = Rc::downgrade(self);
         glib::MainContext::default().spawn_local(async move {
             let (account, address) = (owner.clone(), peer.clone());
-            let messages = gtk::gio::spawn_blocking(move || {
-                open_store(&db, false).map(|store| store.history(&account, &address, None, 150))
-            })
+            let messages = Store::retry_blocking(std::sync::Arc::new(move || {
+                let store = open_store(&db, false)?;
+                store.try_history(&account, &address, None, 150)
+            }))
             .await;
             let Some(ui) = weak.upgrade().filter(|ui| {
                 let state = ui.state.borrow();
@@ -621,7 +626,7 @@ impl Ui {
             }) else {
                 return;
             };
-            if let Ok(Ok(messages)) = messages {
+            if let Ok(messages) = messages {
                 for message in messages {
                     ui.request_preview_history(&message, true);
                     ui.link_preview_for_message(&message);
