@@ -39,6 +39,9 @@ struct Job {
     embedded: Option<(String, LinkMetadata)>,
     /// Enhanced preview was on when this job was made.
     enhanced: bool,
+    /// Look the link up again even though the stored card has not expired: this job exists to
+    /// replace a card built without Enhanced preview.
+    force: bool,
 }
 #[derive(Default)]
 pub struct Jobs {
@@ -57,6 +60,8 @@ pub struct Jobs {
     history_idle: bool,
     history_active: Option<(u64, Permit)>,
     history_attempts: VecDeque<HistoryAttempt>,
+    /// Links whose card has already been looked up again for Enhanced preview this session.
+    upgrades: HashSet<(String, String)>,
 }
 /// How long sending waits for a link lookup before the message goes out without a preview.
 const SEND_LOOKUP: Duration = Duration::from_secs(8);
@@ -212,8 +217,21 @@ impl Jobs {
         self.saving = false;
         self.owner.clear();
         self.cache.clear();
+        self.upgrades.clear();
         self.queue.clear();
         self.pending.retain(|_, id| self.active.contains(id));
+    }
+    /// Whether to look `url` up again for Enhanced preview, recording the attempt. An attempt is
+    /// made once per link and session whatever it achieves: if it fails, or the page does not
+    /// give an enhanced card, trying again on every re-render is an endless loop, since each
+    /// finished lookup re-renders the chat.
+    fn take_upgrade(&mut self, owner: &str, url: &str, wanted: UpgradeWanted<'_>) -> bool {
+        let key = (owner.to_owned(), url.to_owned());
+        let go = wanted.go(self.upgrades.contains(&key));
+        if go {
+            self.upgrades.insert(key);
+        }
+        go
     }
     fn initialise(&mut self, owner: &str, permissions: (bool, bool)) {
         if self.owner != owner {
@@ -308,6 +326,35 @@ fn permissions(store: &Store, owner: &str) -> (bool, bool) {
         store.pref(&format!("link-previews-encrypted:{owner}"), "true") == "true",
     )
 }
+/// What decides whether a card built without Enhanced preview is looked up again.
+struct UpgradeWanted<'a> {
+    /// The message is newer than the moment Enhanced preview was turned on.
+    applies: bool,
+    /// The link is on X or Instagram, the only pages that look different.
+    platform_link: bool,
+    /// Looking up is allowed right now.
+    permitted: bool,
+    cached: Option<&'a Preview>,
+}
+impl UpgradeWanted<'_> {
+    fn go(&self, tried: bool) -> bool {
+        self.applies
+            && self.platform_link
+            && self.permitted
+            && !tried
+            && self.cached.is_some_and(|card| !card.enhanced)
+    }
+}
+/// Whether the stored card is good enough to show without looking the link up. A job made to
+/// replace it must not accept it, or the card never changes and the upgrade repeats forever.
+fn stored_card_is_enough(expires: i64, now: i64, force: bool) -> bool {
+    !force && expires > now
+}
+/// A failed forced lookup keeps the card the user already sees; it must not be saved over it as
+/// "no preview".
+fn keep_card_after_failed_lookup(force: bool, found: bool) -> bool {
+    force && !found
+}
 fn enhanced_key(owner: &str) -> String {
     format!("link-previews-enhanced:{owner}")
 }
@@ -373,7 +420,7 @@ async fn load(job: &Job) -> Option<Entry> {
     .await
     .ok()
     .flatten()?;
-    if cached.expires > link_previews::now_ms() {
+    if stored_card_is_enough(cached.expires, link_previews::now_ms(), job.force) {
         return Some(cached);
     }
     let Some(permit) = &job.permit else {
@@ -385,6 +432,9 @@ async fn load(job: &Job) -> Option<Entry> {
     let fetched = link_previews::fetch(&job.url, permit, job.enhanced).await.ok();
     if !permit.allowed() {
         return None;
+    }
+    if keep_card_after_failed_lookup(job.force, fetched.is_some()) {
+        return Some(cached);
     }
     let (owner, url, permit, db) = (
         job.owner.clone(),
@@ -554,10 +604,16 @@ impl Ui {
                         .and_then(|policy| policy.ticket(message.encrypted))
                 })
                 .flatten();
-            let upgrade = applies
-                && platform_link
-                && permit.is_some()
-                && preview.as_ref().is_some_and(|preview| !preview.enhanced);
+            let upgrade = jobs.take_upgrade(
+                &owner,
+                &url,
+                UpgradeWanted {
+                    applies,
+                    platform_link,
+                    permitted: permit.is_some(),
+                    cached: preview.as_ref(),
+                },
+            );
             let refresh = entry.is_none()
                 || upgrade
                 || permit.is_some()
@@ -577,6 +633,7 @@ impl Ui {
                     permit: if entry.is_none() { None } else { permit },
                     embedded: None,
                     enhanced,
+                    force: upgrade,
                 };
                 jobs.enqueue(job, visible);
             }
@@ -726,6 +783,7 @@ impl Ui {
                     permit: None,
                     embedded: Some((url.into(), metadata.clone())),
                     enhanced: false,
+                    force: false,
                 };
                 jobs.enqueue(job, visible);
             }
@@ -1123,6 +1181,86 @@ mod tests {
         store.set_pref(&enhanced_key(owner), &crate::model::now()).unwrap();
         assert!(enhanced_enabled(&store, owner));
     }
+    fn card(enhanced: bool) -> Preview {
+        Preview {
+            url: "https://x.com/a/status/1".into(),
+            display_url: "x.com".into(),
+            site_name: "X".into(),
+            title: "Post".into(),
+            description: String::new(),
+            kind: link_previews::Kind::Article,
+            thumbnail: None,
+            media: None,
+            enhanced,
+        }
+    }
+    fn wanting(cached: Option<&Preview>) -> UpgradeWanted<'_> {
+        UpgradeWanted { applies: true, platform_link: true, permitted: true, cached }
+    }
+
+    /// The chat used to move faster and faster: a lookup that changed nothing re-rendered the
+    /// chat, the render asked for the same lookup again, and so on. Whatever the lookup achieves,
+    /// including nothing, it is asked for once.
+    #[test]
+    fn a_lookup_that_changes_nothing_is_not_asked_for_again_and_again() {
+        let mut jobs = Jobs::default();
+        let stuck = card(false);
+        let mut asked = 0;
+        for _ in 0..50 {
+            // Each pass is a re-render after the previous lookup finished, with the same card.
+            if jobs.take_upgrade("me@example.org", "https://x.com/a/status/1", wanting(Some(&stuck))) {
+                asked += 1;
+            }
+        }
+        assert_eq!(asked, 1, "one lookup, however many times the chat is rendered");
+    }
+
+    #[test]
+    fn each_link_gets_its_own_single_lookup_and_a_fresh_start_after_a_reset() {
+        let mut jobs = Jobs::default();
+        let stuck = card(false);
+        assert!(jobs.take_upgrade("me@example.org", "https://x.com/a/status/1", wanting(Some(&stuck))));
+        assert!(jobs.take_upgrade("me@example.org", "https://x.com/b/status/2", wanting(Some(&stuck))));
+        assert!(jobs.take_upgrade("other@example.org", "https://x.com/a/status/1", wanting(Some(&stuck))));
+        assert!(!jobs.take_upgrade("me@example.org", "https://x.com/a/status/1", wanting(Some(&stuck))));
+        jobs.cancel();
+        assert!(
+            jobs.take_upgrade("me@example.org", "https://x.com/a/status/1", wanting(Some(&stuck))),
+            "turning the setting off and on again may try once more"
+        );
+    }
+
+    #[test]
+    fn nothing_is_looked_up_again_unless_every_condition_holds() {
+        let plain = card(false);
+        let done = card(true);
+        let mut jobs = Jobs::default();
+        let url = "https://x.com/a/status/1";
+        let ask = |jobs: &mut Jobs, wanted: UpgradeWanted<'_>| jobs.take_upgrade("me@example.org", url, wanted);
+        assert!(!ask(&mut jobs, UpgradeWanted { applies: false, ..wanting(Some(&plain)) }), "an older message");
+        assert!(!ask(&mut jobs, UpgradeWanted { platform_link: false, ..wanting(Some(&plain)) }), "another site");
+        assert!(!ask(&mut jobs, UpgradeWanted { permitted: false, ..wanting(Some(&plain)) }), "no permission");
+        assert!(!ask(&mut jobs, wanting(None)), "no card yet: the ordinary lookup handles that");
+        assert!(!ask(&mut jobs, wanting(Some(&done))), "already enhanced");
+        assert!(jobs.upgrades.is_empty(), "refusals leave no mark, so a later real chance still works");
+        assert!(ask(&mut jobs, wanting(Some(&plain))));
+    }
+
+    #[test]
+    fn a_job_made_to_replace_a_card_does_not_accept_the_card_it_replaces() {
+        let (now, later) = (1_000, 5_000);
+        assert!(stored_card_is_enough(later, now, false), "an ordinary job keeps a fresh card");
+        assert!(!stored_card_is_enough(now, later, false), "an expired card is looked up again");
+        assert!(!stored_card_is_enough(later, now, true), "a forced job looks up even a fresh card");
+    }
+
+    #[test]
+    fn a_failed_forced_lookup_keeps_the_card_that_is_shown() {
+        assert!(keep_card_after_failed_lookup(true, false));
+        assert!(!keep_card_after_failed_lookup(true, true), "a found card is saved");
+        assert!(!keep_card_after_failed_lookup(false, false), "an ordinary failure is remembered as before");
+    }
+
     #[test]
     fn enhanced_preview_reaches_only_messages_from_after_it_was_turned_on() {
         let store = Store::open(true).unwrap();
@@ -1183,6 +1321,7 @@ mod tests {
                 db: PathBuf::from("/unused-fixture.sqlite"),
                 embedded: None,
                 enhanced: false,
+                force: false,
             };
             let queued = (0..200)
                 .map(|i| job(i, format!("queued-{i}")))
@@ -1203,6 +1342,7 @@ mod tests {
                     db: PathBuf::new(),
                     embedded: None,
                     enhanced: false,
+                    force: false,
                 },
                 true,
             );
