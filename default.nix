@@ -4,8 +4,8 @@
 }) { inherit pkgs; } }:
 let
   src = monogramSrc;
-  # Keep the GPU clip-state fix private to this app until GTK includes it.
-  gtk4Fixed = gtk4.overrideAttrs (old: {
+  # GTK 4.24 replaces the first-node optimization with render-pass clip stacks.
+  gtk4Fixed = if lib.versionAtLeast gtk4.version "4.24" then gtk4 else gtk4.overrideAttrs (old: {
     patches = (old.patches or []) ++ [ ./native/gtk-gpu-clip-restore.patch ];
   });
   fontConfig = makeFontsConf { fontDirectories = [ adwaita-fonts ]; };
