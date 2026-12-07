@@ -1211,15 +1211,15 @@ fn direct_metadata(media: &Url, mime: &str, original: &Url) -> Result<HashMap<St
     }
     Ok(fields)
 }
-/// Pages Enhanced preview treats specially: X, Twitter and Instagram, plus the two embed helpers
-/// people paste instead of Instagram links.
+/// Pages Enhanced preview treats specially: X, Twitter and Instagram. Third-party embed helpers
+/// such as kkinstagram.com are deliberately not included: they are proxies.
 fn platform_page(host: &str) -> bool {
     matches!(
         host.strip_prefix("www.").unwrap_or(host),
-        "x.com" | "twitter.com" | "mobile.twitter.com" | "instagram.com" | "kkinstagram.com" | "kkclip.com"
+        "x.com" | "twitter.com" | "mobile.twitter.com" | "instagram.com"
     )
 }
-/// Where those platforms keep their pictures: their own domains, or the helper's own host.
+/// Where those platforms keep their pictures: their own domains.
 fn platform_media_host(host: &str) -> bool {
     let host = host.to_ascii_lowercase();
     platform_page(&host)
@@ -1736,10 +1736,10 @@ mod tests {
     use super::*;
     #[test]
     fn enhanced_preview_hosts_match_whole_domains_only() {
-        for page in ["x.com", "www.x.com", "twitter.com", "mobile.twitter.com", "instagram.com", "kkinstagram.com"] {
+        for page in ["x.com", "www.x.com", "twitter.com", "mobile.twitter.com", "instagram.com"] {
             assert!(platform_page(page), "{page}");
         }
-        for page in ["evilx.com", "x.com.evil.org", "notinstagram.com", "t.co", "example.com"] {
+        for page in ["kkinstagram.com", "kkclip.com", "evilx.com", "x.com.evil.org", "notinstagram.com", "t.co", "example.com"] {
             assert!(!platform_page(page), "{page}");
         }
         for media in ["pbs.twimg.com", "video.twimg.com", "scontent.cdninstagram.com", "instagram.fbcdn.net", "twimg.com"] {
