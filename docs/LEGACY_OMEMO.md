@@ -9,13 +9,15 @@ trust decisions and Secret Service keys are separate from OMEMO 2.
 **Conversation Security → Sending Encryption** controls outgoing packets.
 Automatic runs local encryption preparation with OMEMO 2 first and Legacy
 OMEMO second. The checks discard their ciphertext. A failed connection, timeout
-or storage operation does not select plaintext. The per-conversation result
+or storage operation does not select plaintext. Once a conversation has used
+encryption, Automatic never selects plaintext either; an unreviewed key stops the
+send, and only an explicit Unencrypted choice sends plain text. The per-conversation result
 expires after 24 hours or when its trust or sending policy changes.
 
 Each protocol has its own fingerprint review. Contact and room blind trust are on by default after their account-scoped one-time upgrades; later opt-outs remain in force. Blind trust applies to
 both standard versions for the selected contact. It keeps explicit blocks and
-never approves other devices on your own account. Compare and approve those
-fingerprints on each device to read encrypted copies of sent messages.
+also covers your own devices used in that conversation. The first-key, changed-key
+and new-device rules are in [OMEMO 2 trust rules](OMEMO2.md#trust-rules).
 
 Legacy protects the message body. Quoted reply text and forwarding fallback
 text can travel inside that body. Outer reply, poll and action metadata do not
