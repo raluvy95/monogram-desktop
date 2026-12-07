@@ -111,6 +111,7 @@ mod room_ui;
 mod rooms;
 mod send_policy_ui;
 mod selection_actions;
+mod scheduled;
 mod send_queue;
 mod send_animation;
 mod message_gestures;

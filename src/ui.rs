@@ -1662,6 +1662,8 @@ impl Ui {
         plane.set_pixel_size(20);
         self.send_button.set_child(Some(&plane));
         self.weak_button(&self.send_button, |s| s.send());
+        self.install_send_menu();
+        self.start_scheduled_timer();
         line.append(&self.send_button);
         shell.append(&line);
         // Toolbars wrap their children in a WindowHandle; text drags belong to the editor.
