@@ -131,6 +131,19 @@ impl Store {
                 return Err(rusqlite::Error::InvalidQuery);
             }
         }
+        // Both stored senders are `None` in a room, so an unverified action there (a MUC private
+        // message from an occupant) would pass the same-author test; only own or verified ones count.
+        let group = tx
+            .query_row(
+                "SELECT COALESCE(json_extract(body,'$.group'),0) FROM chats WHERE account=? AND peer=?",
+                params![a, peer],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            == Some(1);
+        if group && !m.own && !verified_room {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
         let identity = format!("{}:{}", m.encrypted, actions::source_key(m));
         let chat = Chat {
             jid: peer.into(),
@@ -594,6 +607,26 @@ mod tests {
     fn record(db: &Store, m: &Message, status: &str) {
         db.record_action(OWNER, PEER, m, status).unwrap();
         db.reconcile_actions(OWNER, PEER).unwrap();
+    }
+    #[test]
+    fn unverified_actions_from_a_room_occupant_are_refused_in_a_group_chat() {
+        const ROOM: &str = "room@conference.example.org";
+        let (db, mut s) = setup();
+        let chat = s.chat_for(ROOM);
+        chat.group = true;
+        let mut original = base("victim", "victim-wire", false);
+        original.sender = format!("{ROOM}/alice");
+        chat.messages.push(original);
+        db.save(&s).unwrap();
+        let mut edit = event("edit", Action::Correct { target: "victim-wire".into() }, false, 1);
+        edit.sender = format!("{ROOM}/mallory");
+        assert!(db.record_action(OWNER, ROOM, &edit, "received").is_err());
+        db.reconcile_actions(OWNER, ROOM).unwrap();
+        assert_eq!(db.message(OWNER, ROOM, "victim").unwrap().text, "original");
+        // The same unverified action in a one-to-one chat is accepted.
+        let mut direct = event("direct", Action::Correct { target: "victim-wire".into() }, false, 2);
+        direct.sender = format!("{PEER}/one");
+        assert!(db.record_action(OWNER, PEER, &direct, "received").is_ok());
     }
     #[test]
     fn large_archive_reconciliation_stays_scoped_and_under_feedback_budget() {

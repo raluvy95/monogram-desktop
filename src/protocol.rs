@@ -1621,7 +1621,7 @@ impl Session {
                                     }
                                     if page.room {
                                         deliver_room(&rooms,&legacy,&pq,&emit,result.xml,&owner,Some((result.uid,result.stamp)));
-                                    } else if normalize(result.xml,&owner,Some((result.uid,result.stamp))).is_some_and(|(peer,_,_)| peer==page.peer) {
+                                    } else if normalize(result.xml,&owner,Some((result.uid,result.stamp))).is_some_and(|(peer,_,_)| peer==page.peer)&&!private_room_message(result.xml,&owner,|peer|rooms.known(peer)) {
                                         deliver(&crypto,&legacy,&pq,&emit,result.xml,&owner,Some((result.uid,result.stamp)),true,None);
                                     }
                                     continue;
@@ -1653,10 +1653,10 @@ impl Session {
                                             if let Some(notice)=crate::read_markers::incoming_receipt(inner,&owner).filter(|n|!rooms.known(&n.peer)){emit(BackendEvent::Receipt{peer:notice.peer,id:notice.id});}
                                             if let Some(notice)=crate::read_markers::incoming(inner,&owner).filter(|n|!rooms.known(&n.peer)){emit(BackendEvent::Read{peer:notice.peer,id:notice.id});}
                                         }
-                                        deliver(&crypto,&legacy,&pq,&emit,inner,&owner,None,historical,None);
+                                        if !private_room_message(inner,&owner,|peer|rooms.known(peer)){deliver(&crypto,&legacy,&pq,&emit,inner,&owner,None,historical,None);}
                                     }continue
                                 }
-                                if let Some((_peer,message,historical))=normalize(&root,&owner,None){let receipt_to=(!historical&&!message.own&&!message.wire_id.is_empty()&&root.get_child("request","urn:xmpp:receipts").is_some()).then(||from.to_string());deliver(&crypto,&legacy,&pq,&emit,&root,&owner,None,historical,receipt_to);}
+                                if let Some((_peer,message,historical))=normalize(&root,&owner,None).filter(|_|!private_room_message(&root,&owner,|peer|rooms.known(peer))){let receipt_to=(!historical&&!message.own&&!message.wire_id.is_empty()&&root.get_child("request","urn:xmpp:receipts").is_some()).then(||from.to_string());deliver(&crypto,&legacy,&pq,&emit,&root,&owner,None,historical,receipt_to);}
                             }else if root.is("presence",NS){
                                 let room_presence=rooms.presence(&root);
                                 room_jobs.changed(&rooms,&bare_of(from));
@@ -1770,6 +1770,13 @@ fn fatal_error(error: &tokio_xmpp::Error) -> bool {
         _ => false,
     }
 }
+/// A chat/normal message to or from `room@service/nick` is a MUC private message. `normalize`
+/// collapses its peer to the bare room JID, so it must never reach the room's timeline.
+fn private_room_message(xml: &Element, owner: &str, known: impl Fn(&str) -> bool) -> bool {
+    let from = bare_of(xml.attr("from").unwrap_or(""));
+    let to = bare_of(xml.attr("to").unwrap_or(""));
+    known(if from == owner { &to } else { &from })
+}
 fn preview_metadata(
     rooms: &crate::rooms::Rooms,
     crypto: &modern::Handle,
@@ -1822,6 +1829,9 @@ fn preview_metadata(
             historical: true,
             receipt_to: None,
         });
+        return Ok(None);
+    }
+    if private_room_message(xml, owner, |peer| rooms.known(peer)) {
         return Ok(None);
     }
     let modern = xml.get_child("encrypted", "urn:xmpp:omemo:2").is_some();
@@ -2162,6 +2172,17 @@ mod tests {
             )
             .is_none()
         );
+    }
+    #[test]
+    fn private_messages_from_room_occupants_never_reach_the_room_timeline() {
+        let known = |jid: &str| jid == "room@conference.example.org";
+        let private: Element = "<message xmlns='jabber:client' type='chat' from='room@conference.example.org/mallory' to='me@example.org'><body>x</body><replace xmlns='urn:xmpp:message-correct:0' id='victim'/></message>".parse().unwrap();
+        assert!(normalize(&private, "me@example.org", None).is_some_and(|(peer, _, _)| peer == "room@conference.example.org"));
+        assert!(private_room_message(&private, "me@example.org", known));
+        let sent: Element = "<message xmlns='jabber:client' type='chat' from='me@example.org/phone' to='room@conference.example.org/mallory'><body>x</body></message>".parse().unwrap();
+        assert!(private_room_message(&sent, "me@example.org", known));
+        let direct: Element = "<message xmlns='jabber:client' type='chat' from='friend@example.org/phone' to='me@example.org'><body>x</body></message>".parse().unwrap();
+        assert!(!private_room_message(&direct, "me@example.org", known));
     }
     #[test]
     fn empty_ids_are_not_shared_aliases() {

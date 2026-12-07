@@ -547,8 +547,7 @@ impl Rooms {
             return Err(Error::NotJoined);
         }
         let occupant = address.to_string();
-        let author = if archived
-            || xml.get_child("delay", DELAY).is_some()
+        let marked = xml.get_child("delay", DELAY).is_some()
             || xml.get_child("x", "jabber:x:delay").is_some()
             || xml.get_child("forwarded", "urn:xmpp:forward:0").is_some()
             || xml.children().any(|child| {
@@ -556,7 +555,13 @@ impl Rooms {
                     child.ns().as_str(),
                     "urn:xmpp:carbons:2" | "urn:xmpp:mam:2" | "urn:xmpp:mam:1"
                 )
-            }) {
+            });
+        // An occupant can write every marker and the muc#user item, so only the room's own
+        // archive may name a real JID; a live marked message has an unknown author.
+        if marked && !archived {
+            return Err(Error::RecipientsUnavailable);
+        }
+        let author = if archived {
             let user = child(xml, "x", USER)?.ok_or(Error::Invalid)?;
             let item = user_item(user)?.ok_or(Error::Invalid)?;
             let real = item
@@ -1059,5 +1064,80 @@ mod transport_tests {
         let mut secret = reaction("server-1");
         secret.set_encryption(Mode::Legacy, "fingerprint".into());
         assert!(matches!(rooms.outgoing(ROOM, &secret, ""), Err(Error::Encryption)));
+    }
+}
+
+#[cfg(test)]
+mod spoofing_tests {
+    use super::*;
+
+    const OWNER: &str = "owner@example.invalid";
+    const ROOM: &str = "room@conference.example.invalid";
+    const STAMP: &str = "<delay xmlns='urn:xmpp:delay' stamp='2026-01-01T00:00:00Z'/>";
+
+    fn joined() -> Rooms {
+        let mut rooms = Rooms::new(OWNER.into());
+        rooms.membership.insert(ROOM.into(), Membership::Joined {
+            occupant: format!("{ROOM}/me").parse().unwrap(),
+            can_send: true,
+            locked: false,
+            created: false,
+            owner: false,
+        });
+        rooms.identities.reset(ROOM);
+        rooms
+    }
+    fn forged(real: &str, extra: &str, to: bool) -> Element {
+        let to = if to { format!(" to='{OWNER}'") } else { String::new() };
+        format!("<message xmlns='jabber:client' type='groupchat' from='{ROOM}/mallory'{to}><body>hi</body>{extra}<x xmlns='http://jabber.org/protocol/muc#user'><item jid='{real}/phone' affiliation='member' role='participant'/></x></message>")
+            .parse()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_live_delayed_message_cannot_claim_a_real_jid_for_its_sender() {
+        let rooms = joined();
+        for marker in [
+            STAMP,
+            "<x xmlns='jabber:x:delay' stamp='20260101T00:00:00'/>",
+            "<forwarded xmlns='urn:xmpp:forward:0'/>",
+            "<sent xmlns='urn:xmpp:carbons:2'/>",
+            "<result xmlns='urn:xmpp:mam:2'/>",
+        ] {
+            let xml = forged(OWNER, marker, true);
+            assert!(rooms.sender(&xml, false).is_err(), "{marker}");
+            if let Some((_, message, _)) = rooms.message(&xml) {
+                assert!(!message.own, "{marker}");
+                assert!(message.legacy_room_sender.is_none(), "{marker}");
+            }
+        }
+        let (_, message, historical) = rooms.message(&forged(OWNER, STAMP, true)).unwrap();
+        assert!(historical && !message.own && message.legacy_room_sender.is_none());
+    }
+
+    #[test]
+    fn a_live_delayed_retraction_naming_another_member_is_dropped() {
+        let rooms = joined();
+        let retract = format!("{STAMP}<retract xmlns='urn:xmpp:message-retract:1' id='victim'/>");
+        assert!(rooms.message(&forged("friend@example.invalid", &retract, true)).is_none());
+    }
+
+    #[test]
+    fn the_rooms_own_archive_may_still_name_the_sender() {
+        let rooms = joined();
+        let archived = |real: &str, extra: &str| {
+            rooms.archived_message(ROOM, archive::ResultStanza {
+                xml: &forged(real, extra, false),
+                uid: "uid-1",
+                stamp: "2026-01-01T00:00:00Z",
+            })
+        };
+        let message = archived(OWNER, STAMP).unwrap();
+        assert!(message.own);
+        assert_eq!(message.legacy_room_sender.unwrap().author, OWNER);
+        let retract = "<retract xmlns='urn:xmpp:message-retract:1' id='victim'/>";
+        let message = archived("friend@example.invalid", retract).unwrap();
+        assert!(!message.own);
+        assert_eq!(message.legacy_room_sender.unwrap().author, "friend@example.invalid");
     }
 }
