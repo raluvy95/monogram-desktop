@@ -288,6 +288,7 @@
 
 .picker-section-toggle { padding: 6px 2px; margin-top: 6px; border-radius: 6px; }
 
+.picker-zoom-scrim { background: rgba(0, 0, 0, 0.6); }
 .picker-zoom { padding: 0; background: transparent; box-shadow: none; }
 
 .pack-editor-grid { background: transparent; }
