@@ -528,7 +528,7 @@ enum Body {
     Strict,
     HtmlPrefix,
 }
-/// `bot` lets X pages be asked the way a link-card crawler asks; used by Enhanced preview only.
+/// `bot` asks X and Instagram pages the way Telegram does; used by Enhanced preview only.
 async fn request(address: &str, limit: usize, mode: Body, permit: &Permit, bot: bool) -> Result<Response> {
     let mut url = safe_url(address)?;
     for redirects in 0..=4 {
@@ -556,13 +556,11 @@ async fn request(address: &str, limit: usize, mode: Body, permit: &Permit, bot: 
             .timeout(DEADLINE)
             .build()
             .map_err(|_| "HTTPS preview unavailable")?;
-        let agent = if matches!(
-            host,
-            "kkinstagram.com" | "www.kkinstagram.com" | "kkclip.com" | "www.kkclip.com"
-        ) {
-            "TelegramBot (Monogram-LinkPreview/1)"
-        } else if bot && matches!(host, "x.com" | "www.x.com" | "twitter.com" | "www.twitter.com" | "mobile.twitter.com") {
-            "Twitterbot/1.0"
+        // X and Instagram give link-card data to crawlers only. Embed helpers such as
+        // kkinstagram.com work by asking them the way Telegram does; with Enhanced preview this
+        // device asks the same way, directly, so no helper server sees the link.
+        let agent = if bot && platform_page(host) {
+            "TelegramBot (like TwitterBot)"
         } else {
             "Monogram-LinkPreview/1"
         };
@@ -1190,15 +1188,7 @@ fn direct_metadata(media: &Url, mime: &str, original: &Url) -> Result<HashMap<St
         .trim()
         .to_ascii_lowercase();
     let host = original.host_str().unwrap_or_default();
-    let site = if matches!(
-        host,
-        "kkinstagram.com" | "www.kkinstagram.com" | "kkclip.com" | "www.kkclip.com"
-    ) {
-        "KK Instagram"
-    } else {
-        host
-    };
-    let mut fields = HashMap::from([("og:site_name".into(), site.into())]);
+    let mut fields = HashMap::from([("og:site_name".into(), host.into())]);
     if matches!(mime.as_str(), "image/jpeg" | "image/png" | "image/webp") {
         fields.insert("og:type".into(), "photo".into());
         fields.insert("og:image".into(), media.to_string());
@@ -1211,7 +1201,7 @@ fn direct_metadata(media: &Url, mime: &str, original: &Url) -> Result<HashMap<St
     }
     Ok(fields)
 }
-/// Pages Enhanced preview treats specially: X, Twitter and Instagram. Third-party embed helpers
+/// Pages Enhanced preview reads directly: X, Twitter and Instagram. Third-party embed helpers
 /// such as kkinstagram.com are deliberately not included: they are proxies.
 fn platform_page(host: &str) -> bool {
     matches!(
