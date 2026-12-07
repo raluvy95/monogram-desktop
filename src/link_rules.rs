@@ -16,8 +16,21 @@ use std::{
     time::Duration,
 };
 
-/// Preferences → Privacy switch; on by default. Off means no request is ever made.
+/// Preferences → Privacy switch; off until the user turns it on. Off means no request is made and
+/// no downloaded list is read or compiled, so only the built-in rules apply.
 pub const PREFERENCE: &str = "update_link_rules";
+
+/// Whether the downloaded list may be fetched, stored rules read, or either used.
+pub(crate) fn enabled(store: &crate::storage::Store) -> bool {
+    store.pref(PREFERENCE, "false") == "true" && store.pref(crate::link_cleaner::PREFERENCE, "true") == "true"
+}
+
+/// Stops using a list that is already loaded, for when the switch is turned off.
+pub(crate) fn forget() {
+    if let Ok(mut current) = CURRENT.write() {
+        *current = None;
+    }
+}
 pub const SOURCE: &str = "https://rules2.clearurls.xyz/data.min.json";
 const CACHE_KEY: &str = "link_rules_json";
 const FETCHED_KEY: &str = "link_rules_fetched";
@@ -148,7 +161,11 @@ impl Ui {
     }
 
     async fn load_cached_link_rules(&self) {
-        let cached = self.store.read_snapshot(|store| Ok(store.pref(CACHE_KEY, ""))).await.unwrap_or_default();
+        let cached = self
+            .store
+            .read_snapshot(|store| Ok(if enabled(store) { store.pref(CACHE_KEY, "") } else { String::new() }))
+            .await
+            .unwrap_or_default();
         if cached.is_empty() {
             return;
         }
@@ -162,8 +179,7 @@ impl Ui {
         let (enabled, fetched) = self
             .store
             .read_snapshot(|store| {
-                let enabled = store.pref(PREFERENCE, "true") == "true" && store.pref(crate::link_cleaner::PREFERENCE, "true") == "true";
-                Ok((enabled, store.pref(FETCHED_KEY, "0").parse::<i64>().unwrap_or(0)))
+                Ok((enabled(store), store.pref(FETCHED_KEY, "0").parse::<i64>().unwrap_or(0)))
             })
             .await
             .unwrap_or((false, 0));
@@ -194,6 +210,16 @@ mod tests {
         "globalRules":{"urlPattern":".*","rules":["utm_[a-z]+","fbclid"],"referralMarketing":["ref_"],"exceptions":[]},
         "shop":{"urlPattern":"^https?://(?:[a-z0-9-]+\\.)*?shop\\.example","rules":["tag","(?<=a)b"],"exceptions":["^https://shop\\.example/keep"]},
         "blocked":{"urlPattern":"^https?://evil\\.example","completeProvider":true,"rules":[]}}}"#;
+
+    #[test]
+    fn a_new_account_neither_downloads_nor_reads_a_rule_list() {
+        let store = crate::storage::Store::open(true).unwrap();
+        assert!(!enabled(&store), "off until the user opts in");
+        store.set_pref(PREFERENCE, "true").unwrap();
+        assert!(enabled(&store));
+        store.set_pref(crate::link_cleaner::PREFERENCE, "false").unwrap();
+        assert!(!enabled(&store), "cleaning links off turns the list off too");
+    }
 
     #[test]
     fn rules_apply_only_to_their_provider_and_whole_names() {

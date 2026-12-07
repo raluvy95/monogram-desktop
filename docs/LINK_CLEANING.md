@@ -35,9 +35,10 @@ tracking list, never because it looks unfamiliar:
 
 ## Downloaded rules
 
-Besides the built-in lists, the app downloads the community ClearURLs rules
-(`https://rules2.clearurls.xyz/data.min.json`) at start-up when the stored copy is more than a day
-old, and checks again every six hours while it runs. The copy is kept in the preferences table
+Besides the built-in lists, the app can download the community ClearURLs rules
+(`https://rules2.clearurls.xyz/data.min.json`). This is off until the user turns it on. When it is
+on, the app downloads them at start-up when the stored copy is more than a day old, and checks
+again every six hours while it runs. The copy is kept in the preferences table
 (`link_rules_json`, `link_rules_fetched`), so the rules work offline after the first download.
 
 - Only `rules` and `referralMarketing` are used, for links matching the provider's `urlPattern`
@@ -46,6 +47,7 @@ old, and checks again every six hours while it runs. The copy is kept in the pre
   lookbehind) is skipped on its own.
 - One HTTPS request, no cookies, referrer or redirects, 30 s limit, 8 MiB cap. Data that does not
   parse into rules is discarded and the stored copy stays.
-- Preferences → Privacy → **Update link-cleaning rules** (`update_link_rules`, on by default)
-  turns it off; no request is made then, and turning off **Clean pasted links** stops it too. The
+- Preferences → Privacy → **Update link-cleaning rules** (`update_link_rules`, off by default)
+  turns it on. While it is off no request is made, and a copy stored earlier is neither read nor
+  compiled, so only the built-in rules apply. Turning off **Clean pasted links** stops it too. The
   request reveals the device's IP address to the rules host.

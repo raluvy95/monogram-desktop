@@ -1681,7 +1681,7 @@ impl Ui {
         let link_rules = adw::SwitchRow::builder()
             .title("Update link-cleaning rules")
             .subtitle("Download the ClearURLs tracking list once a day. Off: only the built-in list is used and nothing is requested")
-            .active(self.store.pref(crate::link_rules::PREFERENCE, "true") == "true")
+            .active(self.store.pref(crate::link_rules::PREFERENCE, "false") == "true")
             .build();
         let weak = Rc::downgrade(self);
         link_rules.connect_active_notify(move |row| {
@@ -1690,6 +1690,9 @@ impl Ui {
                     crate::link_rules::PREFERENCE,
                     if row.is_active() { "true" } else { "false" },
                 );
+                if !row.is_active() {
+                    crate::link_rules::forget();
+                }
             }
         });
         clean_links.bind_property("active", &link_rules, "sensitive").sync_create().build();
