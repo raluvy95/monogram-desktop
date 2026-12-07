@@ -180,6 +180,9 @@ impl Ui {
             column.append(&button);
         }
         popover.set_child(Some(&column));
+        // A popover parented to the button must be released with it, or GTK warns on teardown.
+        let held = popover.clone();
+        self.send_button.connect_destroy(move |_| held.unparent());
         for gesture in [gtk::GestureClick::builder().button(3).build().upcast::<gtk::EventController>(), gtk::GestureLongPress::new().upcast()] {
             let popover = popover.clone();
             if let Some(click) = gesture.downcast_ref::<gtk::GestureClick>() {
