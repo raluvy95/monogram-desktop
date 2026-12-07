@@ -63,27 +63,31 @@ fn target(location: &str) -> Option<Url> {
         .then_some(url)
 }
 
+/// A client that connects only to the address just checked, never through a proxy, and does not
+/// follow redirects by itself.
+async fn pinned_client(host: &str, total: Duration) -> Option<reqwest::Client> {
+    let addresses = tokio::net::lookup_host((host, 443)).await.ok()?.collect::<Vec<_>>();
+    if addresses.is_empty() || addresses.iter().any(|a| !public_address(a.ip())) {
+        return None;
+    }
+    crate::downloads::client_builder()
+        .no_proxy()
+        .tls_backend_native()
+        .http1_only()
+        .resolve(host, SocketAddr::new(addresses[0].ip(), 443))
+        .connect_timeout(Duration::from_secs(5))
+        .read_timeout(Duration::from_secs(5))
+        .timeout(total)
+        .build()
+        .ok()
+}
+
 /// The post's video file, if `page` is an X post that has one. One request that is not followed:
 /// only the `Location` header is read.
 pub(crate) async fn direct_media(page: &Url, permit: &Permit) -> Option<Url> {
     let endpoint = endpoint(page)?;
-    let host = endpoint.host_str()?.to_owned();
+    let client = pinned_client(endpoint.host_str()?, Duration::from_secs(8)).await?;
     permit.check().ok()?;
-    let addresses = tokio::net::lookup_host((host.as_str(), 443)).await.ok()?.collect::<Vec<_>>();
-    if addresses.is_empty() || addresses.iter().any(|a| !public_address(a.ip())) {
-        return None;
-    }
-    // No ambient proxy: it would bypass the address check above.
-    let client = crate::downloads::client_builder()
-        .no_proxy()
-        .tls_backend_native()
-        .http1_only()
-        .resolve(&host, SocketAddr::new(addresses[0].ip(), 443))
-        .connect_timeout(Duration::from_secs(5))
-        .read_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(8))
-        .build()
-        .ok()?;
     let response = client
         .get(endpoint)
         .header(header::USER_AGENT, "Monogram-LinkPreview/1")
@@ -96,6 +100,43 @@ pub(crate) async fn direct_media(page: &Url, permit: &Permit) -> Option<Url> {
         return None;
     }
     target(response.headers().get(header::LOCATION)?.to_str().ok()?)
+}
+
+/// The address the player should open for `video`: follows redirects itself, so each hop is
+/// checked (HTTPS, one of the platform's own media servers, a public address), and confirms the
+/// file is there with a one-byte range request. The player then makes its own connection to the
+/// final address.
+pub(crate) async fn resolve_stream(video: &Url) -> Option<Url> {
+    let mut url = video.clone();
+    for _ in 0..=3 {
+        if url.scheme() != "https" || !platform_media_host(url.host_str()?) {
+            return None;
+        }
+        let client = pinned_client(url.host_str()?, Duration::from_secs(10)).await?;
+        let response = client
+            .get(url.clone())
+            .header(header::USER_AGENT, "Monogram-LinkPreview/1")
+            .header(header::ACCEPT_ENCODING, "identity")
+            .header(header::RANGE, "bytes=0-0")
+            .send()
+            .await
+            .ok()?;
+        let status = response.status().as_u16();
+        if [301, 302, 303, 307, 308].contains(&status) {
+            let location = response.headers().get(header::LOCATION)?.to_str().ok()?;
+            url = crate::link_previews::safe_url(url.join(location).ok()?.as_str()).ok()?;
+            continue;
+        }
+        let kind = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let video = kind.starts_with("video/") || kind.starts_with("application/octet-stream");
+        return (matches!(status, 200 | 206) && video).then_some(url);
+    }
+    None
 }
 
 #[cfg(test)]

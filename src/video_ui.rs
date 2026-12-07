@@ -154,7 +154,8 @@ pub(crate) struct Playback {
     pub(crate) media: gtk::MediaStream,
     pub(crate) controls: gtk::Widget,
     pub(crate) replay: gtk::Button,
-    _input: VerifiedFile,
+    /// Kept open while a local file plays. A stream has none.
+    _input: Option<VerifiedFile>,
     pub(crate) expanded: Cell<bool>,
     inline_interactive: Cell<bool>,
     inline_users: Cell<usize>,
@@ -215,6 +216,37 @@ impl Playback {
     }
     pub(crate) fn new(input: VerifiedFile) -> Option<Rc<Self>> {Self::new_kind(input,false)}
     pub(crate) fn new_audio(input:VerifiedFile)->Option<Rc<Self>> {Self::new_kind(input,true)}
+    /// Streams an HTTPS video. The caller has already resolved the address and checked that it is
+    /// on a server it trusts (`platform_media::resolve_stream`); this is the one network address
+    /// the player is given. Network sources and adaptive demuxers stay disabled, so nothing found
+    /// inside the stream is followed. The sound is on: this is used after the user pressed play.
+    pub(crate) fn streaming(uri: &str) -> Option<Rc<Self>> {
+        if PLAYBACK_READY.get() != Some(&true) || !uri.starts_with("https://") {
+            return None;
+        }
+        let uri = CString::new(uri).ok()?;
+        let mut controls = std::ptr::null_mut();
+        let mut replay = std::ptr::null_mut();
+        let pointer = unsafe { monogram_video_new(uri.as_ptr(), &mut controls, &mut replay) };
+        if pointer.is_null() {
+            return None;
+        }
+        let media: gtk::MediaStream = unsafe { from_glib_full(pointer) };
+        let controls: gtk::Widget = unsafe { from_glib_none(controls) };
+        let replay: gtk::Button = unsafe { from_glib_none(replay.cast::<gtk::ffi::GtkButton>()) };
+        media.set_muted(false);
+        media.set_loop(false);
+        Some(Rc::new(Self {
+            media,
+            controls,
+            replay,
+            _input: None,
+            expanded: Cell::new(false),
+            inline_interactive: Cell::new(true),
+            prepared_at: Cell::new(None),
+            inline_users: Cell::new(0),
+        }))
+    }
     fn new_kind(input:VerifiedFile,audio:bool)->Option<Rc<Self>> {
         if PLAYBACK_READY.get()!=Some(&true) {return None;}
         {
@@ -240,7 +272,7 @@ impl Playback {
             media,
             controls,
             replay,
-            _input: input,
+            _input: Some(input),
             expanded: Cell::new(false),
             inline_interactive: Cell::new(false),
             prepared_at: Cell::new(None),

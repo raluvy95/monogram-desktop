@@ -65,6 +65,7 @@ mod link_preview_ui;
 mod link_metadata;
 mod link_previews;
 mod platform_media;
+mod preview_video;
 mod live_actions;
 mod lottie;
 mod markdown;

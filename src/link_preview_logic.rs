@@ -289,7 +289,7 @@ fn effective_permissions(
 fn automatic_preview_allowed(own: bool, chat: &Chat) -> bool {
     own || chat.contact || chat.group && chat.room_joined
 }
-fn executor() -> &'static tokio::runtime::Runtime {
+pub(crate) fn executor() -> &'static tokio::runtime::Runtime {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RUNTIME.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
