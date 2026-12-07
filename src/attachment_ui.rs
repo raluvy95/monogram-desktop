@@ -6,8 +6,9 @@ use std::{
     rc::Rc,
     time::Duration,
 };
-pub(crate) fn automatic_media_allowed(smoke: bool, own: bool, encrypted: bool, chat: &crate::model::Chat) -> bool {
-    !smoke && (own || encrypted || chat.contact || chat.group && chat.room_joined)
+/// Encryption alone is not trust: a stranger can encrypt, so only own, contact or joined-room chats qualify.
+pub(crate) fn automatic_media_allowed(smoke: bool, own: bool, _encrypted: bool, chat: &crate::model::Chat) -> bool {
+    !smoke && (own || chat.contact || chat.group && chat.room_joined)
 }
 pub(crate) fn download_status(status: Option<&Status>) -> String {
     match status {
@@ -638,6 +639,11 @@ mod automatic_media_tests {
         assert!(automatic_media_allowed(false,false,false,&chat));
         chat.contact=false;
         assert!(automatic_media_allowed(false,true,false,&chat));
-        assert!(automatic_media_allowed(false,false,true,&chat));
+    }
+    #[test]
+    fn encrypted_stranger_media_is_not_automatic() {
+        let chat = crate::model::Chat::default();
+        assert!(!automatic_media_allowed(false,false,true,&chat));
+        assert!(!automatic_media_allowed(false,false,false,&chat));
     }
 }

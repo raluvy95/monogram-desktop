@@ -1,7 +1,7 @@
 //! Account-owned preview jobs; GTK keeps cached cards while optional I/O runs off-thread.
 use crate::{
     link_previews::{self, Permit, Preview, Privacy},
-    model::Message,
+    model::{Chat, Message},
     storage::Store,
     ui::Ui,
 };
@@ -270,6 +270,12 @@ fn effective_permissions(
         (previous.0 && wanted.0, previous.1 && wanted.1)
     }
 }
+/// Whether a chat may start network preview fetches without the user asking. Fetching a link
+/// reveals the user's IP and read time to the link host, so strangers never qualify; encryption
+/// is not trust because anyone can encrypt. Cached previews are still shown regardless.
+fn automatic_preview_allowed(own: bool, chat: &Chat) -> bool {
+    own || chat.contact || chat.group && chat.room_joined
+}
 fn executor() -> &'static tokio::runtime::Runtime {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RUNTIME.get_or_init(|| {
@@ -462,6 +468,12 @@ impl Ui {
             .borrow()
             .get(&message.id)
             .is_some_and(|widget| self.in_chat_viewport(widget));
+        // Note-to-self counts as the user's own chat. Computed before borrowing the jobs.
+        let network_allowed = {
+            let state = self.state.borrow();
+            let chat = state.current();
+            automatic_preview_allowed(message.own || chat.jid == owner, chat)
+        };
         let cached = {
             let mut jobs = self.link_preview_jobs.borrow_mut();
             jobs.initialise(&owner, permissions);
@@ -470,7 +482,7 @@ impl Ui {
             let acknowledged = !message.own
                 || matches!(message.delivery.as_str(), "sent" | "delivered" | "read")
                 || (message.delivery == "stored" && self.state.borrow().current().jid == owner);
-            let permit = acknowledged
+            let permit = (acknowledged && network_allowed)
                 .then(|| {
                     jobs.policy
                         .as_ref()
@@ -865,6 +877,21 @@ impl Ui {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn automatic_preview_requires_own_contact_or_joined_room() {
+        let mut chat = Chat::default();
+        assert!(!automatic_preview_allowed(false, &chat), "stranger");
+        chat.contact = true;
+        assert!(automatic_preview_allowed(false, &chat), "contact");
+        chat.contact = false;
+        chat.group = true;
+        assert!(!automatic_preview_allowed(false, &chat), "unjoined room");
+        chat.room_joined = true;
+        assert!(automatic_preview_allowed(false, &chat), "joined room");
+        chat.group = false;
+        chat.room_joined = false;
+        assert!(automatic_preview_allowed(true, &chat), "own");
+    }
     #[test]
     fn bounded_cache_queue_recovery_and_atomic_settings() {
         let owner = "controller@example.invalid";
