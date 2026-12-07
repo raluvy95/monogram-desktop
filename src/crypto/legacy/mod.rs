@@ -140,8 +140,7 @@ pub(crate) fn skippable_reason(reason: &str) -> bool {
 fn probe_unavailable(error: &Error) -> bool {
     matches!(
         error,
-        Error::TrustRequired
-            | Error::InvalidBundle(_)
+        Error::InvalidBundle(_)
             | Error::Unavailable(NO_DEVICES | UNSUPPORTED)
             | Error::ContactAuthorization(_)
     )
@@ -289,7 +288,7 @@ impl Legacy {
         self.store.transaction(|tx| {
             tx.save(SEEN, peer, id, Some(key))?;
             let trust = device::trust(tx, peer, id, key)?;
-            if accept && trust == Trust::Undecided && tx.load(REJECTED, peer, id)?.is_none() {
+            if accept && trust == Trust::Undecided && device::blind_allowed(tx, peer, id)? {
                 tx.save(TRUSTED, peer, id, Some(key))?;
                 return Ok(Trust::Trusted);
             }
@@ -1350,6 +1349,11 @@ mod denial_tests {
     #[test]
     fn a_refusal_is_a_definitive_probe_answer_not_a_failure() {
         assert!(probe_unavailable(&Error::ContactAuthorization("carol@example.org".into())));
+    }
+
+    #[test]
+    fn unreviewed_keys_are_not_an_unavailable_probe_answer() {
+        assert!(!probe_unavailable(&Error::TrustRequired));
     }
 
     /// The real send path: `probe` fetches the contact's device list, the server refuses it, and

@@ -16,6 +16,8 @@ pub const SEEN: i32 = 9;
 pub const DEVICES: i32 = 10;
 pub const REJECTED: i32 = 11;
 pub const INCOMING: i32 = 12;
+/// Keys the user approved by hand.
+pub const VERIFIED: i32 = 13;
 const MAX: usize = 2 * 1024 * 1024;
 pub struct Store {
     db: Connection,
@@ -81,7 +83,7 @@ impl Tx<'_> {
         .expect("record scope")
     }
     fn valid(&self, kind: i32, peer: &str) -> Result<()> {
-        if !(IDENTITY..=INCOMING).contains(&kind)
+        if !(IDENTITY..=VERIFIED).contains(&kind)
             || peer.len() > 4096
             || (!peer.is_empty() && crate::protocol::bare(peer).ok().as_deref() != Some(peer))
         {

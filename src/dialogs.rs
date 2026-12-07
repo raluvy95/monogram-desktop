@@ -205,7 +205,7 @@ impl Ui {
         if peer != owner && room {
             let trust = adw::SwitchRow::builder()
                 .title("Automatically Trust Room Fingerprints")
-                .subtitle("Approves authenticated member and own-device keys for this room in Legacy OMEMO and OMEMO2; blocked fingerprints stay blocked")
+                .subtitle("Trusts the first key seen for each member in this room. Changed keys always need review. Blocked fingerprints stay blocked.")
                 .active(self.store.blind_trust(&owner, &peer).unwrap_or(false))
                 .build();
             let weak = Rc::downgrade(self);
@@ -239,7 +239,7 @@ impl Ui {
                 set_switch(row, &setting, false);
                 let confirm = adw::AlertDialog::builder()
                     .heading("Automatically Trust Room Fingerprints?")
-                    .body(format!("Approve authenticated member devices and your own authenticated devices for {target} in Legacy OMEMO and OMEMO2 without fingerprint verification. This applies only to this room, not as a global wildcard. Explicitly blocked fingerprints stay blocked."))
+                    .body(format!("Trust the first key seen for each member device of {target} in Legacy OMEMO and OMEMO2, without fingerprint verification. This applies only to this room. Changed keys always need review. If blind trust is off for a contact, that contact is not trusted by this setting. Blocked fingerprints stay blocked."))
                     .build();
                 confirm.add_responses(&[("cancel", "Cancel"), ("enable", "Enable Automatic Trust")]);
                 confirm.set_default_response(Some("cancel"));
@@ -268,7 +268,7 @@ impl Ui {
             let contact_access = crate::contact_access::valid_peer(&owner, &peer);
             let trust = adw::SwitchRow::builder()
                 .title("Blindly Trust This Contact")
-                .subtitle("Approves contact and own-device fingerprints for this conversation in all OMEMO versions")
+                .subtitle("Trusts the first key seen for each device of this contact in all OMEMO versions. Changed keys always need review.")
                 .active(self.store.blind_trust(&owner, &peer).unwrap_or(false))
                 .build();
             let weak = Rc::downgrade(self);
@@ -292,7 +292,7 @@ impl Ui {
                 set_switch(row, &setting, false);
                 let confirm = adw::AlertDialog::builder()
                     .heading("Enable Blind Trust for This Conversation?")
-                    .body(format!("Approve new devices and changed keys for {target} across all OMEMO versions, plus your own devices used in this conversation, without fingerprint verification. Explicitly blocked devices stay blocked."))
+                    .body(format!("Trust the first key seen for each device of {target} across all OMEMO versions, plus your own devices used in this conversation, without fingerprint verification. Changed keys always need review. After you approve any of {target}'s fingerprints by hand, their new devices need review too. Blocked devices stay blocked."))
                     .build();
                 confirm.add_responses(&[("cancel", "Cancel"), ("enable", "Enable Blind Trust")]);
                 confirm.set_default_response(Some("cancel"));

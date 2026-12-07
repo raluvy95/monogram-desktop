@@ -163,6 +163,20 @@ impl Store {
         peer: &str,
         conversation: Option<&str>,
     ) -> rusqlite::Result<bool> {
+        // A contact's explicit opt-out wins over any room setting.
+        if owner != peer
+            && self
+                .db
+                .query_row(
+                    "SELECT value='true' FROM preferences WHERE key=?",
+                    [format!("blind-trust:{owner}\n{peer}")],
+                    |row| row.get::<_, bool>(0),
+                )
+                .optional()?
+                == Some(false)
+        {
+            return Ok(false);
+        }
         Ok(self.blind_trust(owner, peer)?
             || conversation
                 .map(|scope| self.blind_trust(owner, scope))
@@ -997,7 +1011,8 @@ mod tests {
         for (account,target) in [(owner,peer),(owner,room),(owner,"other@conference.example.org"),("other@example.org",peer),("other@example.org",room)] {store.set_blind_trust(account,target,false).unwrap();}
         assert!(!store.blind_trust_for(owner, peer, Some(room)).unwrap());
         store.set_blind_trust(owner, room, true).unwrap();
-        assert!(store.blind_trust_for(owner, peer, Some(room)).unwrap());
+        assert!(!store.blind_trust_for(owner, peer, Some(room)).unwrap(), "A contact's opt-out beats the room");
+        assert!(store.blind_trust_for(owner, "new@example.org", Some(room)).unwrap());
         assert!(store.blind_trust_for(owner, owner, Some(room)).unwrap());
         assert!(!store.blind_trust_for(owner, peer, None).unwrap());
         assert!(

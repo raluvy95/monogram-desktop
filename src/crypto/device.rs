@@ -162,14 +162,18 @@ pub fn observe(
     let accept = blind_trust;
     store.transaction(|tx| {
         tx.save(SEEN, peer, device, Some(&bundle.identity))?;
-        if accept
-            && tx.load(REJECTED, peer, device)?.is_none()
-            && trust(tx, peer, device, &bundle.identity)? != Trust::Trusted
-        {
+        if accept && blind_allowed(tx, peer, device)? {
             tx.save(TRUSTED, peer, device, Some(&bundle.identity))?;
         }
         Ok(())
     })
+}
+/// Blind trust pins the first key of a device and never a contact the user verifies by hand:
+/// a changed key for a known device id, or a new device of a verified contact, needs review.
+pub(super) fn blind_allowed(tx: &Tx<'_>, peer: &str, device: u32) -> Result<bool> {
+    Ok(tx.load(REJECTED, peer, device)?.is_none()
+        && tx.load(TRUSTED, peer, device)?.is_none()
+        && tx.peer_ids(VERIFIED, peer)?.is_empty())
 }
 pub fn trust(tx: &Tx<'_>, peer: &str, device: u32, key: &[u8; 32]) -> Result<Trust> {
     address(peer, device)?;
@@ -236,6 +240,7 @@ pub fn decide(
                         },
                     )?;
                     tx.save(TRUSTED, peer, *device, Some(key))?;
+                    tx.save(VERIFIED, peer, *device, Some(key))?;
                 } else {
                     if !refused.chunks_exact(32).any(|k| k == key) {
                         if refused.len() == 4096 * 32 {
@@ -249,6 +254,12 @@ pub fn decide(
                         .is_some_and(|v| v.as_slice() == key)
                     {
                         tx.save(TRUSTED, peer, *device, None)?;
+                    }
+                    if tx
+                        .load(VERIFIED, peer, *device)?
+                        .is_some_and(|v| v.as_slice() == key)
+                    {
+                        tx.save(VERIFIED, peer, *device, None)?;
                     }
                 }
             }

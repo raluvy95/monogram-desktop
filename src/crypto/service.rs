@@ -231,7 +231,7 @@ impl From<pep::Error> for PreparationError {
 impl PreparationError {
     fn fallback(&self) -> bool {
         match self {
-            Self::NoDevices | Self::Crypto(Error::TrustRequired | Error::InvalidBundle(_)) => true,
+            Self::NoDevices | Self::Crypto(Error::InvalidBundle(_)) => true,
             Self::Pep(error) => error.access_denied() || error.unsupported(),
             Self::Crypto(_) => false,
         }

@@ -144,13 +144,19 @@ fn no_implicit_trust_and_stale_batch_decisions_are_atomic() {
     assert!(encrypt(&mut a, B, 202, &bb, b"Still blocked").is_err());
 }
 #[test]
-fn contact_blind_trust_replaces_only_the_approved_ratchet_and_preserves_blocks() {
+fn blind_trust_never_accepts_a_replaced_key_and_manual_approval_replaces_only_the_approved_ratchet() {
     let (mut a, _b, ab, old) = fixtures();
     assert!(encrypt(&mut a, B, 202, &old, b"Before rotation").unwrap().0);
     let mut replacement = store(B, 202);
     let next = device::prepare(&mut replacement, 1).unwrap();
     assert_ne!(next.identity, old.identity);
+    // A changed key for a known device id is never accepted blindly.
     device::observe(&mut a, B, 202, &next, true).unwrap();
+    assert!(matches!(
+        encrypt(&mut a, B, 202, &next, b"Not reviewed"),
+        Err(Error::TrustRequired)
+    ));
+    approve(&mut a, B, 202, &next);
     approve(&mut replacement, A, 101, &ab);
     let message = encrypt(&mut a, B, 202, &next, b"After rotation").unwrap();
     assert!(message.0);
@@ -205,6 +211,55 @@ fn contact_blind_trust_replaces_only_the_approved_ratchet_and_preserves_blocks()
         encrypt(&mut a, A, 303, &own_copy, b"Own block wins"),
         Err(Error::TrustRequired)
     ));
+}
+#[test]
+fn blind_trust_pins_the_first_key_only() {
+    let (mut a, mut b) = (store(A, 101), store(B, 202));
+    device::prepare(&mut a, 1).unwrap();
+    let first = device::prepare(&mut b, 1).unwrap();
+    device::observe(&mut a, B, 202, &first, true).unwrap();
+    assert_eq!(
+        a.transaction(|t| device::trust(t, B, 202, &first.identity)).unwrap(),
+        device::Trust::Trusted
+    );
+    let second = device::prepare(&mut store(B, 202), 1).unwrap();
+    device::observe(&mut a, B, 202, &second, true).unwrap();
+    assert_eq!(
+        a.transaction(|t| device::trust(t, B, 202, &second.identity)).unwrap(),
+        device::Trust::Undecided
+    );
+    assert!(matches!(
+        encrypt(&mut a, B, 202, &second, b"Changed key"),
+        Err(Error::TrustRequired)
+    ));
+}
+#[test]
+fn manual_approval_stops_blind_trust_of_new_devices() {
+    let (mut a, _b, _ab, _bb) = fixtures();
+    let fresh = device::prepare(&mut store(B, 303), 1).unwrap();
+    device::observe(&mut a, B, 303, &fresh, true).unwrap();
+    assert_eq!(
+        a.transaction(|t| device::trust(t, B, 303, &fresh.identity)).unwrap(),
+        device::Trust::Undecided
+    );
+    // Another contact without manual approvals still gets first-use trust.
+    let other = device::prepare(&mut store("carol@example.invalid", 404), 1).unwrap();
+    device::observe(&mut a, "carol@example.invalid", 404, &other, true).unwrap();
+    assert_eq!(
+        a.transaction(|t| device::trust(t, "carol@example.invalid", 404, &other.identity)).unwrap(),
+        device::Trust::Trusted
+    );
+}
+#[test]
+fn rejecting_a_key_clears_its_manual_approval() {
+    let (mut a, _b, _ab, bb) = fixtures();
+    device::decide(
+        &mut a,
+        &BTreeMap::from([(B.into(), BTreeMap::from([(202, bb.identity)]))]),
+        false,
+    )
+    .unwrap();
+    assert!(a.transaction(|t| t.peer_ids(VERIFIED, B)).unwrap().is_empty());
 }
 #[test]
 fn rotation_and_incomplete_state_preserve_identity() {
