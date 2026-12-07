@@ -306,7 +306,7 @@ impl Ui {
         let enhanced_account = owner.clone();
         let enhanced_row = adw::SwitchRow::builder()
             .title("Enhanced Preview")
-            .subtitle("Show the actual picture of X and Instagram posts instead of a thumbnail. Their servers see your IP address. Off until you turn it on, even with link embeds on")
+            .subtitle("Show the actual picture of X and Instagram posts instead of a thumbnail, and find the video of X posts. Off until you turn it on, even with link embeds on")
             .active(crate::link_preview_logic::enhanced_enabled(&self.store, &owner))
             .build();
         automatic
@@ -422,7 +422,7 @@ impl Ui {
             set_switch(row, &enhanced_changing, false);
             let dialog = adw::AlertDialog::builder()
                 .heading("Enable Enhanced Preview?")
-                .body("For X and Instagram posts this device loads the full-size picture from their media servers. They can see your IP address and when you read the message. Videos still play only when you press play.")
+                .body("For X and Instagram posts this device loads the full-size picture from their media servers, which can see your IP address and when you read the message. To find the video of an X post it also asks fxtwitter.com (FxEmbed), a third-party service, which sees the post's address and your IP address. Videos play only when you press play.")
                 .build();
             dialog.add_responses(&[("cancel", "Cancel"), ("enable", "Enable")]);
             dialog.set_default_response(Some("cancel"));

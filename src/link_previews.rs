@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Device-local previews. Port of mobile MonogramLinkPreviews/MonogramPreviewHttp;
 //! metadata never becomes an attachment or an outgoing XMPP payload.
-use crate::{model::Message, storage::Store};
+use crate::{
+    model::Message,
+    platform_media::{direct_media, platform_media_host, platform_page},
+    storage::Store,
+};
 use gtk::{gio, glib, prelude::*};
 use reqwest::{Url, header};
 use rusqlite::{OptionalExtension, params};
@@ -122,7 +126,7 @@ impl Permit {
     pub fn cancel(&self) {
         self.cancelled.send_replace(true);
     }
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         self.allowed().then_some(()).ok_or("Preview cancelled")
     }
     async fn cancellation(&self) {
@@ -1201,22 +1205,6 @@ fn direct_metadata(media: &Url, mime: &str, original: &Url) -> Result<HashMap<St
     }
     Ok(fields)
 }
-/// Pages Enhanced preview reads directly: X, Twitter and Instagram. Third-party embed helpers
-/// such as kkinstagram.com are deliberately not included: they are proxies.
-fn platform_page(host: &str) -> bool {
-    matches!(
-        host.strip_prefix("www.").unwrap_or(host),
-        "x.com" | "twitter.com" | "mobile.twitter.com" | "instagram.com"
-    )
-}
-/// Where those platforms keep their pictures: their own domains.
-fn platform_media_host(host: &str) -> bool {
-    let host = host.to_ascii_lowercase();
-    platform_page(&host)
-        || ["x.com", "twitter.com", "instagram.com", "twimg.com", "cdninstagram.com", "fbcdn.net"]
-            .iter()
-            .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
-}
 fn video_url(fields: &HashMap<String, String>, page: &Url) -> Option<Url> {
     let value = fields
         .get("og:video:secure_url")
@@ -1267,7 +1255,19 @@ async fn fetch_inner(address: &str, permit: &Permit, cancel: &gio::Cancellable, 
     let original = safe_url(address)?;
     let mut page_url = original.clone();
     let youtube = youtube_video_id(&original);
-    let html = request(
+    // Enhanced preview also asks where an X post's video file is, at the same time, so the
+    // preview's time budget is not spent twice (see `platform_media`).
+    let direct = async {
+        if enhanced {
+            tokio::time::timeout(Duration::from_secs(6), direct_media(&original, permit))
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        }
+    };
+    let (html, direct) = tokio::join!(request(
         original.as_str(),
         if youtube.is_some() {
             1024 * 1024
@@ -1277,8 +1277,7 @@ async fn fetch_inner(address: &str, permit: &Permit, cancel: &gio::Cancellable, 
         Body::HtmlPrefix,
         permit,
         enhanced,
-    )
-    .await;
+    ), direct);
     let mut fields = match html {
         Ok(response) => {
             let kind = response.mime.to_ascii_lowercase();
@@ -1405,6 +1404,15 @@ async fn fetch_inner(address: &str, permit: &Permit, cancel: &gio::Cancellable, 
             }
             page.thumbnail = Some(thumbnail);
         }
+    }
+    if rich
+        && page.media.is_none()
+        && let Some(video) = direct
+    {
+        let (width, height) = page.thumbnail.as_ref().map_or((1280, 720), |t| (t.width, t.height));
+        let mime = if video.path().to_ascii_lowercase().ends_with(".webm") { "video/webm" } else { "video/mp4" };
+        page.media = Some(Media { url: video.to_string(), mime: mime.into(), width, height });
+        page.kind = Kind::Video;
     }
     permit.check()?;
     if page.title.is_empty() && page.description.is_empty() && page.thumbnail.is_none() {
@@ -1724,21 +1732,6 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn enhanced_preview_hosts_match_whole_domains_only() {
-        for page in ["x.com", "www.x.com", "twitter.com", "mobile.twitter.com", "instagram.com"] {
-            assert!(platform_page(page), "{page}");
-        }
-        for page in ["kkinstagram.com", "kkclip.com", "evilx.com", "x.com.evil.org", "notinstagram.com", "t.co", "example.com"] {
-            assert!(!platform_page(page), "{page}");
-        }
-        for media in ["jf.x.com", "pbs.twimg.com", "video.twimg.com", "scontent.cdninstagram.com", "instagram.fbcdn.net", "twimg.com"] {
-            assert!(platform_media_host(media), "{media}");
-        }
-        for media in ["evil-x.com", "jf.x.com.evil.org", "evil-twimg.com", "twimg.com.evil.org", "fbcdn.net.evil.org", "cdninstagram.com.attacker.example", "example.com"] {
-            assert!(!platform_media_host(media), "{media}");
-        }
-    }
     #[test]
     fn title_only_metadata_does_not_create_empty_cards() {
         assert!(!useful_metadata(&metadata("<title>Blade0</title>")));
