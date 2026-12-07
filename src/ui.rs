@@ -841,8 +841,9 @@ impl Ui {
         });
         self.show_toast(toast);
     }
-    /// The toast for a room whose automatic encryption ended at plaintext. In a group with messages
-    /// to resend it offers Send Anyway; otherwise it explains how to send unencrypted.
+    /// The toast for a conversation whose automatic encryption ended at plaintext. In a group with
+    /// messages to resend it offers Send Anyway; a 1:1 chat has no one to leave out, so it only
+    /// explains how to send unencrypted.
     pub(crate) fn notice_downgrade_blocked(self: &Rc<Self>, peer: &str, ids: Vec<String>) {
         let in_group = self
             .state

@@ -8,14 +8,14 @@ use adw::prelude::*;
 use gtk::glib;
 use std::rc::Rc;
 
-/// Shown instead of sending when automatic selection could only offer plaintext for a room that has
-/// used encryption. The cause is often one member who has no usable keys, not the room itself.
-pub const DOWNGRADE_NOTICE: &str = "This room could not be fully encrypted, so nothing was sent. To send unencrypted anyway, choose Unencrypted in Conversation Security.";
-/// The toast for a room whose encryption was blocked; the reason is in Message Details.
+/// Shown instead of sending when automatic selection could only offer plaintext for a conversation that
+/// has used encryption. The cause is often one member or contact with no usable keys.
+pub const DOWNGRADE_NOTICE: &str = "This conversation could not be fully encrypted, so nothing was sent. To send unencrypted anyway, choose Unencrypted in Conversation Security.";
+/// The toast for a conversation whose encryption was blocked; the reason is in Message Details.
 pub const DOWNGRADE_TOAST: &str = crate::text_safety::NOT_SENT_TOAST;
-/// Shown in Message Details when automatic selection ended at plaintext for a room that has used
+/// Shown in Message Details when automatic selection ended at plaintext for a conversation that has used
 /// encryption and nothing was sent.
-pub const DOWNGRADE_REASON: &str = "This room could not be fully encrypted, so nothing was sent. Someone in it may have no usable keys, or it may no longer offer encryption. Send Anyway encrypts for everyone who has keys; choosing Unencrypted in Conversation Security sends in plain text.";
+pub const DOWNGRADE_REASON: &str = "This conversation could not be fully encrypted, so nothing was sent. Someone in it may have no usable keys, or it may no longer offer encryption. In a room, Send Anyway encrypts for everyone who has keys; choosing Unencrypted in Conversation Security sends in plain text.";
 
 impl Ui {
     pub(crate) fn update_send_button(&self) {
@@ -160,18 +160,20 @@ impl Ui {
         });
     }
 
-    /// Whether `mode` would silently downgrade a room that has used encryption (see
-    /// `Chat::downgrade_blocked`). The database is checked too, for rooms whose history predates
-    /// the flag and is no longer loaded.
+    /// Whether `mode` would silently downgrade a conversation that has used encryption (see
+    /// `Chat::downgrade_blocked`). The database is checked too, for conversations whose history
+    /// predates the flag and is no longer loaded.
     pub fn encryption_downgrade_blocked(&self, peer: &str, mode: Mode) -> bool {
         let state = self.state.borrow();
-        let Some(chat) = state.chats.iter().find(|chat| chat.jid == peer) else {
-            return false;
-        };
-        chat.downgrade_blocked(mode)
-            || (chat.group
-                && mode == Mode::Plain
-                && self.store.sent_encrypted(&state.account, peer).unwrap_or(true))
+        if state
+            .chats
+            .iter()
+            .find(|chat| chat.jid == peer)
+            .is_some_and(|chat| chat.downgrade_blocked(mode))
+        {
+            return true;
+        }
+        mode == Mode::Plain && self.store.sent_encrypted(&state.account, peer).unwrap_or(true)
     }
 
     pub fn update_encryption_check(&self) {
@@ -205,6 +207,7 @@ impl Ui {
             .set(self.encryption_revision.get().wrapping_add(1));
         let mut state = self.state.borrow_mut();
         if let Some(chat) = state.chats.iter_mut().find(|chat| chat.jid == peer) {
+            chat.encrypted_history |= chat.had_encryption();
             chat.sending_preference = Some(preference);
             chat.automatic_encryption = None;
             chat.encryption = preference.forced().is_some_and(Mode::encrypted);
@@ -223,6 +226,7 @@ impl Ui {
             .iter_mut()
             .find(|chat| chat.jid == peer && chat.encryption_preference() == Preference::Automatic)
         {
+            chat.encrypted_history |= chat.had_encryption();
             chat.automatic_encryption = None;
             chat.encryption = false;
         }

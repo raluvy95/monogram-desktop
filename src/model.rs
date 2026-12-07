@@ -378,9 +378,9 @@ impl Chat {
         self.encryption_preference().forced().or_else(|| {
             self.automatic_encryption
                 .and_then(|selection| selection.current(Utc::now().timestamp_millis()))
-                // A cached "plain" must not outlive the server's say-so for a room that has used
-                // encryption: probe again instead of trusting it.
-                .filter(|mode| !(self.group && *mode == Mode::Plain && self.had_encryption()))
+                // A cached "plain" must not outlive the server's say-so for a conversation that has
+                // used encryption: probe again instead of trusting it.
+                .filter(|mode| !(*mode == Mode::Plain && self.had_encryption()))
         })
     }
     /// Whether encryption was ever used in this chat: the sticky flag, the current setting, or an
@@ -390,10 +390,10 @@ impl Chat {
             || self.encryption
             || self.messages.iter().any(|m| m.own && m.mode().encrypted())
     }
-    /// Whether the automatic choice `mode` would be a downgrade to plaintext in a room that has
-    /// used encryption. Such a send is refused; the user must choose Unencrypted explicitly.
+    /// Whether the automatic choice `mode` would be a downgrade to plaintext in a conversation that
+    /// has used encryption. Such a send is refused; the user must choose Unencrypted explicitly.
     pub fn downgrade_blocked(&self, mode: Mode) -> bool {
-        self.group && mode == Mode::Plain && self.had_encryption()
+        mode == Mode::Plain && self.had_encryption()
     }
     /// Record an automatic choice. Only call this for a choice that is allowed.
     pub fn remember_selection(&mut self, mode: Mode) {
@@ -1078,12 +1078,24 @@ mod encryption_downgrade_tests {
     }
 
     #[test]
-    fn one_to_one_chats_keep_their_opportunistic_behaviour() {
+    fn a_one_to_one_chat_that_used_encryption_is_protected_like_a_room() {
+        let cached_plain = |chat: &mut Chat| {
+            chat.sending_preference = Some(Preference::Automatic);
+            chat.automatic_encryption = Some(Selection { mode: Mode::Plain, time_ms: Utc::now().timestamp_millis() });
+        };
         let mut chat = Chat { group: false, encryption: true, encrypted_history: true, ..Default::default() };
-        assert!(!chat.downgrade_blocked(Mode::Plain), "this change is about rooms");
-        chat.automatic_encryption = Some(Selection { mode: Mode::Plain, time_ms: Utc::now().timestamp_millis() });
-        chat.sending_preference = Some(Preference::Automatic);
+        assert!(chat.downgrade_blocked(Mode::Plain));
+        assert!(!chat.downgrade_blocked(Mode::Pq));
+        cached_plain(&mut chat);
+        assert_eq!(chat.selected_encryption(), None, "re-check instead of trusting the cached downgrade");
+        // An explicit choice of Unencrypted is still the override.
+        chat.sending_preference = Some(Preference::Plain);
         assert_eq!(chat.selected_encryption(), Some(Mode::Plain));
+        // A conversation that never used encryption stays opportunistic.
+        let mut never = Chat { group: false, ..Default::default() };
+        assert!(!never.downgrade_blocked(Mode::Plain));
+        cached_plain(&mut never);
+        assert_eq!(never.selected_encryption(), Some(Mode::Plain));
     }
 
     #[test]

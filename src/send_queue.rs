@@ -387,7 +387,7 @@ impl Ui {
                     return;
                 }
             };
-            // The server must not be able to talk an encrypted room into plaintext.
+            // The server must not be able to talk an encrypted conversation into plaintext.
             if selected.is_none() && ui.encryption_downgrade_blocked(&peer, mode) {
                 ui.fail_queued_downgrade(&owner, &peer, messages);
                 return;
@@ -500,8 +500,8 @@ impl Ui {
         });
     }
 
-    /// Automatic selection could only offer plaintext for a room that has used encryption: mark the
-    /// messages failed and, in a group, offer Send Anyway (still encrypted, without whoever has no
+    /// Automatic selection could only offer plaintext for a conversation that has used encryption: mark
+    /// the messages failed and, in a group, offer Send Anyway (still encrypted, without whoever has no
     /// usable keys). Plaintext is never chosen for the user.
     pub(crate) fn fail_queued_downgrade(
         self: &Rc<Self>,
