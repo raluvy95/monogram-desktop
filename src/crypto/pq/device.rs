@@ -30,7 +30,7 @@ pub struct Device {
     _lock: Option<File>,
 }
 
-fn identity_pin(classic: &[u8; 33], pq: &[u8]) -> Result<Vec<u8>> {
+pub(super) fn identity_pin(classic: &[u8; 33], pq: &[u8]) -> Result<Vec<u8>> {
     if pq.len() != signal::PQ_IDENTITY_PUBLIC_KEY_LEN {
         return Err(Error::Invalid("PQ hybrid identity"));
     }
@@ -40,6 +40,13 @@ fn identity_pin(classic: &[u8; 33], pq: &[u8]) -> Result<Vec<u8>> {
     pin.extend(classic);
     pin.extend(pq);
     Ok(pin)
+}
+fn verified_prefix(peer: &str) -> String {
+    use base64::Engine as _;
+    format!(
+        "verified/{}/",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(peer.as_bytes())
+    )
 }
 pub fn fingerprint(pin: &[u8]) -> Result<String> {
     if pin.len() != 2625 {
@@ -421,10 +428,9 @@ impl Device {
         tx.put(&format!("observed/{key}"), Some(&pin))?;
         let blocked = tx.get(&format!("blocked/{key}"))?.is_some();
         let previous = tx.get(&format!("trust/{key}"))?;
-        if blind
-            && !blocked
-            && previous.as_ref().map(|value| value.as_slice()) != Some(pin.as_slice())
-        {
+        // Blind trust is first use only: it never replaces a pin, and it never adds a device
+        // next to one the user verified by hand.
+        if blind && !blocked && previous.is_none() && tx.keys(&verified_prefix(peer))?.is_empty() {
             tx.put(&format!("trust/{key}"), Some(&pin))?;
             tx.put(&format!("session/{key}"), None)?;
             tx.put(&format!("identity/{key}"), None)?;
@@ -451,6 +457,8 @@ impl Device {
         let previous = tx.get(&format!("trust/{key}"))?;
         tx.put(&format!("trust/{key}"), approve.then_some(pin.as_slice()))?;
         tx.put(&format!("blocked/{key}"), (!approve).then_some(&[1][..]))?;
+        // Remember manual verification so blind trust stops accepting new devices for this peer.
+        tx.put(&format!("verified/{key}"), approve.then_some(pin.as_slice()))?;
         if !approve || previous.as_ref().map(|value| value.as_slice()) != Some(pin.as_slice()) {
             tx.put(&format!("session/{key}"), None)?;
             tx.put(&format!("identity/{key}"), None)?;
@@ -585,7 +593,7 @@ mod tests {
         let first = first_outer;
         let now = chrono::Utc::now().timestamp_millis();
         let received =
-            super::super::wire::receive(&mut bob, &first, A, B, now, Context::default(), false)
+            super::super::wire::receive(&mut bob, &first, A, B, now, Context::default())
                 .await
                 .unwrap();
         assert_eq!(
@@ -629,7 +637,7 @@ mod tests {
         reply_outer.append_child(reply);
         let reply = reply_outer;
         let received =
-            super::super::wire::receive(&mut alice, &reply, B, A, now, Context::default(), false)
+            super::super::wire::receive(&mut alice, &reply, B, A, now, Context::default())
                 .await
                 .unwrap();
         assert_eq!(
@@ -656,5 +664,105 @@ mod tests {
         assert!(tx.keys("signed/").unwrap().len() >= 2);
         assert!(tx.keys("last-resort/").unwrap().len() >= 2);
         assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    fn stored(device: &mut Device, record: &str, peer: &str, id: u32) -> Option<Vec<u8>> {
+        let key = native::peer_key(peer, id).unwrap();
+        let tx = device.begin().unwrap();
+        tx.get(&format!("{record}/{key}"))
+            .unwrap()
+            .map(|value| value.as_slice().to_vec())
+    }
+    #[test]
+    fn blind_trust_only_pins_the_first_key_of_a_device() {
+        let mut alice = Device::memory(A, 101).unwrap();
+        alice.prepare().unwrap();
+        let mut bob = Device::memory(B, 202).unwrap();
+        let first = Bundle::from_parts(bob.prepare().unwrap()).unwrap();
+        let mut impostor = Device::memory(B, 202).unwrap();
+        let other = Bundle::from_parts(impostor.prepare().unwrap()).unwrap();
+        assert_eq!(alice.observe(B, 202, &first, true).unwrap(), Trust::Trusted);
+        let pin = identity_pin(&first.identity, &first.pq_identity).unwrap();
+        let key = native::peer_key(B, 202).unwrap();
+        {
+            let tx = alice.begin().unwrap();
+            tx.put(&format!("session/{key}"), Some(b"session")).unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(
+            alice.observe(B, 202, &other, true).unwrap(),
+            Trust::Undecided,
+            "blind trust must not replace an existing pin"
+        );
+        assert_eq!(stored(&mut alice, "trust", B, 202).unwrap(), pin);
+        assert!(stored(&mut alice, "session", B, 202).is_some());
+        let rows = alice.review(B).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].fingerprint, other.fingerprint().unwrap());
+        assert_eq!(rows[0].trust, Trust::Undecided);
+    }
+    #[test]
+    fn blind_trust_does_not_add_devices_next_to_a_verified_one() {
+        let mut alice = Device::memory(A, 101).unwrap();
+        alice.prepare().unwrap();
+        let mut one = Device::memory(B, 202).unwrap();
+        let first = Bundle::from_parts(one.prepare().unwrap()).unwrap();
+        let mut two = Device::memory(B, 203).unwrap();
+        let second = Bundle::from_parts(two.prepare().unwrap()).unwrap();
+        assert_eq!(alice.observe(B, 202, &first, false).unwrap(), Trust::Undecided);
+        alice
+            .decide(B, 202, &first.fingerprint().unwrap(), true)
+            .unwrap();
+        assert_eq!(alice.observe(B, 203, &second, true).unwrap(), Trust::Undecided);
+        assert!(stored(&mut alice, "trust", B, 203).is_none());
+        alice
+            .decide(B, 202, &first.fingerprint().unwrap(), false)
+            .unwrap();
+        assert!(stored(&mut alice, "verified", B, 202).is_none());
+        assert_eq!(
+            alice.observe(B, 203, &second, true).unwrap(),
+            Trust::Trusted,
+            "without a verified device the first use of a key is trusted again"
+        );
+    }
+    #[tokio::test]
+    async fn message_identity_cannot_replace_a_pinned_device() {
+        let mut alice = Device::memory(A, 101).unwrap();
+        let alice_bundle = Bundle::from_parts(alice.prepare().unwrap()).unwrap();
+        let mut impostor = Device::memory(A, 101).unwrap();
+        impostor.prepare().unwrap();
+        let mut bob = Device::memory(B, 202).unwrap();
+        let bob_bundle = Bundle::from_parts(bob.prepare().unwrap()).unwrap();
+        bob.observe(A, 101, &alice_bundle, false).unwrap();
+        bob.decide(A, 101, &alice_bundle.fingerprint().unwrap(), true)
+            .unwrap();
+        impostor.observe(B, 202, &bob_bundle, true).unwrap();
+        let encrypted = super::super::wire::encrypt(
+            &mut impostor,
+            &plain(A, B, "forged", "forged"),
+            &[super::super::wire::Target {
+                peer: B.into(),
+                device: 202,
+                bundle: Some(bob_bundle),
+            }],
+            false,
+        )
+        .await
+        .unwrap();
+        let mut outer = plain(A, B, "forged", "");
+        outer.append_child(encrypted);
+        let pin = stored(&mut bob, "trust", A, 101).unwrap();
+        let result = super::super::wire::receive(
+            &mut bob,
+            &outer,
+            A,
+            B,
+            chrono::Utc::now().timestamp_millis(),
+            Context::default(),
+        )
+        .await;
+        assert!(matches!(result, Err(Error::TrustRequired)));
+        assert_eq!(stored(&mut bob, "trust", A, 101).unwrap(), pin);
+        assert_eq!(stored(&mut bob, "observed", A, 101).unwrap(), pin);
+        assert!(super::super::wire::pending(&mut bob).unwrap().is_empty());
     }
 }

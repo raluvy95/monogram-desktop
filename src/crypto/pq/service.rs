@@ -961,7 +961,28 @@ impl Worker {
         } else {
             &sender
         };
-        let blind = self.blind(&sender, Some(conversation))?;
+        // A message's own identity is never trusted. For a first-contact prekey message, take the
+        // sender's identity from their own PEP bundle (recorded under the blind policy) instead.
+        let local = self.local.as_ref().ok_or(Error::Incomplete)?;
+        let (local_id, owner) = (local.id, self.owner.clone());
+        if let Some(sid) = wire::prekey_sender(&frame.xml, &owner, local_id)
+            .filter(|sid| !(sender == owner && *sid == local_id))
+        {
+            let unknown = {
+                let key = native::peer_key(&sender, sid)?;
+                let tx = self.local.as_mut().ok_or(Error::Incomplete)?.begin()?;
+                tx.get(&format!("blocked/{key}"))?.is_none()
+                    && native::trust_record(&tx, &sender, sid)?.is_none()
+            };
+            if unknown && self.blind(&sender, Some(conversation))? {
+                // Failure only means receive() reports TrustRequired and the message is retried.
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    self.observe(&sender, sid, false, Some(conversation)),
+                )
+                .await;
+            }
+        }
         let received = wire::receive(
             self.local.as_mut().unwrap(),
             &frame.xml,
@@ -974,7 +995,6 @@ impl Worker {
                 receipt_to: frame.receipt_to,
                 room,
             },
-            blind,
         )
         .await?;
         self.deliver(received).await
@@ -1629,7 +1649,12 @@ mod actor_tests {
                 let local_bundle =
                     Bundle::from_parts(worker.local.as_mut().unwrap().prepare().unwrap()).unwrap();
                 let mut other = Device::memory(owner, 83).unwrap();
-                other.prepare().unwrap();
+                let other_bundle = Bundle::from_parts(other.prepare().unwrap()).unwrap();
+                // A message never vouches for its own key: first-use trust comes from the sender's
+                // own published bundle, which the worker finds cached here.
+                worker
+                    .bundles
+                    .insert((owner.into(), 83), (Instant::now(), Some(other_bundle)));
                 other.observe(owner, 81, &local_bundle, false).unwrap();
                 other
                     .decide(owner, 81, &local_bundle.fingerprint().unwrap(), true)

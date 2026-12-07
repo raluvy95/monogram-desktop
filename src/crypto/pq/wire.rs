@@ -437,6 +437,13 @@ impl Envelope {
         )))
     }
 }
+/// Sender device of a message whose key for this device starts a session (prekey message).
+pub fn prekey_sender(outer: &Element, owner: &str, device: u32) -> Option<u32> {
+    let envelope = Envelope::parse(outer, owner, device).ok()?;
+    envelope.wrapped[envelope.own]
+        .prekey
+        .then_some(envelope.sender_device)
+}
 pub async fn receive(
     device: &mut Device,
     outer: &Element,
@@ -444,7 +451,6 @@ pub async fn receive(
     destination: &str,
     timestamp: i64,
     context: Context,
-    blind: bool,
 ) -> Result<Received> {
     crate::crypto::address(sender, 1)?;
     crate::crypto::address(destination, 1)?;
@@ -457,7 +463,28 @@ pub async fn receive(
     }
     let envelope = Envelope::parse(outer, &device.owner, device.id)?;
     if let Some((identity, pq)) = envelope.authenticated_identity(sender)? {
-        device.observe_hybrid(sender, envelope.sender_device, &identity, &pq, blind)?;
+        // The identity is self-asserted by the message: it may only be recorded for review, never
+        // trusted or allowed to replace an existing pin.
+        let pin = super::device::identity_pin(&identity, &pq)?;
+        let tx = device.begin()?;
+        let current = native::trust_record(&tx, sender, envelope.sender_device)?;
+        let owner = sender == tx.owner;
+        drop(tx);
+        match current {
+            Some(current)
+                if current.len() != pin.len() || !openssl::memcmp::eq(current.as_slice(), &pin) =>
+            {
+                return Err(if owner {
+                    Error::OwnDeviceTrustRequired
+                } else {
+                    Error::TrustRequired
+                });
+            }
+            None if outer.attr("type") != Some("groupchat") => {
+                device.observe_hybrid(sender, envelope.sender_device, &identity, &pq, false)?;
+            }
+            _ => {}
+        }
     }
     let tx = device.begin()?;
     journal_space(&tx, 0)?;
@@ -734,7 +761,6 @@ mod interop_tests {
                     phone,
                     chrono::Utc::now().timestamp_millis(),
                     Context::default(),
-                    false,
                 )
                 .await
                 .unwrap();
@@ -771,7 +797,6 @@ mod interop_tests {
                         desktop,
                         timestamp,
                         Context::default(),
-                        false
                     )
                     .await
                     .is_err()
@@ -783,7 +808,6 @@ mod interop_tests {
                     desktop,
                     timestamp,
                     Context::default(),
-                    false,
                 )
                 .await
                 .unwrap();
@@ -816,7 +840,6 @@ mod interop_tests {
                     desktop,
                     chrono::Utc::now().timestamp_millis(),
                     Context::default(),
-                    false,
                 )
                 .await
                 .unwrap();
@@ -849,7 +872,6 @@ mod interop_tests {
                     desktop,
                     chrono::Utc::now().timestamp_millis(),
                     Context::default(),
-                    false,
                 )
                 .await
                 .unwrap();
