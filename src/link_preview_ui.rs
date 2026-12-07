@@ -306,7 +306,7 @@ impl Ui {
         let enhanced_account = owner.clone();
         let enhanced_row = adw::SwitchRow::builder()
             .title("Enhanced Preview")
-            .subtitle("Show the actual picture of X and Instagram posts instead of a thumbnail, and find the video of X posts. Off until you turn it on, even with link embeds on")
+            .subtitle("Show the actual picture of X and Instagram posts instead of a thumbnail, and find the video of X posts. Applies to messages from now on. Off until you turn it on, even with link embeds on")
             .active(crate::link_preview_logic::enhanced_enabled(&self.store, &owner))
             .build();
         automatic
@@ -422,7 +422,7 @@ impl Ui {
             set_switch(row, &enhanced_changing, false);
             let dialog = adw::AlertDialog::builder()
                 .heading("Enable Enhanced Preview?")
-                .body("For X and Instagram posts this device loads the full-size picture from their media servers, which can see your IP address and when you read the message. To find the video of an X post it also asks fxtwitter.com (FxEmbed), a third-party service, which sees the post's address and your IP address. Videos play only when you press play.")
+                .body("For X and Instagram posts this device loads the full-size picture from their media servers, which can see your IP address and when you read the message. To find the video of an X post it also asks fxtwitter.com (FxEmbed), a third-party service, which sees the post's address and your IP address. Videos play only when you press play. This applies only to messages from the moment you turn it on; earlier ones keep the preview they have.")
                 .build();
             dialog.add_responses(&[("cancel", "Cancel"), ("enable", "Enable")]);
             dialog.set_default_response(Some("cancel"));
@@ -565,6 +565,7 @@ mod tests {
             kind: Kind::Article,
             thumbnail: None,
             media: None,
+            enhanced: false,
         };
         let card = link_preview_card(&preview);
         assert_eq!(card.uri(), preview.url);
@@ -590,7 +591,7 @@ mod tests {
         let source="https://github.com/doromiert/monogram-desktop/pull/1";
         let body=wrap(source,"message-text");
         linkify_message_label(&body,source,&crate::link_previews::clickable_urls(source,None));
-        let preview=Preview{url:source.into(),display_url:source.into(),site_name:"GitHub".into(),title:"Pure-Rust sticker renderer, no Java in the Arch package, opt-in Discord emoji completion by raluvy95 · Pull Request #1 · doromiert/monogram-desktop".into(),description:"What changed Sticker renderer Replaces the rlottie C helper with src/bin/monogram-sticker-renderer.rs, which uses the pure-Rust rasterlottie crate. Protocol, size/frame limits, ...".into(),kind:Kind::Article,thumbnail:None,media:None};
+        let preview=Preview{url:source.into(),display_url:source.into(),site_name:"GitHub".into(),title:"Pure-Rust sticker renderer, no Java in the Arch package, opt-in Discord emoji completion by raluvy95 · Pull Request #1 · doromiert/monogram-desktop".into(),description:"What changed Sticker renderer Replaces the rlottie C helper with src/bin/monogram-sticker-renderer.rs, which uses the pure-Rust rasterlottie crate. Protocol, size/frame limits, ...".into(),kind:Kind::Article,thumbnail:None,media:None,enhanced:false};
         let card=link_preview_card(&preview);
         let bubble=crate::components::MessageBubble::new(crate::components::BubbleKind::Text);bubble.append(&body);bubble.append(&card);
         let meta=label("14:25","message-meta");meta.set_halign(gtk::Align::End);bubble.append(&meta);
@@ -632,7 +633,7 @@ mod tests {
         let source="https://x.com/stonetoss/status/2121649346471219227?a=OryBhoQnfblv81EkuT0&s=19";
         let body=wrap(source,"message-text");
         linkify_message_label(&body,source,&crate::link_previews::clickable_urls(source,None));
-        let preview=Preview{url:source.into(),display_url:"x.com/stonetoss/status/2121649346471219227".into(),site_name:"X (formerly Twitter)".into(),title:"Stoneto-ss Comics (@stonetoss)".into(),description:"Stoneto-ss Comics (@stonetoss) on X".into(),kind:Kind::Article,thumbnail:Some(Thumbnail{path:path.clone(),width:600,height:400}),media:None};
+        let preview=Preview{url:source.into(),display_url:"x.com/stonetoss/status/2121649346471219227".into(),site_name:"X (formerly Twitter)".into(),title:"Stoneto-ss Comics (@stonetoss)".into(),description:"Stoneto-ss Comics (@stonetoss) on X".into(),kind:Kind::Article,thumbnail:Some(Thumbnail{path:path.clone(),width:600,height:400}),media:None,enhanced:false};
         let card=link_preview_card(&preview);
         let bubble=crate::components::MessageBubble::new(crate::components::BubbleKind::Text);bubble.append(&body);bubble.append(&card);
         let meta=label("14:25","message-meta");meta.set_halign(gtk::Align::End);bubble.append(&meta);

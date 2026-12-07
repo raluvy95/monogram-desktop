@@ -60,6 +60,10 @@ pub struct Preview {
     pub thumbnail: Option<Thumbnail>,
     /// A validated direct MP4/WebM or locally constructed YouTube embed. Load only on explicit play.
     pub media: Option<Media>,
+    /// Built with Enhanced preview. A card without it is rebuilt for a message that arrived after
+    /// the user turned Enhanced preview on; older messages keep the card they have.
+    #[serde(default)]
+    pub enhanced: bool,
 }
 struct Policy {
     owner: String,
@@ -1377,9 +1381,11 @@ async fn fetch_inner(address: &str, permit: &Permit, cancel: &gio::Cancellable, 
         },
         thumbnail: None,
         media,
+        enhanced: false,
     };
     let image = fields.get("og:image").filter(|s| !s.is_empty());
     let rich = enhanced && platform_page(page_url.host_str().unwrap_or_default());
+    page.enhanced = rich;
     if image.is_some() {
         // Optional image failures preserve a useful text card and its original clickable link.
         if let Ok(thumbnail) = thumbnail(
@@ -1570,6 +1576,7 @@ pub fn embedded_preview(
         kind: Kind::Article,
         thumbnail,
         media: None,
+        enhanced: false,
     })
 }
 fn trim_images(dir: &std::path::Path) {
@@ -1900,6 +1907,7 @@ mod tests {
             kind: Kind::Article,
             thumbnail: None,
             media: None,
+            enhanced: false,
         };
         assert!(
             store

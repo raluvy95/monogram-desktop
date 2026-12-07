@@ -311,10 +311,24 @@ fn permissions(store: &Store, owner: &str) -> (bool, bool) {
 fn enhanced_key(owner: &str) -> String {
     format!("link-previews-enhanced:{owner}")
 }
+/// When the user turned Enhanced preview on, or `None` while it is off. The stored value is that
+/// moment (RFC 3339) or `false`.
+fn enhanced_since(store: &Store, owner: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(&store.pref(&enhanced_key(owner), "false"))
+        .ok()
+        .map(|since| since.with_timezone(&chrono::Utc))
+}
 /// Enhanced preview: the real picture of X and Instagram posts instead of a thumbnail. A separate
 /// choice that is off even when link previews are on, and only takes effect while they are.
 pub(crate) fn enhanced_enabled(store: &Store, owner: &str) -> bool {
-    store.pref(&enhanced_key(owner), "false") == "true"
+    enhanced_since(store, owner).is_some()
+}
+/// Enhanced preview reaches only messages dated after it was turned on. Turning it on never
+/// reaches back to look up links in messages that were already there.
+fn enhanced_applies(store: &Store, owner: &str, timestamp: &str) -> bool {
+    enhanced_since(store, owner).is_some_and(|since| {
+        chrono::DateTime::parse_from_rfc3339(timestamp).is_ok_and(|sent| sent >= since)
+    })
 }
 fn open_store(path: &Path, write: bool) -> rusqlite::Result<Store> {
     let flags = if write {
@@ -512,6 +526,13 @@ impl Ui {
         if let Some(metadata) = message.link_metadata.as_ref().filter(|metadata| metadata.url == url) {
             return self.embedded_link_preview(&owner, message, &url, metadata, permissions, visible);
         }
+        // New messages only: see `enhanced_applies`. A platform link whose card was built before
+        // the switch is looked up again only for such a message.
+        let applies = permissions.0 && enhanced_applies(&self.store, &owner, &message.timestamp);
+        let platform_link = link_previews::safe_url(&url)
+            .ok()
+            .and_then(|link| link.host_str().map(crate::platform_media::platform_page))
+            .unwrap_or(false);
         // Note-to-self counts as the user's own chat. Computed before borrowing the jobs.
         let network_allowed = {
             let state = self.state.borrow();
@@ -533,14 +554,19 @@ impl Ui {
                         .and_then(|policy| policy.ticket(message.encrypted))
                 })
                 .flatten();
+            let upgrade = applies
+                && platform_link
+                && permit.is_some()
+                && preview.as_ref().is_some_and(|preview| !preview.enhanced);
             let refresh = entry.is_none()
+                || upgrade
                 || permit.is_some()
                     && entry
                         .as_ref()
                         .is_some_and(|entry| entry.expires <= link_previews::now_ms());
             if refresh && let Some(db) = self.store.db.path().filter(|path| !path.is_empty()) {
                 jobs.next = jobs.next.wrapping_add(1);
-                let enhanced = permissions.0 && enhanced_enabled(&self.store, &owner);
+                let enhanced = applies;
                 let job = Job {
                     id: jobs.next,
                     epoch: jobs.epoch,
@@ -559,22 +585,15 @@ impl Ui {
         self.pump_link_previews();
         cached
     }
-    /// Saves the Enhanced preview choice. Cards already built without it are dropped so they
-    /// are looked up again.
+    /// Saves the Enhanced preview choice, stamped with the moment it was turned on. Nothing that
+    /// is already in a conversation is looked up again.
     pub(crate) fn set_enhanced_previews(self: &Rc<Self>, enabled: bool) -> bool {
         let owner = self.state.borrow().account.clone();
-        if owner.is_empty()
-            || self
+        !owner.is_empty()
+            && self
                 .store
-                .set_pref(&enhanced_key(&owner), if enabled { "true" } else { "false" })
-                .is_err()
-        {
-            return false;
-        }
-        let _ = self.store.db.execute("DELETE FROM link_previews WHERE account=?", [&owner]);
-        self.link_preview_jobs.borrow_mut().cancel();
-        self.prepare_link_previews();
-        true
+                .set_pref(&enhanced_key(&owner), &if enabled { crate::model::now() } else { "false".into() })
+                .is_ok()
     }
     /// Whether `peer` says it accepts XEP-0511 metadata inside encrypted messages. Any failure
     /// counts as no: a client that does not know the element may reject the whole message.
@@ -1101,8 +1120,25 @@ mod tests {
         store.migrate_chat_defaults(owner).unwrap();
         assert!(permissions(&store, owner).0);
         assert!(!enhanced_enabled(&store, owner), "a separate choice, off by default");
-        store.set_pref(&enhanced_key(owner), "true").unwrap();
+        store.set_pref(&enhanced_key(owner), &crate::model::now()).unwrap();
         assert!(enhanced_enabled(&store, owner));
+    }
+    #[test]
+    fn enhanced_preview_reaches_only_messages_from_after_it_was_turned_on() {
+        let store = Store::open(true).unwrap();
+        let owner = "newcomer@example.invalid";
+        let at = |text: &str| text.to_owned();
+        assert!(!enhanced_applies(&store, owner, &at("2030-01-01T00:00:00+00:00")), "off: nothing");
+        store.set_pref(&enhanced_key(owner), "2026-12-07T12:00:00.000000+00:00").unwrap();
+        assert!(!enhanced_applies(&store, owner, &at("2026-12-07T11:59:59.999999+00:00")), "an older message");
+        assert!(!enhanced_applies(&store, owner, &at("2026-01-01T00:00:00+00:00")), "history loaded later");
+        assert!(enhanced_applies(&store, owner, &at("2026-12-07T12:00:00.000000+00:00")));
+        assert!(enhanced_applies(&store, owner, &at("2026-12-07T15:30:00+03:00")), "other time zones compare by instant");
+        assert!(!enhanced_applies(&store, owner, &at("not a time")));
+        store.set_pref(&enhanced_key(owner), "true").unwrap();
+        assert!(!enhanced_enabled(&store, owner), "an old yes/no value is off, not 'everything'");
+        store.set_pref(&enhanced_key(owner), "false").unwrap();
+        assert!(!enhanced_applies(&store, owner, &at("2030-01-01T00:00:00+00:00")), "off again");
     }
     #[test]
     fn automatic_preview_requires_own_contact_or_joined_room() {
