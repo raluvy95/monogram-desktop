@@ -58,6 +58,9 @@ pub struct Message {
     pub inline_emoji: Option<crate::packs::InlineEmoji>,
     #[serde(default)]
     pub preview_spoilers: Option<crate::spoilers::Context>,
+    /// XEP-0511 metadata the sender attached for the message's first link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_metadata: Option<crate::link_metadata::LinkMetadata>,
     pub upload: Option<UploadDraft>,
     pub upload_caption_for: String,
     pub attachment: Option<crate::file_share::Attachment>,
@@ -111,6 +114,7 @@ impl Default for Message {
         Self {
             formatting: None,
             preview_spoilers: Some(crate::spoilers::Context::clear()),
+            link_metadata: None,
             inline_emoji: None,
             markable_id: String::new(),
             upload: None,

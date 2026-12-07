@@ -132,6 +132,7 @@ fn same_content(a: &Message, b: &Message) -> bool {
         && a.formatting == b.formatting
         && a.preview_spoilers == b.preview_spoilers
         && a.inline_emoji == b.inline_emoji
+        && a.link_metadata == b.link_metadata
         && a.unavailable == b.unavailable
         && a.pinned == b.pinned
         && a.options == b.options

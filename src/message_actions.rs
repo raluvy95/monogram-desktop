@@ -429,6 +429,7 @@ pub fn project(
         value.formatting = m.formatting.clone();
         value.preview_spoilers = m.preview_spoilers.clone();
         value.inline_emoji = m.inline_emoji.clone();
+        value.link_metadata = m.link_metadata.clone();
         value.forwarded = m.forwarded.clone();
         value.unsupported_attachment = m.unsupported_attachment;
         value.reply = m.reply.clone();
@@ -601,6 +602,7 @@ pub fn project(
 }
 pub fn scrub(message: &mut Message) {
     message.attachment = None;
+    message.link_metadata = None;
     message.forwarded = None;
     message.unsupported_attachment = false;
     message.retracted = true;

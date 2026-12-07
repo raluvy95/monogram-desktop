@@ -128,6 +128,7 @@ pub fn allowed(child: &Element) -> bool {
             | ("unstyled", "urn:xmpp:styling:0")
             | ("retract", "urn:xmpp:message-retract:1")
             | ("apply-to", "urn:xmpp:fasten:0")
+            | ("Description", crate::link_metadata::RDF)
     )
 }
 fn wrap(content: Element, from: &str, to: &str, padding: &str) -> Element {

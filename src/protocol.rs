@@ -341,6 +341,7 @@ fn normalize_content(
         .then(|| crate::packs::normalized_inline(xml, &m.text))
         .flatten();
     m.formatting = (!unavailable).then(|| crate::formatting::normalized(xml, &m.text)).flatten();
+    m.link_metadata = (!unavailable && !control && m.attachment.is_none()).then(|| crate::link_metadata::parse(xml)).flatten();
     m.preview_spoilers = if unavailable {
         None
     } else {
@@ -457,6 +458,9 @@ pub fn outgoing(peer: &str, message: &Message, quote: &str) -> Element {
     crate::formatting::decorate(message, &mut root);
     crate::read_markers::decorate(&mut root, message);
     crate::chat_states::decorate(&mut root);
+    if let Some(metadata) = &message.link_metadata {
+        root.append_child(crate::link_metadata::element(metadata));
+    }
     root
 }
 fn outgoing_content(peer: &str, message: &Message, quote: &str) -> Element {
@@ -1708,7 +1712,7 @@ impl Session {
                                     }
                                     continue;
                                 }
-                                if root.attr("type")==Some("get")&&root.get_child("query","http://jabber.org/protocol/disco#info").is_some(){let mut query=el("query","http://jabber.org/protocol/disco#info");for ns in [crate::stories::SOCIAL,crate::stories::NODE,"urn:xmpp:pubsub-social-feed:stories:0+notify",crate::packs::emoji_markup::NS,crate::legacy_inline::NS,"urn:xmpp:receipts",crate::read_markers::NS,REPLY,SID,"http://jabber.org/protocol/chatstates",crate::message_actions::CORRECT,crate::message_actions::REACTIONS,crate::message_actions::RETRACT,crate::polls::NS,crate::forwarding::NS,crate::file_share::NS,crate::file_share::VOICE,crate::rooms::invitations::DIRECT]{query.append_child(Element::builder("feature","http://jabber.org/protocol/disco#info").attr("var".try_into().expect("static XML attribute"),ns).build());}if legacy_ready{query.append_child(Element::builder("feature","http://jabber.org/protocol/disco#info").attr("var".try_into().unwrap(),"eu.siacs.conversations.axolotl.devicelist+notify").build());query.append_child(Element::builder("feature","http://jabber.org/protocol/disco#info").attr("var".try_into().unwrap(),legacy::NS).build());}if crypto_ready{query.append_child(Element::builder("feature","http://jabber.org/protocol/disco#info").attr("var".try_into().unwrap(),"urn:xmpp:omemo:2:devices+notify").build());query.append_child(Element::builder("feature","http://jabber.org/protocol/disco#info").attr("var".try_into().unwrap(),"urn:xmpp:omemo:2").build());}if pq_ready {for suffix in ["",":devices+notify",":bundles+notify",":pqxdh",":spqr",":bundle-v4",":kex-auth"]{query.append_child(Element::builder("feature","http://jabber.org/protocol/disco#info").attr("var".try_into().unwrap(),format!("{}{suffix}",crate::crypto::pq::NS)).build());}}send(&mut client,Element::builder("iq",NS).attr("to".try_into().expect("static XML attribute"),from).attr("type".try_into().expect("static XML attribute"),"result").attr("id".try_into().expect("static XML attribute"),id).append(query).build()).await;}
+                                if root.attr("type")==Some("get")&&root.get_child("query","http://jabber.org/protocol/disco#info").is_some(){let mut query=el("query","http://jabber.org/protocol/disco#info");for ns in [crate::stories::SOCIAL,crate::stories::NODE,"urn:xmpp:pubsub-social-feed:stories:0+notify",crate::packs::emoji_markup::NS,crate::legacy_inline::NS,"urn:xmpp:receipts",crate::read_markers::NS,REPLY,SID,"http://jabber.org/protocol/chatstates",crate::message_actions::CORRECT,crate::message_actions::REACTIONS,crate::message_actions::RETRACT,crate::polls::NS,crate::forwarding::NS,crate::file_share::NS,crate::file_share::VOICE,crate::rooms::invitations::DIRECT,crate::link_metadata::FEATURE]{query.append_child(Element::builder("feature","http://jabber.org/protocol/disco#info").attr("var".try_into().expect("static XML attribute"),ns).build());}if legacy_ready{query.append_child(Element::builder("feature","http://jabber.org/protocol/disco#info").attr("var".try_into().unwrap(),"eu.siacs.conversations.axolotl.devicelist+notify").build());query.append_child(Element::builder("feature","http://jabber.org/protocol/disco#info").attr("var".try_into().unwrap(),legacy::NS).build());}if crypto_ready{query.append_child(Element::builder("feature","http://jabber.org/protocol/disco#info").attr("var".try_into().unwrap(),"urn:xmpp:omemo:2:devices+notify").build());query.append_child(Element::builder("feature","http://jabber.org/protocol/disco#info").attr("var".try_into().unwrap(),"urn:xmpp:omemo:2").build());}if pq_ready {for suffix in ["",":devices+notify",":bundles+notify",":pqxdh",":spqr",":bundle-v4",":kex-auth"]{query.append_child(Element::builder("feature","http://jabber.org/protocol/disco#info").attr("var".try_into().unwrap(),format!("{}{suffix}",crate::crypto::pq::NS)).build());}}send(&mut client,Element::builder("iq",NS).attr("to".try_into().expect("static XML attribute"),from).attr("type".try_into().expect("static XML attribute"),"result").attr("id".try_into().expect("static XML attribute"),id).append(query).build()).await;}
                             }
                         }
                     }},

@@ -1018,9 +1018,26 @@ fn encode_preview_texture(texture: gdk::Texture) -> EncodedPreview {
         bytes: texture.save_to_png_bytes().as_ref().to_vec(),
     }
 }
+/// A PNG of at most `limit` bytes, shrinking until it fits, or `None`. For thumbnails that travel
+/// inside a message.
+pub(crate) fn shrink_png(bytes: Vec<u8>, limit: usize, cancel: &gio::Cancellable) -> Option<Vec<u8>> {
+    let mut decoder = Decoder::open_bytes(&glib::Bytes::from_owned(bytes), cancel).ok()?;
+    [240, 192, 144, 112, 80].into_iter().find_map(|edge| {
+        let png = encode_preview_texture(decoder.frame(edge).ok()?.texture).bytes;
+        (png.len() <= limit).then_some(png)
+    })
+}
 pub(crate) fn encode_link_preview(
     bytes: Vec<u8>,
     cancel: &gio::Cancellable,
+) -> Result<EncodedPreview, &'static str> {
+    encode_link_preview_at(bytes, cancel, 640)
+}
+/// As `encode_link_preview`, scaled to fit `edge` pixels.
+pub(crate) fn encode_link_preview_at(
+    bytes: Vec<u8>,
+    cancel: &gio::Cancellable,
+    edge: u32,
 ) -> Result<EncodedPreview, &'static str> {
     if bytes.len() > 2 * 1024 * 1024 || cancel.is_cancelled() {
         return Err("Preview image unavailable");
@@ -1042,7 +1059,7 @@ pub(crate) fn encode_link_preview(
     {
         return Err("Preview image unavailable");
     }
-    Ok(encode_preview_texture(decoder.frame(640)?.texture))
+    Ok(encode_preview_texture(decoder.frame(edge)?.texture))
 }
 /// First frame of a local video. Stories and the user's own uploads use this.
 pub(crate) fn encode_video_preview(

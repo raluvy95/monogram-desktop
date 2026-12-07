@@ -804,6 +804,9 @@ impl Rooms {
             .then(|| crate::packs::normalized_inline(xml, &message.text))
             .flatten();
         message.formatting = (!unavailable).then(|| crate::formatting::normalized(xml, &message.text)).flatten();
+        message.link_metadata = (!unavailable && message.attachment.is_none() && message.action.is_none())
+            .then(|| crate::link_metadata::parse(xml))
+            .flatten();
         message.preview_spoilers = if unavailable {
             None
         } else {

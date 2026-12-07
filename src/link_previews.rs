@@ -528,7 +528,8 @@ enum Body {
     Strict,
     HtmlPrefix,
 }
-async fn request(address: &str, limit: usize, mode: Body, permit: &Permit) -> Result<Response> {
+/// `bot` lets X pages be asked the way a link-card crawler asks; used by Enhanced preview only.
+async fn request(address: &str, limit: usize, mode: Body, permit: &Permit, bot: bool) -> Result<Response> {
     let mut url = safe_url(address)?;
     for redirects in 0..=4 {
         permit.check()?;
@@ -560,6 +561,8 @@ async fn request(address: &str, limit: usize, mode: Body, permit: &Permit) -> Re
             "kkinstagram.com" | "www.kkinstagram.com" | "kkclip.com" | "www.kkclip.com"
         ) {
             "TelegramBot (Monogram-LinkPreview/1)"
+        } else if bot && matches!(host, "x.com" | "www.x.com" | "twitter.com" | "www.twitter.com" | "mobile.twitter.com") {
+            "Twitterbot/1.0"
         } else {
             "Monogram-LinkPreview/1"
         };
@@ -981,7 +984,7 @@ fn entity(value: &str) -> Option<char> {
         _ => return None,
     })
 }
-fn clean(value: &str, limit: usize) -> String {
+pub(crate) fn clean(value: &str, limit: usize) -> String {
     let mut plain = String::new();
     let mut at = 0;
     while at < value.len() {
@@ -1208,6 +1211,22 @@ fn direct_metadata(media: &Url, mime: &str, original: &Url) -> Result<HashMap<St
     }
     Ok(fields)
 }
+/// Pages Enhanced preview treats specially: X, Twitter and Instagram, plus the two embed helpers
+/// people paste instead of Instagram links.
+fn platform_page(host: &str) -> bool {
+    matches!(
+        host.strip_prefix("www.").unwrap_or(host),
+        "x.com" | "twitter.com" | "mobile.twitter.com" | "instagram.com" | "kkinstagram.com" | "kkclip.com"
+    )
+}
+/// Where those platforms keep their pictures: their own domains, or the helper's own host.
+fn platform_media_host(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    platform_page(&host)
+        || ["twimg.com", "cdninstagram.com", "fbcdn.net"]
+            .iter()
+            .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
+}
 fn video_url(fields: &HashMap<String, String>, page: &Url) -> Option<Url> {
     let value = fields
         .get("og:video:secure_url")
@@ -1244,16 +1263,17 @@ impl Drop for DecodeCancel {
 }
 /// Run inside a Tokio runtime. Dropping/cancelling the fetch stops network I/O and
 /// cancels worker decoding; caller must also fence message identity before display.
-pub async fn fetch(address: &str, permit: &Permit) -> Result<Preview> {
+/// `enhanced` is the user's separate Enhanced preview choice (see `platform_page`).
+pub async fn fetch(address: &str, permit: &Permit, enhanced: bool) -> Result<Preview> {
     permit.check()?;
     let cancel = DecodeCancel(gio::Cancellable::new());
     tokio::select! {
         biased;
         _ = permit.cancellation() => Err("Preview cancelled"),
-        result = tokio::time::timeout(DEADLINE, fetch_inner(address,permit,&cancel.0)) => result.unwrap_or(Err("Preview deadline exceeded")),
+        result = tokio::time::timeout(DEADLINE, fetch_inner(address,permit,&cancel.0,enhanced)) => result.unwrap_or(Err("Preview deadline exceeded")),
     }
 }
-async fn fetch_inner(address: &str, permit: &Permit, cancel: &gio::Cancellable) -> Result<Preview> {
+async fn fetch_inner(address: &str, permit: &Permit, cancel: &gio::Cancellable, enhanced: bool) -> Result<Preview> {
     let original = safe_url(address)?;
     let mut page_url = original.clone();
     let youtube = youtube_video_id(&original);
@@ -1266,6 +1286,7 @@ async fn fetch_inner(address: &str, permit: &Permit, cancel: &gio::Cancellable) 
         },
         Body::HtmlPrefix,
         permit,
+        enhanced,
     )
     .await;
     let mut fields = match html {
@@ -1301,7 +1322,7 @@ async fn fetch_inner(address: &str, permit: &Permit, cancel: &gio::Cancellable) 
         let endpoint = format!(
             "https://www.youtube.com/oembed?url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3D{id}&format=json"
         );
-        let response = request(&endpoint, 64 * 1024, Body::Strict, permit).await?;
+        let response = request(&endpoint, 64 * 1024, Body::Strict, permit, false).await?;
         if !response
             .mime
             .to_ascii_lowercase()
@@ -1369,6 +1390,7 @@ async fn fetch_inner(address: &str, permit: &Permit, cancel: &gio::Cancellable) 
         media,
     };
     let image = fields.get("og:image").filter(|s| !s.is_empty());
+    let rich = enhanced && platform_page(page_url.host_str().unwrap_or_default());
     if image.is_some() {
         // Optional image failures preserve a useful text card and its original clickable link.
         if let Ok(thumbnail) = thumbnail(
@@ -1377,9 +1399,14 @@ async fn fetch_inner(address: &str, permit: &Permit, cancel: &gio::Cancellable) 
             image,
             permit,
             cancel,
+            rich,
         )
         .await
         {
+            // A full-size picture is shown as the post's picture, not as a side thumbnail.
+            if thumbnail.width.max(thumbnail.height) > 640 && page.kind == Kind::Article {
+                page.kind = Kind::Photo;
+            }
             if direct_video.is_some()
                 && let Some(media) = page.media.as_mut()
             {
@@ -1444,19 +1471,22 @@ async fn thumbnail(
     image: Option<&String>,
     permit: &Permit,
     cancel: &gio::Cancellable,
+    rich: bool,
 ) -> Result<Thumbnail> {
     permit.check()?;
     // Only still images are decoded for a remote preview, and they go through the sandboxed
     // image loader. A page's `og:video` is never downloaded or handed to a media decoder, since
     // that would run GStreamer on bytes chosen by a stranger inside the main process.
     let image = image.ok_or("Preview image unavailable")?;
-    let response = {
+    let (response, wide) = {
         let url = safe_url(
             page.join(image)
                 .map_err(|_| "Invalid preview image")?
                 .as_str(),
         )?;
-        let response = request(url.as_str(), IMAGE_LIMIT, Body::Strict, permit).await?;
+        let response = request(url.as_str(), IMAGE_LIMIT, Body::Strict, permit, false).await?;
+        // Only the platforms' own media servers are decoded at the larger size.
+        let wide = rich && platform_media_host(url.host_str().unwrap_or_default());
         if !matches!(
             response
                 .mime
@@ -1470,14 +1500,17 @@ async fn thumbnail(
         ) {
             return Err("Unsupported preview image");
         }
-        response
+        (response, wide)
     };
     let permit = permit.clone();
     let cancel = cancel.clone();
     let address = original.to_string();
     tokio::task::spawn_blocking(move || {
         permit.check()?;
-        let encoded = crate::image_loader::encode_link_preview(response.bytes, &cancel)?;
+        let mut encoded = crate::image_loader::encode_link_preview_at(response.bytes.clone(), &cancel, if wide { 1280 } else { 640 })?;
+        if wide && encoded.bytes.len() > IMAGE_LIMIT {
+            encoded = crate::image_loader::encode_link_preview_at(response.bytes, &cancel, 640)?;
+        }
         permit.check()?;
         if cancel.is_cancelled() || encoded.bytes.len() > IMAGE_LIMIT {
             return Err("Preview cancelled");
@@ -1503,6 +1536,43 @@ async fn thumbnail(
     })
     .await
     .map_err(|_| "Preview image unavailable")?
+}
+/// The card for metadata the sender attached (XEP-0511). Blocking, and no network: the image is
+/// an embedded `data:` URI that goes through the same sandboxed decoder as a fetched thumbnail.
+/// The shown name is always the link's real host, whatever the sender wrote.
+pub fn embedded_preview(
+    owner: &str,
+    key: &str,
+    metadata: &crate::link_metadata::LinkMetadata,
+    cancel: &gio::Cancellable,
+) -> Result<Preview> {
+    let url = safe_url(&metadata.url)?;
+    let host: String = url.host_str().unwrap_or_default().into();
+    let thumbnail = metadata.image_bytes().and_then(|bytes| {
+        let encoded = crate::image_loader::encode_link_preview(bytes, cancel).ok()?;
+        let _guard = crate::downloads::CACHE_IO.lock().unwrap();
+        let dir = directory(owner).ok()?;
+        let path = image_path(owner, key).ok()?;
+        let temporary = Temporary(dir.join(format!(".{}.tmp", uuid::Uuid::new_v4())));
+        write_private(&temporary.0, &encoded.bytes).ok()?;
+        fs::rename(&temporary.0, &path).ok()?;
+        trim_images(&dir);
+        Some(Thumbnail {
+            path,
+            width: encoded.width,
+            height: encoded.height,
+        })
+    });
+    Ok(Preview {
+        url: url.to_string(),
+        display_url: host.clone(),
+        site_name: host,
+        title: metadata.title.clone(),
+        description: metadata.description.clone(),
+        kind: Kind::Article,
+        thumbnail,
+        media: None,
+    })
 }
 fn trim_images(dir: &std::path::Path) {
     let Ok(entries) = fs::read_dir(dir) else {
@@ -1569,8 +1639,8 @@ impl Store {
                 || !thumb.path.is_file()
                 || thumb.width == 0
                 || thumb.height == 0
-                || thumb.width > 640
-                || thumb.height > 640
+                || thumb.width > 1280
+                || thumb.height > 1280
         }) {
             preview.thumbnail = None;
         }
@@ -1664,6 +1734,21 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn enhanced_preview_hosts_match_whole_domains_only() {
+        for page in ["x.com", "www.x.com", "twitter.com", "mobile.twitter.com", "instagram.com", "kkinstagram.com"] {
+            assert!(platform_page(page), "{page}");
+        }
+        for page in ["evilx.com", "x.com.evil.org", "notinstagram.com", "t.co", "example.com"] {
+            assert!(!platform_page(page), "{page}");
+        }
+        for media in ["pbs.twimg.com", "video.twimg.com", "scontent.cdninstagram.com", "instagram.fbcdn.net", "twimg.com"] {
+            assert!(platform_media_host(media), "{media}");
+        }
+        for media in ["evil-twimg.com", "twimg.com.evil.org", "fbcdn.net.evil.org", "cdninstagram.com.attacker.example", "example.com"] {
+            assert!(!platform_media_host(media), "{media}");
+        }
+    }
     #[test]
     fn title_only_metadata_does_not_create_empty_cards() {
         assert!(!useful_metadata(&metadata("<title>Blade0</title>")));
@@ -1893,7 +1978,7 @@ mod tests {
                     .is_ok()
             );
             assert_eq!(
-                fetch("https://example.org/", &permit).await.unwrap_err(),
+                fetch("https://example.org/", &permit, false).await.unwrap_err(),
                 "Preview cancelled"
             );
         });

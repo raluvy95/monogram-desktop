@@ -244,7 +244,7 @@ fn consent(
         } else {
             "Enable Automatic Link Embeds?"
         })
-        .body("The linked destination and thumbnail host can see your IP address and the full requested URL, including its query. Preview metadata stays on this device and is never added to the XMPP message.")
+        .body("When this device looks up a link, the linked destination and thumbnail host can see your IP address and the full requested URL, including its query. A preview of a link you send is attached to the message, so the title, description and a small thumbnail are visible to the people you send it to.")
         .build();
     dialog.add_responses(&[("cancel", "Cancel"), ("enable", "Enable")]);
     dialog.set_default_response(Some("cancel"));
@@ -283,12 +283,12 @@ impl Ui {
         let group = adw::PreferencesGroup::builder()
             .title("Link Previews")
             .description(
-                "Previews are fetched directly from the linked website and cached only on this device.",
+                "Off by default. When on, this device looks up links itself and attaches the preview to messages you send, so the people you write to see it without contacting the site. Previews that arrive with a message are always shown.",
             )
             .build();
         let automatic = adw::SwitchRow::builder()
             .title("Automatic Link Embeds")
-            .subtitle("Show a native preview for the first HTTPS link in a message")
+            .subtitle("Look up the first HTTPS link in messages you send, and in messages from contacts and joined rooms that came without a preview")
             .active(enabled)
             .build();
         let encrypted_row = adw::SwitchRow::builder()
@@ -303,6 +303,16 @@ impl Ui {
 
         let generation = self.generation.get();
         let owner = self.state.borrow().account.clone();
+        let enhanced_account = owner.clone();
+        let enhanced_row = adw::SwitchRow::builder()
+            .title("Enhanced Preview")
+            .subtitle("Show the actual picture of X and Instagram posts instead of a thumbnail. Their servers see your IP address. Off until you turn it on, even with link embeds on")
+            .active(crate::link_preview_logic::enhanced_enabled(&self.store, &owner))
+            .build();
+        automatic
+            .bind_property("active", &enhanced_row, "sensitive")
+            .sync_create()
+            .build();
         let controls = PermissionControls {
             automatic: automatic.downgrade(),
             encrypted: encrypted_row.downgrade(),
@@ -390,8 +400,47 @@ impl Ui {
             }
         });
 
+        let enhanced_changing = Rc::new(Cell::new(false));
+        let weak = Rc::downgrade(self);
+        enhanced_row.connect_active_notify(move |row| {
+            if enhanced_changing.get() {
+                return;
+            }
+            let Some(ui) = weak
+                .upgrade()
+                .filter(|ui| same_owner(ui, &enhanced_account, generation))
+            else {
+                return;
+            };
+            if !row.is_active() {
+                if !ui.set_enhanced_previews(false) {
+                    set_switch(row, &enhanced_changing, true);
+                }
+                return;
+            }
+            // The switch only shows on once the choice is saved.
+            set_switch(row, &enhanced_changing, false);
+            let dialog = adw::AlertDialog::builder()
+                .heading("Enable Enhanced Preview?")
+                .body("For X and Instagram posts this device loads the full-size picture from their media servers. They can see your IP address and when you read the message. Videos still play only when you press play.")
+                .build();
+            dialog.add_responses(&[("cancel", "Cancel"), ("enable", "Enable")]);
+            dialog.set_default_response(Some("cancel"));
+            dialog.set_response_appearance("enable", adw::ResponseAppearance::Suggested);
+            let (weak, row, changing) = (Rc::downgrade(&ui), row.downgrade(), enhanced_changing.clone());
+            dialog.connect_response(Some("enable"), move |_, _| {
+                if let (Some(ui), Some(row)) = (weak.upgrade(), row.upgrade())
+                    && ui.set_enhanced_previews(true)
+                {
+                    set_switch(&row, &changing, true);
+                }
+            });
+            dialog.present(Some(&ui.window));
+        });
+
         group.add(&automatic);
         group.add(&encrypted_row);
+        group.add(&enhanced_row);
         group
     }
 }

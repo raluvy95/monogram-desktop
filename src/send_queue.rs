@@ -413,6 +413,8 @@ impl Ui {
                 }
             }
             for message in messages {
+                // Looked up before the stored row is read, so a message removed meanwhile is skipped.
+                let metadata = ui.link_metadata_for_send(&peer, &message, mode).await;
                 // A user may remove a queued message while the key check is running.
                 let Some(mut current) =
                     ui.store
@@ -429,6 +431,7 @@ impl Ui {
                     continue;
                 };
                 current.set_encryption(mode, fingerprint.clone());
+                current.link_metadata = metadata;
                 current.outbox_pending = false;
                 current.delivery = "sending".into();
                 if current.upload.is_some() {

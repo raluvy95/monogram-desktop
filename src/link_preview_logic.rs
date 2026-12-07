@@ -1,6 +1,7 @@
 //! Account-owned preview jobs; GTK keeps cached cards while optional I/O runs off-thread.
 use crate::{
     link_previews::{self, Permit, Preview, Privacy},
+    link_metadata::LinkMetadata,
     model::{Chat, Message},
     storage::Store,
     ui::Ui,
@@ -8,6 +9,7 @@ use crate::{
 use gtk::glib;
 use rusqlite::params;
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     rc::Rc,
@@ -32,6 +34,11 @@ struct Job {
     url: String,
     permit: Option<Permit>,
     db: PathBuf,
+    /// Metadata the sender attached, with the link it is for. `url` is then a per-message cache
+    /// key, so a stranger's card is never shown for the same link in another message.
+    embedded: Option<(String, LinkMetadata)>,
+    /// Enhanced preview was on when this job was made.
+    enhanced: bool,
 }
 #[derive(Default)]
 pub struct Jobs {
@@ -50,6 +57,12 @@ pub struct Jobs {
     history_idle: bool,
     history_active: Option<(u64, Permit)>,
     history_attempts: VecDeque<HistoryAttempt>,
+}
+/// How long sending waits for a link lookup before the message goes out without a preview.
+const SEND_LOOKUP: Duration = Duration::from_secs(8);
+thread_local! {
+    /// Contacts that did or did not say they accept XEP-0511 metadata, and when we asked.
+    static ACCEPTS_METADATA: RefCell<HashMap<String, (Instant, bool)>> = RefCell::new(HashMap::new());
 }
 const CACHE_LIMIT: usize = 256;
 const QUEUE_LIMIT: usize = 150;
@@ -287,11 +300,21 @@ fn executor() -> &'static tokio::runtime::Runtime {
             .expect("preview executor")
     })
 }
+/// Previews that make this device contact a website are off until the user turns them on.
+/// Showing metadata a sender attached needs no request, so it is always on.
 fn permissions(store: &Store, owner: &str) -> (bool, bool) {
     (
-        store.pref(&format!("link-previews-enabled:{owner}"), "true") == "true",
+        store.pref(&format!("link-previews-enabled:{owner}"), "false") == "true",
         store.pref(&format!("link-previews-encrypted:{owner}"), "true") == "true",
     )
+}
+fn enhanced_key(owner: &str) -> String {
+    format!("link-previews-enhanced:{owner}")
+}
+/// Enhanced preview: the real picture of X and Instagram posts instead of a thumbnail. A separate
+/// choice that is off even when link previews are on, and only takes effect while they are.
+pub(crate) fn enhanced_enabled(store: &Store, owner: &str) -> bool {
+    store.pref(&enhanced_key(owner), "false") == "true"
 }
 fn open_store(path: &Path, write: bool) -> rusqlite::Result<Store> {
     let flags = if write {
@@ -310,6 +333,20 @@ fn open_store(path: &Path, write: bool) -> rusqlite::Result<Store> {
     Ok(Store { db })
 }
 async fn load(job: &Job) -> Option<Entry> {
+    if let Some((_, metadata)) = &job.embedded {
+        let (owner, key, metadata) = (job.owner.clone(), job.url.clone(), metadata.clone());
+        let preview = tokio::task::spawn_blocking(move || {
+            link_previews::embedded_preview(&owner, &key, &metadata, &gtk::gio::Cancellable::new()).ok()
+        })
+        .await
+        .ok()
+        .flatten()?;
+        return Some(Entry {
+            preview: Some(preview),
+            expires: i64::MAX,
+            used: 0,
+        });
+    }
     let (owner, url, db) = (job.owner.clone(), job.url.clone(), job.db.clone());
     let mut cached = tokio::task::spawn_blocking(move || {
         let store = open_store(&db, false).ok()?;
@@ -331,7 +368,7 @@ async fn load(job: &Job) -> Option<Entry> {
     if !permit.allowed() {
         return None;
     }
-    let fetched = link_previews::fetch(&job.url, permit).await.ok();
+    let fetched = link_previews::fetch(&job.url, permit, job.enhanced).await.ok();
     if !permit.allowed() {
         return None;
     }
@@ -468,6 +505,9 @@ impl Ui {
             .borrow()
             .get(&message.id)
             .is_some_and(|widget| self.in_chat_viewport(widget));
+        if let Some(metadata) = message.link_metadata.as_ref().filter(|metadata| metadata.url == url) {
+            return self.embedded_link_preview(&owner, message, &url, metadata, permissions, visible);
+        }
         // Note-to-self counts as the user's own chat. Computed before borrowing the jobs.
         let network_allowed = {
             let state = self.state.borrow();
@@ -496,6 +536,7 @@ impl Ui {
                         .is_some_and(|entry| entry.expires <= link_previews::now_ms());
             if refresh && let Some(db) = self.store.db.path().filter(|path| !path.is_empty()) {
                 jobs.next = jobs.next.wrapping_add(1);
+                let enhanced = permissions.0 && enhanced_enabled(&self.store, &owner);
                 let job = Job {
                     id: jobs.next,
                     epoch: jobs.epoch,
@@ -504,6 +545,8 @@ impl Ui {
                     db: PathBuf::from(db),
                     // Show a persisted stale card before starting optional network refresh.
                     permit: if entry.is_none() { None } else { permit },
+                    embedded: None,
+                    enhanced,
                 };
                 jobs.enqueue(job, visible);
             }
@@ -511,6 +554,162 @@ impl Ui {
         };
         self.pump_link_previews();
         cached
+    }
+    /// Saves the Enhanced preview choice. Cards already built without it are dropped so they
+    /// are looked up again.
+    pub(crate) fn set_enhanced_previews(self: &Rc<Self>, enabled: bool) -> bool {
+        let owner = self.state.borrow().account.clone();
+        if owner.is_empty()
+            || self
+                .store
+                .set_pref(&enhanced_key(&owner), if enabled { "true" } else { "false" })
+                .is_err()
+        {
+            return false;
+        }
+        let _ = self.store.db.execute("DELETE FROM link_previews WHERE account=?", [&owner]);
+        self.link_preview_jobs.borrow_mut().cancel();
+        self.prepare_link_previews();
+        true
+    }
+    /// Whether `peer` says it accepts XEP-0511 metadata inside encrypted messages. Any failure
+    /// counts as no: a client that does not know the element may reject the whole message.
+    async fn peer_accepts_link_metadata(self: &Rc<Self>, peer: &str) -> bool {
+        const DISCO: &str = "http://jabber.org/protocol/disco#info";
+        let known = ACCEPTS_METADATA.with(|known| {
+            known
+                .borrow()
+                .get(peer)
+                .filter(|(asked, yes)| asked.elapsed() < Duration::from_secs(if *yes { 600 } else { 120 }))
+                .map(|(_, yes)| *yes)
+        });
+        if let Some(known) = known {
+            return known;
+        }
+        let Some(iq) = self
+            .session
+            .borrow()
+            .as_ref()
+            .map(|session| crate::iq::Client::new(session.tx.clone()))
+        else {
+            return false;
+        };
+        let query = tokio_xmpp::minidom::Element::builder("query", DISCO).build();
+        let reply = glib::future_with_timeout(
+            Duration::from_secs(4),
+            iq.request_on_main_loop(peer, crate::iq::Kind::Get, query),
+        )
+        .await;
+        let yes = matches!(&reply, Ok(Ok(Some(result)))
+            if result.is("query", DISCO)
+                && result.children().any(|feature| {
+                    feature.is("feature", DISCO) && feature.attr("var") == Some(crate::link_metadata::FEATURE)
+                }));
+        ACCEPTS_METADATA.with(|known| {
+            let mut known = known.borrow_mut();
+            if known.len() >= 256 {
+                known.clear();
+            }
+            known.insert(peer.into(), (Instant::now(), yes));
+        });
+        yes
+    }
+    /// What to attach to an outgoing message: this device looks up the first link and the
+    /// recipient only displays the result. Nothing is looked up unless previews are on, and
+    /// encrypted messages carry it only to a contact who said they accept it. Legacy OMEMO
+    /// protects just the body and encrypted rooms have no per-member check, so neither carries it.
+    pub(crate) async fn link_metadata_for_send(
+        self: &Rc<Self>,
+        peer: &str,
+        message: &Message,
+        mode: crate::encryption_policy::Mode,
+    ) -> Option<LinkMetadata> {
+        use crate::encryption_policy::Mode;
+        if message.link_metadata.is_some() {
+            return message.link_metadata.clone();
+        }
+        if mode == Mode::Legacy {
+            return None;
+        }
+        let url = link_previews::candidate(message)?;
+        let (enabled, encrypted) = self.link_preview_permissions();
+        if !enabled || mode.encrypted() && !encrypted {
+            return None;
+        }
+        if mode.encrypted() {
+            let group = self
+                .state
+                .borrow()
+                .chats
+                .iter()
+                .find(|chat| chat.jid == peer)
+                .is_none_or(|chat| chat.group);
+            if group || !self.peer_accepts_link_metadata(peer).await {
+                return None;
+            }
+        }
+        let owner = self.state.borrow().account.clone();
+        let permit = {
+            let mut jobs = self.link_preview_jobs.borrow_mut();
+            jobs.initialise(&owner, (enabled, encrypted));
+            jobs.policy.as_ref().and_then(|policy| policy.ticket(mode.encrypted()))
+        }?;
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        executor().spawn(async move {
+            let result = async {
+                let preview = tokio::time::timeout(SEND_LOOKUP, link_previews::fetch(&url, &permit, false))
+                    .await
+                    .ok()?
+                    .ok()?;
+                tokio::task::spawn_blocking(move || {
+                    crate::link_metadata::from_preview(&url, &preview, &gtk::gio::Cancellable::new())
+                })
+                .await
+                .ok()
+                .flatten()
+            }
+            .await;
+            let _ = reply.send(result);
+        });
+        receive.await.ok().flatten()
+    }
+    /// The card for metadata that came with the message. Never fetches anything, so it does not
+    /// depend on the preview settings, and never reuses another message's card.
+    fn embedded_link_preview(
+        self: &Rc<Self>,
+        owner: &str,
+        message: &Message,
+        url: &str,
+        metadata: &LinkMetadata,
+        permissions: (bool, bool),
+        visible: bool,
+    ) -> Option<Preview> {
+        let key = format!("embedded\n{}\n{url}", message.id);
+        let preview = {
+            let mut jobs = self.link_preview_jobs.borrow_mut();
+            jobs.initialise(owner, permissions);
+            let entry = jobs.cached(&key);
+            let preview = entry.as_ref().and_then(|entry| entry.preview.clone());
+            if entry.is_none()
+                && let Some(db) = self.store.db.path().filter(|path| !path.is_empty())
+            {
+                jobs.next = jobs.next.wrapping_add(1);
+                let job = Job {
+                    id: jobs.next,
+                    epoch: jobs.epoch,
+                    owner: owner.into(),
+                    url: key,
+                    db: PathBuf::from(db),
+                    permit: None,
+                    embedded: Some((url.into(), metadata.clone())),
+                    enhanced: false,
+                };
+                jobs.enqueue(job, visible);
+            }
+            preview
+        };
+        self.pump_link_previews();
+        preview
     }
     fn pump_link_previews(self: &Rc<Self>) {
         loop {
@@ -560,7 +759,7 @@ impl Ui {
                     current
                 };
                 if ui.state.borrow().account == job.owner {
-                    ui.refresh_link_preview_rows(&job.url);
+                    ui.refresh_link_preview_rows(job.embedded.as_ref().map_or(&job.url, |(url, _)| url));
                     if !current {
                         ui.prepare_loaded_link_previews();
                     }
@@ -878,6 +1077,29 @@ impl Ui {
 mod tests {
     use super::*;
     #[test]
+    fn a_new_account_starts_with_website_previews_off() {
+        let store = Store::open(true).unwrap();
+        let owner = "newcomer@example.invalid";
+        assert!(!permissions(&store, owner).0, "nothing contacts a website until the user opts in");
+        store.migrate_chat_defaults(owner).unwrap();
+        assert!(!permissions(&store, owner).0, "the one-time defaults upgrade leaves it off");
+        // A choice already made stays as it is.
+        store.set_pref(&format!("link-previews-enabled:{owner}"), "true").unwrap();
+        store.migrate_chat_defaults(owner).unwrap();
+        assert!(permissions(&store, owner).0);
+    }
+    #[test]
+    fn enhanced_preview_stays_off_when_link_previews_are_turned_on() {
+        let store = Store::open(true).unwrap();
+        let owner = "newcomer@example.invalid";
+        store.set_pref(&format!("link-previews-enabled:{owner}"), "true").unwrap();
+        store.migrate_chat_defaults(owner).unwrap();
+        assert!(permissions(&store, owner).0);
+        assert!(!enhanced_enabled(&store, owner), "a separate choice, off by default");
+        store.set_pref(&enhanced_key(owner), "true").unwrap();
+        assert!(enhanced_enabled(&store, owner));
+    }
+    #[test]
     fn automatic_preview_requires_own_contact_or_joined_room() {
         let mut chat = Chat::default();
         assert!(!automatic_preview_allowed(false, &chat), "stranger");
@@ -918,6 +1140,8 @@ mod tests {
                 url,
                 permit: Some(Privacy::new(owner, true, true).ticket(false).unwrap()),
                 db: PathBuf::from("/unused-fixture.sqlite"),
+                embedded: None,
+                enhanced: false,
             };
             let queued = (0..200)
                 .map(|i| job(i, format!("queued-{i}")))
@@ -936,6 +1160,8 @@ mod tests {
                     url: "visible".into(),
                     permit: None,
                     db: PathBuf::new(),
+                    embedded: None,
+                    enhanced: false,
                 },
                 true,
             );

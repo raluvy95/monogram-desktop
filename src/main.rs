@@ -62,6 +62,7 @@ mod legacy_polls;
 mod legacy_inline;
 mod link_preview_logic;
 mod link_preview_ui;
+mod link_metadata;
 mod link_previews;
 mod live_actions;
 mod lottie;
