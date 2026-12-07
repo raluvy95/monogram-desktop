@@ -221,7 +221,6 @@ struct Data {
     /// What each connected device last said (`show`, XEP-0319 idle time), by contact and device.
     details: BTreeMap<String, BTreeMap<String, crate::contact_status::Detail>>,
     jobs: BTreeMap<String, Weak<AsyncMutex<()>>>,
-    store_error: Option<String>,
     full_serial: u64,
     full_request: Option<FullRequest>,
 }
@@ -244,20 +243,14 @@ impl Drop for RefreshCleanup {
 }
 impl Manager {
     pub async fn new(owner: String, generation: u64, events: mpsc::Sender<Envelope>) -> Self {
-        let account = owner.clone();
-        let stored =
-            tokio::task::spawn_blocking(move || Store::open(false)?.contact_snapshot(&account))
-                .await;
         let mut data = Data::default();
-        match stored {
-            Ok(Ok((allowed, pending))) => {
-                data.allowed = allowed;
-                data.pending = pending;
-            }
-            _ => {
-                data.store_error =
-                    Some("Saved contact access preferences could not be loaded".into())
-            }
+        // `Store::run` retries busy/locked errors up to 5 times; a final failure stays silent.
+        let account = owner.clone();
+        if let Ok((allowed, pending)) =
+            Store::run(move |store| store.contact_snapshot(&account)).await
+        {
+            data.allowed = allowed;
+            data.pending = pending;
         }
         Self {
             owner,
@@ -284,11 +277,7 @@ impl Manager {
         data.resources.clear();
         data.details.clear();
         let epoch = data.epoch;
-        let error = data.store_error.clone();
         drop(data);
-        if let Some(error) = error {
-            self.error(error);
-        }
         epoch
     }
     pub fn available_resource(&self,peer:&str)->Option<String>{self.data.lock().unwrap().resources.get(peer)?.iter().next().cloned()}
@@ -706,7 +695,6 @@ impl Manager {
         } else {
             data.allowed.remove(&peer);
         }
-        data.store_error = None;
         Ok(())
     }
     pub async fn act(

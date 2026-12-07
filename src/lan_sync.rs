@@ -105,12 +105,16 @@ pub async fn start() -> Result<Arc<Mesh>> {
         .map_err(keyring_error)?;
         key
     };
+    let owners = Store::run(|native| {
+        let mut query=native.db.prepare("SELECT substr(key,19) FROM preferences WHERE key LIKE 'lan-sync-excluded:%' AND value='true'")?;
+        let owners=query.query_map([],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>();
+        owners
+    })
+    .await
+    .map_err(error)?;
     let mesh = gio::spawn_blocking(move || {
         let mut sync=monogram_sync::Store::open(root(),key,gtk::glib::host_name().to_string())?;
-        let native=Store::open(false).map_err(error)?;
-        let mut query=native.db.prepare("SELECT substr(key,19) FROM preferences WHERE key LIKE 'lan-sync-excluded:%' AND value='true'").map_err(error)?;
-        let owners=query.query_map([],|r|r.get::<_,String>(0)).map_err(error)?;
-        for owner in owners{sync.exclude(&owner.map_err(error)?)?;}
+        for owner in owners{sync.exclude(&owner)?;}
         Mesh::start(sync)
     })
     .await

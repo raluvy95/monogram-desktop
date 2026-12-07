@@ -219,6 +219,52 @@ fn start_lottie(
     });
 }
 
+/// Edge, in pixels, of the artwork decoded while a sticker is held; stickers are authored at 512.
+const HQ_EDGE: u32 = 512;
+
+/// Plays an animated sticker at full size into `picture` until `cancel` fires or it is dropped.
+fn play_lottie_full_quality(
+    picture: &gtk::Picture,
+    ready: Rc<dyn Fn()>,
+    cancel: gio::Cancellable,
+    source: impl Fn() -> Result<crate::downloads::VerifiedFile, &'static str> + Send + Sync + 'static,
+) {
+    let picture = picture.downgrade();
+    glib::spawn_future_local(async move {
+        let worker_cancel = cancel.clone();
+        let opened = gio::spawn_blocking(move || {
+            let mut decoder = crate::lottie::Decoder::open(source()?, HQ_EDGE, &worker_cancel)?;
+            let frame = decoder.frame()?;
+            Ok::<_, &'static str>((decoder, frame))
+        })
+        .await;
+        let Ok(Ok((mut decoder, mut frame))) = opened else { return };
+        loop {
+            let live = picture.upgrade().filter(|_| !cancel.is_cancelled());
+            let Some(live) = live else {
+                gio::spawn_blocking(move || drop(decoder));
+                return;
+            };
+            live.set_paintable(Some(&frame.texture));
+            ready();
+            glib::timeout_future(frame.delay.max(Duration::from_millis(16))).await;
+            if cancel.is_cancelled() {
+                gio::spawn_blocking(move || drop(decoder));
+                return;
+            }
+            let next = gio::spawn_blocking(move || {
+                let mut decoder = decoder;
+                let frame = decoder.frame();
+                (decoder, frame)
+            })
+            .await;
+            let Ok((next_decoder, Ok(next_frame))) = next else { return };
+            decoder = next_decoder;
+            frame = next_frame;
+        }
+    });
+}
+
 /// Replaces a tile's loading spinner with a stock GNOME icon when its artwork cannot be shown.
 fn show_preview_error(picture: &gtk::Picture, reason: &str) {
     if let Some(button) = picture.ancestor(gtk::Button::static_type()).and_downcast::<gtk::Button>() {
@@ -2087,9 +2133,17 @@ let mut ids=Vec::new();let buttons=page.section_buttons.borrow();let mut child=p
             } else {spinner.stop();spinner.set_visible(false);button.set_icon_name("image-missing-symbolic");}
         } else if asset.item.mime == "application/x-tgsticker" {
             let library=self.library.clone();drop(verified);
+            {let library=library.clone();let asset=asset.clone();crate::picker_zoom::set_hq(&button,Rc::new(move|picture,ready,cancel|{
+                play_lottie_full_quality(picture,ready,cancel,{let library=library.clone();let asset=asset.clone();move||library.reopen_preview(&asset)});
+            }));}
             install_lottie_reopenable(&picture,&spinner,&self.scroll,move||library.reopen_preview(&asset));
         } else if asset.item.mime.starts_with("image/") {
             drop(verified);let library=self.library.clone();let preview_asset=asset.clone();
+            {let library=library.clone();let asset=asset.clone();crate::picker_zoom::set_hq(&button,Rc::new(move|picture,ready,_cancel|{
+                let (library,asset)=(library.clone(),asset.clone());
+                // The picture is made for this preview and dropped when it closes, which ends the loop.
+                crate::image_loader::play_input_with(picture,HQ_EDGE,|_|true,move|picture,texture,_|{picture.set_paintable(Some(&texture));ready();},|_,_|{},true,move||library.reopen_preview(&asset));
+            }));}
             // Still frames are cached as small PNGs, so reopening the picker does not decode
             // every sticker again. Animated artwork is never cached and keeps playing.
             let cache_root=crate::preview_cache::account_root(self.library.account());

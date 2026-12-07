@@ -31,4 +31,21 @@ tracking list, never because it looks unfamiliar:
   are not cleaned, and links already in the conversation are not changed.
 - Redirect wrappers (`google.com/url?q=…`) and shortened links are not unwrapped or followed; the
   app never fetches a link to clean it.
-- The tracking lists are fixed in the code, not downloaded.
+- Downloaded rules only add to the built-in lists; they never replace them.
+
+## Downloaded rules
+
+Besides the built-in lists, the app downloads the community ClearURLs rules
+(`https://rules2.clearurls.xyz/data.min.json`) at start-up when the stored copy is more than a day
+old, and checks again every six hours while it runs. The copy is kept in the preferences table
+(`link_rules_json`, `link_rules_fetched`), so the rules work offline after the first download.
+
+- Only `rules` and `referralMarketing` are used, for links matching the provider's `urlPattern`
+  and not its `exceptions`. `completeProvider`, `rawRules` and redirections are ignored: only query
+  parameters are ever removed, as before. A rule the Rust regex engine cannot compile (for example a
+  lookbehind) is skipped on its own.
+- One HTTPS request, no cookies, referrer or redirects, 30 s limit, 8 MiB cap. Data that does not
+  parse into rules is discarded and the stored copy stays.
+- Preferences → Privacy → **Update link-cleaning rules** (`update_link_rules`, on by default)
+  turns it off; no request is made then, and turning off **Clean pasted links** stops it too. The
+  request reveals the device's IP address to the rules host.

@@ -36,9 +36,29 @@ impl Store {
         self.db.execute_batch("CREATE TABLE IF NOT EXISTS local_retractions(account TEXT NOT NULL REFERENCES accounts(jid) ON DELETE CASCADE,peer TEXT NOT NULL,wire TEXT NOT NULL,attempted INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(account,peer,wire));CREATE INDEX IF NOT EXISTS action_wire ON action_events(account,peer,own,wire);")
     }
 
+    /// Runs `job` on GLib's blocking pool, retrying up to 5 times (with back-off, without blocking
+    /// the main loop) while another connection holds the database lock.
+    pub(crate) async fn retry_blocking<T: Send + 'static>(
+        job: std::sync::Arc<dyn Fn() -> rusqlite::Result<T> + Send + Sync>,
+    ) -> rusqlite::Result<T> {
+        let mut attempt = 0u64;
+        loop {
+            let run = job.clone();
+            let result = gtk::gio::spawn_blocking(move || run())
+                .await
+                .map_err(|_| rusqlite::Error::InvalidQuery)?;
+            match result {
+                Err(e) if attempt < 4 && Self::transient(&e) => {
+                    attempt += 1;
+                    gtk::glib::timeout_future(std::time::Duration::from_millis(200 * attempt)).await;
+                }
+                result => return result,
+            }
+        }
+    }
     pub async fn write_snapshot<T: Send + 'static>(
         &self,
-        write: impl FnOnce(&Store) -> rusqlite::Result<T> + Send + 'static,
+        write: impl Fn(&Store) -> rusqlite::Result<T> + Send + Sync + 'static,
     ) -> rusqlite::Result<T> {
         let Some(path) = self
             .db
@@ -48,18 +68,17 @@ impl Store {
         else {
             return write(self);
         };
-        gtk::gio::spawn_blocking(move || {
+        Self::retry_blocking(std::sync::Arc::new(move || {
             let db = Connection::open_with_flags(
-                path,
+                &path,
                 rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
                     | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )?;
             db.busy_timeout(std::time::Duration::from_millis(250))?;
             db.pragma_update(None, "foreign_keys", "ON")?;
             write(&Store { db })
-        })
+        }))
         .await
-        .map_err(|_| rusqlite::Error::InvalidQuery)?
     }
     pub fn init_link_previews(&self) -> rusqlite::Result<()> {
         self.db.execute_batch("CREATE TABLE IF NOT EXISTS link_previews(account TEXT NOT NULL REFERENCES accounts(jid) ON DELETE CASCADE,url TEXT NOT NULL,expires INTEGER NOT NULL,body TEXT,PRIMARY KEY(account,url));CREATE INDEX IF NOT EXISTS link_previews_expiry ON link_previews(account,expires);")
@@ -68,7 +87,60 @@ impl Store {
     pub(crate) fn on_disk_under(&self, root: &std::path::Path) -> bool {
         self.db.path().is_some_and(|path| std::path::Path::new(path).starts_with(root))
     }
+    pub(crate) fn transient(error: &rusqlite::Error) -> bool {
+        matches!(
+            error,
+            rusqlite::Error::SqliteFailure(e, _)
+                if matches!(e.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+        )
+    }
+    /// Opens the store, retrying up to 5 times while another connection holds the lock.
     pub fn open(memory: bool) -> rusqlite::Result<Self> {
+        let mut attempt = 0u64;
+        loop {
+            match Self::open_once(memory) {
+                Err(e) if attempt < 4 && Self::transient(&e) => {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(100 * attempt));
+                }
+                result => return result,
+            }
+        }
+    }
+    /// Runs `job` on a blocking thread without stalling the UI, retrying up to 5 times when the
+    /// database is busy or locked. Prefer this over `spawn_blocking(|| Store::open(..)?...)`.
+    pub async fn run<T: Send + 'static>(
+        job: impl Fn(&Store) -> rusqlite::Result<T> + Send + Sync + 'static,
+    ) -> rusqlite::Result<T> {
+        let job = std::sync::Arc::new(job);
+        // The backend runs on tokio; the GTK thread has no tokio context and uses GLib's pool.
+        let tokio_context = tokio::runtime::Handle::try_current().is_ok();
+        let mut attempt = 0u64;
+        loop {
+            let job = job.clone();
+            let work = move || job(&Store::open_once(false)?);
+            let result = if tokio_context {
+                tokio::task::spawn_blocking(work).await.map_err(|_| rusqlite::Error::InvalidQuery)?
+            } else {
+                gtk::gio::spawn_blocking(work).await.map_err(|_| rusqlite::Error::InvalidQuery)?
+            };
+            match result {
+                Err(e) if attempt < 4 && Self::transient(&e) => {
+                    attempt += 1;
+                    let wait = std::time::Duration::from_millis(200 * attempt);
+                    if tokio_context {
+                        tokio::time::sleep(wait).await;
+                    } else {
+                        gtk::glib::timeout_future(wait).await;
+                    }
+                }
+                result => return result,
+            }
+        }
+    }
+    fn open_once(memory: bool) -> rusqlite::Result<Self> {
+        static READY: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+        let mut ready_path = None;
         let db = if memory {
             Connection::open_in_memory()?
         } else {
@@ -82,6 +154,13 @@ impl Store {
             let _ = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
             let path = root.join("history.sqlite3");
             let db = Connection::open(&path)?;
+            db.busy_timeout(std::time::Duration::from_millis(250))?;
+            if READY.lock().unwrap().contains(&path) {
+                // Schema and migrations already ran in this process: skip the write-lock work.
+                db.pragma_update(None, "foreign_keys", "ON")?;
+                return Ok(Self { db });
+            }
+            ready_path = Some(path.clone());
             let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
             // Media history readers must not block foreground message writes.
             db.pragma_update(None, "journal_mode", "WAL")?;
@@ -99,10 +178,14 @@ impl Store {
         store.init_stories()?;
         store.init_contact_details()?;
         store.init_link_previews()?;
+        store.init_scheduled()?;
         store.init_message_failures()?;
         for account in store.accounts(){store.migrate_chat_defaults(&account.jid)?;}
         store.db.execute_batch("CREATE INDEX IF NOT EXISTS queued_outbox ON messages(account,timestamp,id) WHERE json_extract(body,'$.outbox_pending')=1;")?;
         store.db.execute_batch("CREATE TABLE IF NOT EXISTS upload_captions(account TEXT NOT NULL,peer TEXT NOT NULL,id TEXT NOT NULL,parent TEXT NOT NULL,PRIMARY KEY(account,peer,id),FOREIGN KEY(account,peer,id) REFERENCES messages(account,peer,id) ON DELETE CASCADE);CREATE INDEX IF NOT EXISTS upload_caption_parent ON upload_captions(account,peer,parent);")?;
+        if let Some(path) = ready_path {
+            READY.lock().unwrap().push(path);
+        }
         Ok(store)
     }
     pub fn accounts(&self) -> Vec<Account> {

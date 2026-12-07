@@ -21,7 +21,7 @@ pub struct MediaPage {
 impl Store {
     pub async fn read_snapshot<T: Send + 'static>(
         &self,
-        read: impl FnOnce(&Store) -> rusqlite::Result<T> + Send + 'static,
+        read: impl Fn(&Store) -> rusqlite::Result<T> + Send + Sync + 'static,
     ) -> rusqlite::Result<T> {
         let Some(path) = self
             .db
@@ -31,9 +31,9 @@ impl Store {
         else {
             return read(self);
         };
-        gtk::gio::spawn_blocking(move || {
+        Self::retry_blocking(std::sync::Arc::new(move || {
             let db = rusqlite::Connection::open_with_flags(
-                path,
+                &path,
                 rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
                     | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )?;
@@ -43,9 +43,8 @@ impl Store {
             let result = read(&reader)?;
             snapshot.commit()?;
             Ok(result)
-        })
+        }))
         .await
-        .unwrap_or(Err(rusqlite::Error::InvalidQuery))
     }
     pub fn init_media(&self) -> rusqlite::Result<()> {
         let tx = self.db.unchecked_transaction()?;

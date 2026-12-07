@@ -188,7 +188,7 @@ impl Ui {
             self.notice("Message is too long");
             return None;
         }
-        let from_composer=self.composer_text()==value;
+        let from_composer=!crate::scheduled::dispatching()&&self.composer_text()==value;
         let authored=formatting.unwrap_or_else(||if from_composer{self.composer_formatting()}else{crate::formatting::Markup::plain(value)}).trim().styled();
         if authored.body.len()>64*1024 || authored.markdown && (authored.body.len()>32768 || authored.body.encode_utf16().count()>32768){self.notice("Formatted message is too long");return None;}
         let inline = self

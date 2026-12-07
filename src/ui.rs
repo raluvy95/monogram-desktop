@@ -238,7 +238,7 @@ impl Ui {
         let send_animation=crate::send_animation::SendAnimation::new();
         overlay.add_overlay(&send_animation);
         overlay.set_measure_overlay(&send_animation,false);
-        let picker_zoom=crate::picker_zoom::PickerZoom::new();overlay.add_overlay(&picker_zoom.root);overlay.set_measure_overlay(&picker_zoom.root,false);
+        let picker_zoom=crate::picker_zoom::PickerZoom::new();overlay.add_overlay(&picker_zoom.scrim);overlay.set_measure_overlay(&picker_zoom.scrim,false);overlay.add_overlay(&picker_zoom.root);overlay.set_measure_overlay(&picker_zoom.root,false);
         let shell = gtk::Stack::new();
         shell.set_hhomogeneous(false);
         shell.set_vhomogeneous(false);
@@ -1663,6 +1663,8 @@ impl Ui {
         plane.set_pixel_size(20);
         self.send_button.set_child(Some(&plane));
         self.weak_button(&self.send_button, |s| s.send());
+        self.install_send_menu();
+        self.start_scheduled_timer();
         line.append(&self.send_button);
         shell.append(&line);
         // Toolbars wrap their children in a WindowHandle; text drags belong to the editor.

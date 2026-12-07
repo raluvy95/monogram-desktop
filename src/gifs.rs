@@ -597,9 +597,26 @@ fn private_dir(path: &Path) -> Result<()> {
 fn open_db(owner: &Owner) -> Result<Connection> {
     check_owner(owner)?;
     let path = owner.path.join("gifs.sqlite3");
-    let db = Connection::open(&path).map_err(|_| Error::Storage)?;
-    db.busy_timeout(Duration::from_millis(250))
-        .map_err(|_| Error::Storage)?;
+    // Runs on the GIF executor, never the UI thread: a busy database gets 5 attempts with a
+    // back-off, and then a longer busy wait for every statement on the connection.
+    let mut attempt = 0u64;
+    let db = loop {
+        let opened = Connection::open(&path).and_then(|db| {
+            db.busy_timeout(Duration::from_millis(1000))?;
+            // Taking the lock once proves the file is usable before the caller's statements run.
+            db.execute_batch("PRAGMA user_version")?;
+            Ok(db)
+        });
+        match opened {
+            Ok(db) => break db,
+            Err(e) if attempt < 4 && crate::storage::Store::transient(&e) => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(100 * attempt));
+                check_owner(owner)?;
+            }
+            Err(_) => return Err(Error::Storage),
+        }
+    };
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|_| Error::Storage)?;
     Ok(db)

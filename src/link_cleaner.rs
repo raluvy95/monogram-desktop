@@ -53,7 +53,11 @@ fn on_host(host: &str, hosts: &[&str]) -> bool {
         .any(|site| host == *site || host.strip_suffix(site).is_some_and(|rest| rest.ends_with('.')))
 }
 
-fn tracking(host: &str, name: &str) -> bool {
+fn tracking(link: &str, host: &str, name: &str) -> bool {
+    crate::link_rules::downloaded_strips(link, name) || built_in(host, name)
+}
+
+fn built_in(host: &str, name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     EVERYWHERE.contains(&name.as_str())
         || PREFIXES.iter().any(|prefix| name.starts_with(prefix))
@@ -93,7 +97,7 @@ fn clean_link(link: &str) -> Option<String> {
         .filter(|pair| {
             let name = pair.split('=').next().unwrap_or("");
             let decoded = percent_encoding::percent_decode_str(name).decode_utf8_lossy();
-            pair.is_empty() || !tracking(&host, &decoded)
+            pair.is_empty() || !tracking(link, &host, &decoded)
         })
         .filter(|pair| !pair.is_empty())
         .collect();
@@ -175,6 +179,7 @@ pub fn clean_text(text: &str) -> Option<String> {
 /// Pasting text into the composer inserts it with the tracking removed from its links, when the
 /// preference is on. Anything else (images, files, other text) pastes exactly as before.
 pub fn attach(ui: &Rc<crate::ui::Ui>) {
+    ui.start_link_rule_updates();
     let weak = Rc::downgrade(ui);
     // Set while the default paste is replayed, so that one is not intercepted again.
     let replay = Rc::new(Cell::new(false));

@@ -636,6 +636,9 @@ pub fn install_editor(
     let buffer = view.buffer();
     let group = gtk::gio::SimpleActionGroup::new();
     let menu = gtk::gio::Menu::new();
+    // Five icon-only buttons in one row; every other style lives in the "More styles" submenu.
+    let quick = gtk::gio::Menu::new();
+    let more = gtk::gio::Menu::new();
     for (name, style, title) in COMPOSER_STYLES {
         let tag = gtk::TextTag::builder()
             .name(format!("format-{name}"))
@@ -682,8 +685,26 @@ pub fn install_editor(
             }
         });
         group.add_action(&action);
-        menu.append(Some(title), Some(&format!("format.{name}")));
+        let icon = match name {
+            "bold" => Some("format-text-bold-symbolic"),
+            "italic" => Some("format-text-italic-symbolic"),
+            "underline" => Some("format-text-underline-symbolic"),
+            "quote" => Some("monogram-format-quote-symbolic"),
+            "spoiler" => Some("view-conceal-symbolic"),
+            _ => None,
+        };
+        let item = gtk::gio::MenuItem::new(Some(title), Some(&format!("format.{name}")));
+        match icon {
+            Some(icon) => {
+                item.set_attribute_value("verb-icon", Some(&icon.to_variant()));
+                quick.append_item(&item);
+            }
+            None => more.append_item(&item),
+        }
     }
+    let row = gtk::gio::MenuItem::new_section(None, &quick);
+    row.set_attribute_value("display-hint", Some(&"horizontal-buttons".to_variant()));
+    menu.append_item(&row);
     let all = whole.clone();
     let weak = Rc::downgrade(ui);
     let _weak_view = view.downgrade();
@@ -698,7 +719,7 @@ pub fn install_editor(
         }
     });
     group.add_action(&all);
-    menu.append(
+    more.append(
         Some("Hide whole message / media as spoiler"),
         Some("format.spoiler-all"),
     );
@@ -722,7 +743,8 @@ pub fn install_editor(
         }
     });
     group.add_action(&clear);
-    menu.append(Some("Clear formatting"), Some("format.clear"));
+    more.append(Some("Clear formatting"), Some("format.clear"));
+    menu.append_submenu(Some("More styles"), &more);
     let link = gtk::gio::SimpleAction::new("link", None);
     let weak = Rc::downgrade(ui);
     let weak_view = view.downgrade();
