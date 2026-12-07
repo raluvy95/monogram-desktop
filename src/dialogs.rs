@@ -1678,6 +1678,22 @@ impl Ui {
             }
         });
         privacy.add(&clean_links);
+        let link_rules = adw::SwitchRow::builder()
+            .title("Update link-cleaning rules")
+            .subtitle("Download the ClearURLs tracking list once a day. Off: only the built-in list is used and nothing is requested")
+            .active(self.store.pref(crate::link_rules::PREFERENCE, "true") == "true")
+            .build();
+        let weak = Rc::downgrade(self);
+        link_rules.connect_active_notify(move |row| {
+            if let Some(ui) = weak.upgrade() {
+                let _ = ui.store.set_pref(
+                    crate::link_rules::PREFERENCE,
+                    if row.is_active() { "true" } else { "false" },
+                );
+            }
+        });
+        clean_links.bind_property("active", &link_rules, "sensitive").sync_create().build();
+        privacy.add(&link_rules);
         if !owner.is_empty() {
             let read = adw::SwitchRow::builder()
                 .title("Send read receipts")
