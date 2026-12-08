@@ -12,6 +12,11 @@ const ARTICLE_THUMBNAIL: i32 = 88;
 const LARGE_THUMBNAIL_WIDTH: i32 = 320;
 const LARGE_THUMBNAIL_HEIGHT: i32 = 220;
 
+/// A card that is shown as the bare GIF.
+pub(crate) fn is_gif_preview(preview: &Preview) -> bool {
+    !matches!(preview.kind, Kind::Article) && preview.thumbnail.as_ref().is_some_and(|t| is_gif(&t.path))
+}
+
 fn is_gif(path: &std::path::Path) -> bool {
     path.extension().is_some_and(|extension| extension == "gif")
 }

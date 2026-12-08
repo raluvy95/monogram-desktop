@@ -456,6 +456,12 @@ fn url_match(body: &str) -> Option<(std::ops::Range<usize>, String)> {
         .next()
         .map(|link| (link.range, link.uri))
 }
+/// The whole message is one link and nothing else.
+pub fn is_only_a_link(body: &str) -> bool {
+    url_match(body).is_some_and(|(range, _)| {
+        range.start == body.len() - body.trim_start().len() && range.end == body.trim_end().len()
+    })
+}
 pub fn clickable_urls(
     body: &str,
     spoilers: Option<&crate::spoilers::Context>,
@@ -2192,6 +2198,15 @@ mod tests {
         assert_eq!(imgur_gif(&url("https://imgur.com/AbC123x"), &video).as_deref(), Some("https://i.imgur.com/AbC123x.gif"));
         assert!(imgur_gif(&url("https://imgur.com/AbC123x"), &HashMap::new()).is_none(), "stills stay stills");
         assert!(imgur_gif(&url("https://imgur.com/gallery/AbC123x"), &video).is_none());
+    }
+
+    #[test]
+    fn only_a_message_that_is_nothing_but_a_link_counts() {
+        assert!(is_only_a_link("https://tenor.com/view/sunday-gif-19457956"));
+        assert!(is_only_a_link("  https://tenor.com/view/sunday-gif-19457956\n"));
+        assert!(!is_only_a_link("look https://tenor.com/view/sunday-gif-19457956"));
+        assert!(!is_only_a_link("https://tenor.com/view/sunday-gif-19457956 lol"));
+        assert!(!is_only_a_link("no link here"));
     }
 
     #[test]

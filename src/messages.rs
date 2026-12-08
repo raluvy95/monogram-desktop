@@ -1097,7 +1097,10 @@ impl Ui {
                         let l=wrap(&display.body,css);
                         l.set_max_width_chars(-1);
                         if let Some(preview)=preview {
-                            if let Some(inline)=inline.as_ref(){bubble.append(inline);}else{crate::formatting_ui::FormattedLabel::new(&l,rich.clone());bubble.append(&l);}
+                            // A message that is only a GIF link shows just the GIF.
+                            let bare_gif=crate::link_preview_ui::is_gif_preview(&preview)&&crate::link_previews::is_only_a_link(&display.body);
+                            if bare_gif {}
+                            else if let Some(inline)=inline.as_ref(){bubble.append(inline);}else{crate::formatting_ui::FormattedLabel::new(&l,rich.clone());bubble.append(&l);}
                             bubble.append(&crate::preview_video::card(self, &preview));
                         }else if let Some(inline)=inline{bubble.append(&inline);}else{bubble.append(&MessageText::with_rich(&l,&meta,rich.clone()));}
                         }
