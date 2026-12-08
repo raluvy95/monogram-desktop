@@ -50,6 +50,8 @@ mod monero_settings_ui;
 mod monero_settings;
 mod lan_sync;
 mod lan_sync_ui;
+mod gif_providers;
+mod gif_star;
 mod gifs;
 mod history_window;
 mod history_window_ui;

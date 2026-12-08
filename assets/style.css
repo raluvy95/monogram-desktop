@@ -167,6 +167,19 @@
 .gif-library-item.loading { border-radius: 0; }
 .gif-library-item picture { min-height: 0; min-width: 0; }
 .gif-favorite { min-width: 24px; min-height: 24px; padding: 2px; border-radius: 50%; color: white; background: rgba(0,0,0,.55); }
+.gif-star { min-width: 24px; min-height: 24px; padding: 3px; color: white; background: none; box-shadow: none; -gtk-icon-shadow: 0 1px 2px rgba(0,0,0,.8), 0 0 4px rgba(0,0,0,.5); transition: color .12s; }
+.gif-star:hover, .gif-star:checked { background: none; }
+.gif-star.gif-star-hot, .gif-star:checked, .gif-star-toolbar.gif-star-hot, .gif-star-toolbar:checked { color: #f5c211; }
+.gif-category { min-width: 24px; min-height: 24px; padding: 3px; border-radius: 50%; color: white; background: rgba(0,0,0,.55); }
+.gif-landing { padding: 2px 0 6px; }
+.gif-landing-card { min-height: 96px; padding: 0; border-radius: 10px; color: white; }
+.gif-landing-card.favorites { background: alpha(@accent_bg_color, .9); }
+.gif-landing-card.recent { background: alpha(@window_fg_color, .14); }
+.gif-landing-card picture { opacity: .45; }
+.gif-landing-title { font-weight: 700; }
+.gif-landing-card image, .gif-landing-card label { color: white; text-shadow: 0 1px 3px rgba(0,0,0,.7); }
+.gif-landing-count { font-size: .8em; opacity: .85; }
+.gif-category-bar { padding: 2px 0; }
 .inline-emoji-text {
   background: transparent; padding: 0; box-shadow: none;
 }

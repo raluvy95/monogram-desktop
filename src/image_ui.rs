@@ -342,6 +342,7 @@ impl Ui {
         let stage = gtk::Overlay::builder().child(&button).halign(gtk::Align::Start).build();
         let motion_button = crate::motion_photo_ui::button();
         stage.add_overlay(&motion_button);
+        let star = crate::gif_star::Star::attach(&stage);
         content.append(&stage);
         let motion = Rc::new(RefCell::new(None::<Rc<crate::motion_photo_ui::MotionPhoto>>));
         let click_motion = motion.clone();
@@ -418,6 +419,9 @@ impl Ui {
                         }
                         if let Some(controls) = fallback.upgrade() {
                             crate::widgets::reveal_media(&controls, &image.texture);
+                        }
+                        if image.mime == "image/gif" && !sticker {
+                            bind_gif_star(&star, &owner, &path, &file);
                         }
                         if image.animated {
                             let weak = Rc::downgrade(&ui);
@@ -822,4 +826,63 @@ impl Ui {
         self.media_mode.replace("shared-media".into());
         self.utility.set_show_sidebar(true);
     }
+}
+
+/// Whether the account's GIF favorites already hold the bytes of this downloaded file.
+pub(crate) async fn gif_is_favorite(owner: &str, path: std::path::PathBuf) -> bool {
+    match crate::gifs::Library::open(owner).await {
+        Ok(library) => matches!(library.favorite_for_file(path).await, Ok(Some(_))),
+        Err(_) => false,
+    }
+}
+/// Save or remove a downloaded GIF in the account's favorites. Saving copies the file into the
+/// private library after the usual GIF validation.
+pub(crate) async fn set_gif_favorite(
+    owner: &str,
+    path: std::path::PathBuf,
+    title: String,
+    want: bool,
+) -> Result<(), crate::gifs::Error> {
+    let library = crate::gifs::Library::open(owner).await?;
+    match (want, library.favorite_for_file(path.clone()).await?) {
+        (true, None) => {
+            library
+                .import_local(path, title, crate::gifs::Request::new())
+                .await?;
+        }
+        (false, Some(item)) => {
+            library
+                .set_favorite(item, false, crate::gifs::Request::new())
+                .await?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+/// Wire the hover star over a chat GIF to the account's GIF favorites.
+fn bind_gif_star(star: &crate::gif_star::Star, owner: &str, path: &std::path::Path, file: &Attachment) {
+    star.set_eligible(true);
+    let title = file.name.trim_end_matches(".gif").to_owned();
+    let (owner, path) = (owner.to_owned(), path.to_owned());
+    {
+        let (star, owner, path) = (star.clone(), owner.clone(), path.clone());
+        glib::spawn_future_local(async move {
+            star.set_saved(gif_is_favorite(&owner, path).await);
+        });
+    }
+    star.connect_requested(move |star, want| {
+        star.set_busy(true);
+        let (star, owner, path, title) = (star.clone(), owner.clone(), path.clone(), title.clone());
+        glib::spawn_future_local(async move {
+            let result = set_gif_favorite(&owner, path, title, want).await;
+            star.set_busy(false);
+            match result {
+                Ok(()) => star.button().set_tooltip_text(None),
+                Err(error) => {
+                    star.set_saved(!want);
+                    star.button().set_tooltip_text(Some(&error.to_string()));
+                }
+            }
+        });
+    });
 }

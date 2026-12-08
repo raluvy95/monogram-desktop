@@ -785,6 +785,9 @@ pub struct MediaViewer {
     fullscreen: gtk::Button,
     /// Opens the picture in Edit Picture; the edited copy goes into the message being written.
     edit: gtk::Button,
+    /// Saves the GIF being viewed to Favorites; shown only for downloaded GIFs.
+    star: crate::gif_star::Star,
+    star_path: RefCell<Option<std::path::PathBuf>>,
     previous: gtk::Button,
     next: gtk::Button,
     video_controls: gtk::Revealer,
@@ -928,6 +931,8 @@ impl MediaViewer {
         let end_controls = bx(false, 0);
         let motion_button=crate::motion_photo_ui::button();
         end_controls.append(&motion_button);
+        let star = crate::gif_star::Star::toolbar();
+        end_controls.append(&star.button().clone());
         end_controls.append(&edit);
         end_controls.append(&download);
         end_controls.append(&fullscreen);
@@ -1023,6 +1028,8 @@ impl MediaViewer {
             items: RefCell::new(items),
             fullscreen,
             edit: edit.clone(),
+            star: star.clone(),
+            star_path: RefCell::new(None),
             previous,
             next,
             video_controls,
@@ -1102,6 +1109,25 @@ impl MediaViewer {
                         ui.notice("Edited copy added to your message. Press Send to send it");
                     }
                     Err(reason) => ui.notice(reason),
+                }
+            });
+        });
+        let weak = Rc::downgrade(&viewer);
+        star.connect_requested(move |star, want| {
+            let Some(viewer) = weak.upgrade() else { return };
+            let Some(path) = viewer.star_path.borrow().clone() else {
+                star.set_saved(!want);
+                return;
+            };
+            let title = viewer.star_title();
+            star.set_busy(true);
+            let (star, owner) = (star.clone(), viewer.owner.clone());
+            glib::spawn_future_local(async move {
+                let result = crate::image_ui::set_gif_favorite(&owner, path, title, want).await;
+                star.set_busy(false);
+                if let Err(error) = result {
+                    star.set_saved(!want);
+                    star.button().set_tooltip_text(Some(&error.to_string()));
                 }
             });
         });
@@ -1388,13 +1414,41 @@ impl MediaViewer {
     /// The Edit button is there on pictures and always clickable: what the editor can open is
     /// decided from the downloaded file's header when it is pressed, which can then say why not,
     /// instead of a button greyed out or missing for a reason nobody can see.
-    fn refresh_edit(&self) {
+    fn refresh_edit(self: &Rc<Self>) {
         let Some(ui) = self.ui.upgrade() else { return };
         let id = self.items.borrow().get(self.index.get()).map(|item| item.id.clone());
         let attachment = id.and_then(|id| ui.store.message(&self.owner, &self.peer, &id)).and_then(|message| message.attachment);
         self.edit.set_visible(edit_button_shown(!self.owner.is_empty(), attachment.as_ref()));
         self.edit.set_sensitive(true);
         self.edit.set_tooltip_text(Some("Edit a copy and add it to your message"));
+        self.refresh_star(&ui, attachment);
+    }
+    fn star_title(&self) -> String {
+        let ui = self.ui.upgrade();
+        let id = self.items.borrow().get(self.index.get()).map(|item| item.id.clone());
+        ui.zip(id)
+            .and_then(|(ui, id)| ui.store.message(&self.owner, &self.peer, &id))
+            .and_then(|message| message.attachment)
+            .map(|file| file.name.trim_end_matches(".gif").to_owned())
+            .unwrap_or_default()
+    }
+    /// The star is for GIFs that are fully downloaded; it reflects whether they are saved.
+    fn refresh_star(self: &Rc<Self>, ui: &Rc<Ui>, attachment: Option<crate::file_share::Attachment>) {
+        self.star_path.replace(None);
+        self.star.set_eligible(false);
+        let Some(file) = attachment.filter(|file| file.mime == "image/gif" && !file.sticker) else { return };
+        let Some(crate::downloads::Status::Ready(path)) = ui.downloads.borrow().status(&self.owner, &file) else { return };
+        if !path.is_file() {
+            return;
+        }
+        let (weak, owner, index) = (Rc::downgrade(self), self.owner.clone(), self.index.get());
+        glib::spawn_future_local(async move {
+            let saved = crate::image_ui::gif_is_favorite(&owner, path.clone()).await;
+            let Some(viewer) = weak.upgrade().filter(|v| v.index.get() == index && !v.closing.get()) else { return };
+            viewer.star_path.replace(Some(path));
+            viewer.star.set_saved(saved);
+            viewer.star.set_eligible(true);
+        });
     }
     fn move_by(self: &Rc<Self>, delta: i32) {
         if self.closing.get() {

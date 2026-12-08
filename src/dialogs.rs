@@ -1765,7 +1765,7 @@ impl Ui {
             let gifs = adw::PreferencesGroup::builder().title("GIFs").build();
             let row = adw::ActionRow::builder()
                 .title("GIF search")
-                .subtitle("Add, replace or remove this account’s GIPHY API key")
+                .subtitle("Add, replace or remove this account’s GIF provider API keys")
                 .activatable(true)
                 .build();
             row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
