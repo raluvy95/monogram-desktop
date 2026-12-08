@@ -358,3 +358,8 @@
 }
 
 modelbutton.destructive-item { color: @destructive_color; }
+
+/* A GIF link preview is just the GIF: no card frame, bar or padding. */
+.gif-embed { margin: 7px 0 0; padding: 0; min-height: 0; background: none; box-shadow: none; border-radius: 12px; }
+.gif-embed:hover, .gif-embed:active { background: none; }
+.gif-embed .photo-tile { border-radius: 12px; }

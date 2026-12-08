@@ -187,8 +187,12 @@ pub(crate) fn link_preview_card_with(
     let large = !matches!(&preview.kind, Kind::Article);
     let video = matches!(&preview.kind, Kind::Video);
     let words = metadata(preview);
+    // A GIF is shown as the GIF alone, like a sent one: no frame, site name, title or blurb.
+    let bare = large && preview.thumbnail.as_ref().is_some_and(|thumbnail| is_gif(&thumbnail.path));
     if large {
-        content.append(&words);
+        if !bare {
+            content.append(&words);
+        }
         if let Some(thumbnail) = preview.thumbnail.as_ref() {
             let picture = preview_picture(thumbnail, true, video, owner.map(|owner| (owner, preview.title.as_str())));
             // The picture viewer shows stills; a GIF card opens its link instead.
@@ -219,8 +223,12 @@ pub(crate) fn link_preview_card_with(
         .child(&content)
         .build();
     button.add_css_class("flat");
-    button.add_css_class("message-reply");
-    button.add_css_class("link-preview");
+    if bare {
+        button.add_css_class("gif-embed");
+    } else {
+        button.add_css_class("message-reply");
+        button.add_css_class("link-preview");
+    }
     button.set_halign(gtk::Align::Start);
     button.set_hexpand(false);
     button.set_tooltip_text(Some(&preview.display_url));
