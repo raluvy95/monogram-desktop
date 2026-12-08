@@ -1099,9 +1099,16 @@ impl Ui {
                         if let Some(preview)=preview {
                             // A message that is only a GIF link shows just the GIF.
                             let bare_gif=crate::link_preview_ui::is_gif_preview(&preview)&&crate::link_previews::is_only_a_link(&display.body);
-                            if bare_gif {}
-                            else if let Some(inline)=inline.as_ref(){bubble.append(inline);}else{crate::formatting_ui::FormattedLabel::new(&l,rich.clone());bubble.append(&l);}
-                            bubble.append(&crate::preview_video::card(self, &preview));
+                            if bare_gif {
+                                // No bubble either: the GIF stands alone, the time sits on it.
+                                bubble.set_kind(BubbleKind::Sticker);
+                                let overlay=overlay_meta(&crate::preview_video::card(self, &preview),&meta);
+                                overlay.set_halign(gtk::Align::Start);
+                                bubble.append(&overlay);
+                            } else {
+                                if let Some(inline)=inline.as_ref(){bubble.append(inline);}else{crate::formatting_ui::FormattedLabel::new(&l,rich.clone());bubble.append(&l);}
+                                bubble.append(&crate::preview_video::card(self, &preview));
+                            }
                         }else if let Some(inline)=inline{bubble.append(&inline);}else{bubble.append(&MessageText::with_rich(&l,&meta,rich.clone()));}
                         }
                     }
