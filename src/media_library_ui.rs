@@ -759,6 +759,13 @@ impl GifLibraryPage {
         }
     }
 
+    fn show_results_view(&self) {
+        self.landing.set_visible(false);
+        self.favorite_preview.set_visible(true);
+        self.back.set_visible(false);
+        self.filters.set_visible(false);
+    }
+
     fn load(self: &Rc<Self>, append: bool) {
         if append && self.request.borrow().is_some() {
             return;
@@ -768,6 +775,8 @@ impl GifLibraryPage {
             return;
         }
         self.saved_view.set(false);
+        // Search results use the grid, never the Favorites/Recent cards or their filters.
+        self.show_results_view();
         if let Some(request) = self.request.take() {
             request.cancel();
         }
@@ -3167,6 +3176,34 @@ mod tests {
         assert_ne!(before, fingerprint(&snapshot), "a category change redraws");
         let moved = crate::gifs::Snapshot { favorites: vec![item("b")], recents: vec![item("a")] };
         assert_ne!(fingerprint(&moved), before, "list membership matters");
+    }
+
+    #[test]
+    #[ignore = "requires an isolated native display (tools/headless-gtk-test.sh)"]
+    fn provider_search_replaces_the_landing_cards_with_the_results_grid() {
+        let app = adw::Application::builder()
+            .application_id("com.negzero.MonogramDesktop.GifResultsFixture")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let window = adw::ApplicationWindow::new(&app);
+        let library = glib::MainContext::default()
+            .block_on(crate::gifs::Library::open("gif-results@fixture.invalid"))
+            .unwrap();
+        let page = GifLibraryPage::new(
+            library,
+            &window,
+            std::rc::Weak::new(),
+            |_| {},
+        );
+        page.landing.set_visible(true);
+        page.favorite_preview.set_visible(false);
+        page.back.set_visible(true);
+        page.query.replace("cat".into());
+        page.load(false);
+        assert!(!page.landing.is_visible(), "cards are hidden while results show");
+        assert!(page.favorite_preview.is_visible(), "the grid is shown");
+        assert!(!page.back.is_visible() && !page.filters.is_visible());
     }
 
     #[test]
