@@ -42,6 +42,8 @@ impl StarState {
 #[derive(Clone)]
 pub(crate) struct Star {
     button: gtk::ToggleButton,
+    /// Slides the star in from the top edge and back out (overlay stars only).
+    revealer: Option<gtk::Revealer>,
     state: Rc<Cell<StarState>>,
     silent: Rc<Cell<bool>>,
 }
@@ -53,6 +55,7 @@ impl Star {
         button.add_css_class("gif-star-toolbar");
         let star = Self {
             button,
+            revealer: None,
             state: Rc::new(Cell::new(StarState { over_gif: true, ..Default::default() })),
             silent: Rc::new(Cell::new(false)),
         };
@@ -67,19 +70,30 @@ impl Star {
     /// Put a star in the top left corner of `host` and track the pointer over the whole host.
     pub fn attach(host: &gtk::Overlay) -> Self {
         let button = gtk::ToggleButton::builder()
-            .halign(gtk::Align::Start)
-            .valign(gtk::Align::Start)
             .margin_top(6)
             .margin_start(6)
-            .visible(false)
+            .margin_end(6)
+            .margin_bottom(6)
             .build();
         button.add_css_class("flat");
         button.add_css_class("circular");
         button.add_css_class("gif-star");
         button.add_css_class("gif-favorite");
-        host.add_overlay(&button);
+        // The margins live on the button so the slide travels its full height and the icon shadow
+        // is not clipped. Moving, not fading: the star comes down from the top edge.
+        let revealer = gtk::Revealer::builder()
+            .transition_type(gtk::RevealerTransitionType::SlideDown)
+            .transition_duration(160)
+            .halign(gtk::Align::Start)
+            .valign(gtk::Align::Start)
+            .reveal_child(false)
+            .child(&button)
+            .build();
+        revealer.add_css_class("gif-star-slide");
+        host.add_overlay(&revealer);
         let star = Self {
             button,
+            revealer: Some(revealer),
             state: Rc::new(Cell::new(StarState::default())),
             silent: Rc::new(Cell::new(false)),
         };
@@ -99,6 +113,13 @@ impl Star {
     pub fn button(&self) -> &gtk::ToggleButton {
         &self.button
     }
+    /// Whether the star is (sliding) into view.
+    pub fn shown(&self) -> bool {
+        match &self.revealer {
+            Some(revealer) => revealer.reveals_child(),
+            None => self.button.is_visible(),
+        }
+    }
     pub fn state(&self) -> StarState {
         self.state.get()
     }
@@ -110,7 +131,10 @@ impl Star {
     }
     fn apply(&self) {
         let state = self.state.get();
-        self.button.set_visible(state.visible());
+        match &self.revealer {
+            Some(revealer) => revealer.set_reveal_child(state.visible()),
+            None => self.button.set_visible(state.visible()),
+        }
         self.button.set_icon_name(state.icon_name());
         self.button.set_tooltip_text(Some(state.tooltip()));
         if state.filled() {
@@ -186,9 +210,9 @@ mod tests {
         host.set_child(Some(&gtk::Label::new(Some("gif"))));
         let star = Star::attach(&host);
         let button = star.button().clone();
-        assert!(!button.is_visible(), "hidden before the GIF is known");
+        assert!(!star.shown(), "hidden before the GIF is known");
         star.set_eligible(true);
-        assert!(!button.is_visible(), "hidden while the pointer is away");
+        assert!(!star.shown(), "hidden while the pointer is away");
         assert!(host.first_child().is_some());
         let motion = |widget: &gtk::Widget| {
             widget
@@ -199,7 +223,10 @@ mod tests {
                 .expect("motion controller")
         };
         motion(host.upcast_ref()).emit_by_name::<()>("enter", &[&10.0f64, &10.0f64]);
-        assert!(button.is_visible(), "shown while hovering the image");
+        assert!(star.shown(), "shown while hovering the image");
+        let revealer = button.parent().and_downcast::<gtk::Revealer>().expect("slides in a revealer");
+        assert_eq!(revealer.transition_type(), gtk::RevealerTransitionType::SlideDown, "it moves, it does not fade");
+        assert_eq!((revealer.halign(), revealer.valign()), (gtk::Align::Start, gtk::Align::Start), "top left");
         assert_eq!(button.icon_name().as_deref(), Some("non-starred-symbolic"));
         assert!(!button.has_css_class("gif-star-hot"));
         motion(button.upcast_ref()).emit_by_name::<()>("enter", &[&1.0f64, &1.0f64]);
@@ -216,7 +243,7 @@ mod tests {
         button.set_active(false);
         assert_eq!(requests.get(), Some(false), "a click requests removal");
         motion(host.upcast_ref()).emit_by_name::<()>("leave", &[]);
-        assert!(!button.is_visible(), "hidden again when the pointer leaves");
+        assert!(!star.shown(), "hidden again when the pointer leaves");
         toolbar_star_is_a_separate_button_shown_only_for_savable_gifs();
     }
 
