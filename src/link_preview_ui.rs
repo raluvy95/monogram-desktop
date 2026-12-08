@@ -74,7 +74,9 @@ fn preview_picture(
         let height = (f64::from(LARGE_THUMBNAIL_WIDTH) / ratio)
             .round()
             .clamp(120., f64::from(LARGE_THUMBNAIL_HEIGHT)) as i32;
-        picture.set_size_request(LARGE_THUMBNAIL_WIDTH, height);
+        // Only the height is fixed. A fixed width would be a hard minimum: in a narrower chat
+        // GTK would warn on every layout pass. The caller's clamp supplies the 320 px width.
+        picture.set_size_request(-1, height);
     } else {
         picture.set_size_request(ARTICLE_THUMBNAIL, ARTICLE_THUMBNAIL);
         // A picture's natural width is its pixel width, and GTK boxes hand out spare room by
@@ -193,7 +195,16 @@ pub(crate) fn link_preview_card_with(
             if let Some(view) = view.filter(|_| !is_gif(&thumbnail.path)) {
                 view_on_click(&picture, thumbnail.clone(), view);
             }
-            content.append(&picture);
+            // Natural width 320, but free to shrink with the chat instead of refusing to.
+            content.append(
+                &adw::Clamp::builder()
+                    .orientation(gtk::Orientation::Horizontal)
+                    .maximum_size(LARGE_THUMBNAIL_WIDTH)
+                    .tightening_threshold(LARGE_THUMBNAIL_WIDTH)
+                    .halign(gtk::Align::Start)
+                    .child(&picture)
+                    .build(),
+            );
         }
     } else {
         let row = bx(false, 9);
@@ -954,6 +965,10 @@ mod tests {
         };
         let card = link_preview_card_with(&preview, Some(Rc::new(|_, _| {})), None);
         assert_eq!(clicks(&card), 1, "the picture is clickable");
+        assert!(
+            card.measure(gtk::Orientation::Horizontal, -1).0 < LARGE_THUMBNAIL_WIDTH,
+            "a large picture must not force a minimum width, or narrow chats warn on every layout"
+        );
         assert_eq!(clicks(&link_preview_card(&preview)), 0, "without a viewer the card only links");
         assert!(ui.active_media.borrow().is_none());
         ui.view_picture("Post", path.clone(), None);
