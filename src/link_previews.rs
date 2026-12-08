@@ -538,6 +538,15 @@ enum Body {
     Strict,
     HtmlPrefix,
 }
+/// GIF hosts pick the format from `Accept` (GIPHY and Tenor answer with MP4 or WebP unless the
+/// GIF is asked for), so a `.gif` address on a GIF host asks for exactly that.
+fn accept_for(url: &Url) -> &'static str {
+    if gif_host(url) && url.path().to_ascii_lowercase().ends_with(".gif") {
+        "image/gif"
+    } else {
+        "text/html, application/json, image/jpeg, image/png, image/webp"
+    }
+}
 /// `bot` asks X and Instagram pages the way Telegram does; used by Enhanced preview only.
 async fn request(address: &str, limit: usize, mode: Body, permit: &Permit, bot: bool) -> Result<Response> {
     let mut url = safe_url(address)?;
@@ -577,10 +586,7 @@ async fn request(address: &str, limit: usize, mode: Body, permit: &Permit, bot: 
         let req = client
             .get(url.clone())
             .header(header::USER_AGENT, agent)
-            .header(
-                header::ACCEPT,
-                "text/html, application/json, image/jpeg, image/png, image/webp",
-            )
+            .header(header::ACCEPT, accept_for(&url))
             .header(header::ACCEPT_ENCODING, "identity");
         let mut response = req.send().await.map_err(|_| "HTTPS preview unavailable")?;
         permit.check()?;
@@ -1204,6 +1210,14 @@ fn direct_metadata(media: &Url, mime: &str, original: &Url) -> Result<HashMap<St
     {
         fields.insert("og:type".into(), "photo".into());
         fields.insert("og:image".into(), media.to_string());
+        // A bare file has no page title: its name stands in, so the card counts as useful.
+        let name = media
+            .path_segments()
+            .and_then(|mut parts| parts.next_back())
+            .map(|name| clean(&name.rsplit_once('.').map_or(name, |(stem, _)| stem).replace(['-', '_'], " "), 120))
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| host.to_owned());
+        fields.insert("og:title".into(), name);
     } else if matches!(mime.as_str(), "video/mp4" | "video/webm") {
         fields.insert("og:type".into(), "video".into());
         fields.insert("og:video".into(), media.to_string());
@@ -1258,6 +1272,13 @@ fn page_gif(page: &Url, html: &str) -> Option<String> {
         return MEDIA.find(html).map(|found| found.as_str().to_owned());
     }
     None
+}
+/// Pages whose preview should be an animation: GIPHY and Tenor posts and direct GIF files.
+fn gif_page(url: &Url) -> bool {
+    let host = url.host_str().unwrap_or_default();
+    (matches!(host, "giphy.com" | "www.giphy.com") && url.path().starts_with("/gifs/"))
+        || (matches!(host, "tenor.com" | "www.tenor.com") && url.path().starts_with("/view/"))
+        || gif_host(url) && url.path().to_ascii_lowercase().ends_with(".gif")
 }
 /// Header check for a GIF we are about to keep: signature and sane dimensions.
 fn gif_bytes(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -1441,7 +1462,19 @@ async fn fetch_inner(address: &str, permit: &Permit, cancel: &gio::Cancellable, 
         media,
         enhanced: false,
     };
-    let image = found_gif
+    // The page's own og:image wins when it already is a GIF on a GIF host (Tenor lists several
+    // variants in its markup, and og:image is the real one); the derived addresses are fallbacks.
+    let og_gif = fields
+        .get("og:image")
+        .filter(|value| {
+            page_url
+                .join(value)
+                .ok()
+                .is_some_and(|url| gif_host(&url) && url.path().to_ascii_lowercase().ends_with(".gif"))
+        })
+        .cloned();
+    let image = og_gif
+        .or(found_gif)
         .or_else(|| imgur_gif(&page_url, &fields))
         .or_else(|| fields.get("og:image").filter(|s| !s.is_empty()).cloned());
     let image = image.as_ref();
@@ -1735,8 +1768,14 @@ impl Store {
             .flatten()?;
         let mut preview: Preview = serde_json::from_str(&body?).ok()?;
         safe_url(&preview.url).ok()?;
+        // A GIF page whose saved card has no GIF (made before GIFs were shown) is fetched again.
+        if gif_page(&url) && preview.thumbnail.as_ref().is_none_or(|t| t.path.extension().is_none_or(|e| e != "gif")) {
+            return None;
+        }
         if preview.thumbnail.as_ref().is_some_and(|thumb| {
-            image_path(owner, url.as_str()).ok().as_ref() != Some(&thumb.path)
+            !["png", "gif"].iter().any(|extension| {
+                image_path_with(owner, url.as_str(), extension).ok().as_ref() == Some(&thumb.path)
+            })
                 || !thumb.path.is_file()
                 || thumb.width == 0
                 || thumb.height == 0
@@ -2149,6 +2188,16 @@ mod tests {
     }
 
     #[test]
+    fn gif_files_are_requested_as_gifs_and_pages_as_before() {
+        let accept = |u: &str| accept_for(&Url::parse(u).unwrap());
+        assert_eq!(accept("https://media.giphy.com/media/ILx3tjWgaP0cjUf0Wx/giphy.gif"), "image/gif");
+        assert_eq!(accept("https://media1.tenor.com/m/hS6JLQBcWfsAAAAd/sunday.gif"), "image/gif");
+        assert_eq!(accept("https://i.imgur.com/AbC123x.GIF"), "image/gif");
+        assert!(accept("https://tenor.com/view/sunday-gif-19457956").starts_with("text/html"));
+        assert!(accept("https://evil.example/a.gif").starts_with("text/html"), "not a GIF host");
+    }
+
+    #[test]
     fn only_real_gifs_from_gif_hosts_are_kept() {
         assert!(gif_bytes(b"GIF89a\x02\0\x02\0\x80\0\0").is_some());
         assert!(gif_bytes(b"<html>not a gif at all").is_none());
@@ -2159,5 +2208,74 @@ mod tests {
         let direct = direct_metadata(&Url::parse("https://i.imgur.com/a.gif").unwrap(), "image/gif", &Url::parse("https://i.imgur.com/a.gif").unwrap());
         assert!(direct.is_ok());
         assert!(direct_metadata(&Url::parse("https://evil.example/a.gif").unwrap(), "image/gif", &Url::parse("https://evil.example/a.gif").unwrap()).is_err());
+    }
+
+    #[test]
+    #[ignore = "uses the network and a private data root (tools/headless-gtk-test.sh)"]
+    fn live_gif_site_links_become_gif_previews() {
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let privacy = Privacy::new("live-gif@example.invalid", true, false);
+        for link in [
+            "https://tenor.com/view/sunday-gif-19457956",
+            "https://giphy.com/gifs/dance-animation-disney-ILx3tjWgaP0cjUf0Wx",
+            "https://klipy.com/gifs/thanks-thank-you-160",
+            "https://media.giphy.com/media/ILx3tjWgaP0cjUf0Wx/giphy.gif",
+        ] {
+            let permit = privacy.ticket(false).expect("permit");
+            let result = runtime.block_on(fetch(link, &permit, false));
+            match &result {
+                Ok(p) => eprintln!("LIVE {link} -> kind={:?} thumb={:?}", p.kind, p.thumbnail.as_ref().map(|t| (t.path.extension().map(|e| e.to_owned()), t.width, t.height))),
+                Err(e) => eprintln!("LIVE {link} -> ERROR {e}"),
+            }
+            if !link.contains("klipy.com") {
+                // KLIPY's site refuses automated clients, so only the other hosts are asserted.
+                let preview = result.unwrap_or_else(|e| panic!("{link}: {e}"));
+                assert_eq!(preview.kind, Kind::Photo, "{link}");
+                let thumbnail = preview.thumbnail.expect("a GIF thumbnail");
+                assert_eq!(thumbnail.path.extension().and_then(|e| e.to_str()), Some("gif"), "{link}");
+                let bytes = std::fs::read(&thumbnail.path).unwrap();
+                assert!(bytes.starts_with(b"GIF8"), "{link}: the stored file is a GIF");
+            }
+        }
+    }
+
+    #[test]
+    fn saved_gif_previews_survive_reload_and_old_text_cards_are_rebuilt() {
+        let owner = "gifcache@example.invalid";
+        let privacy = Privacy::new(owner, true, false);
+        let permit = privacy.ticket(false).unwrap();
+        let store = Store::open(true).unwrap();
+        store.init_link_previews().unwrap();
+        store
+            .save_account(&crate::model::Account { jid: owner.into(), host: String::new(), port: 5222, direct_tls: false })
+            .unwrap();
+        let link = "https://tenor.com/view/sunday-gif-19457956";
+        let card = |thumbnail: Option<Thumbnail>| Preview {
+            url: link.into(),
+            display_url: "tenor.com".into(),
+            site_name: "Tenor".into(),
+            title: "Sunday GIF".into(),
+            description: "Click to view the GIF".into(),
+            kind: if thumbnail.is_some() { Kind::Photo } else { Kind::Article },
+            thumbnail,
+            media: None,
+            enhanced: false,
+        };
+        // An old card with no GIF is not served: the link is fetched again.
+        store.save_link_preview(owner, link, Some(&card(None)), 1000, &permit).unwrap();
+        assert!(store.cached_link_preview(owner, link).is_none(), "text-only GIF cards are rebuilt");
+        // A GIF thumbnail at the GIF cache path is kept across a reload.
+        let path = image_path_with(owner, link, "gif").unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff\x2c\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0\x3b").unwrap();
+        let gif = card(Some(Thumbnail { path: path.clone(), width: 1, height: 1 }));
+        store.save_link_preview(owner, link, Some(&gif), 2000, &permit).unwrap();
+        let loaded = store.cached_link_preview(owner, link).expect("cached GIF card");
+        assert_eq!(loaded.thumbnail.as_ref().map(|t| &t.path), Some(&path), "the GIF is not dropped");
+        // A thumbnail path that is not ours is still refused.
+        let foreign = card(Some(Thumbnail { path: std::path::PathBuf::from("/etc/passwd"), width: 1, height: 1 }));
+        store.save_link_preview(owner, link, Some(&foreign), 3000, &permit).unwrap();
+        assert!(store.cached_link_preview(owner, link).is_none());
+        let _ = std::fs::remove_file(path);
     }
 }

@@ -712,6 +712,93 @@ mod tests {
     /// Regression for the clipped link-preview bubble: a long link with an article card and a
     /// wide thumbnail in a narrow chat must stay inside its bubble with a usable text column.
     #[test]
+    #[ignore = "uses the network, a private GTK display, bubblewrap and glycin loaders"]
+    fn live_tenor_link_shows_an_animating_gif_with_the_star() {
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let privacy = crate::link_previews::Privacy::new("live-card@example.invalid", true, false);
+        let source = "https://tenor.com/view/sunday-gif-19457956";
+        let permit = privacy.ticket(false).expect("permit");
+        let preview = runtime
+            .block_on(crate::link_previews::fetch(source, &permit, false))
+            .expect("the live Tenor preview");
+        assert_eq!(preview.kind, Kind::Photo);
+        gtk::init().unwrap();
+        let css = gtk::CssProvider::new();
+        css.load_from_path(asset("style.css"));
+        gtk::style_context_add_provider_for_display(
+            &gtk::gdk::Display::default().unwrap(),
+            &css,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+        let card = link_preview_card_with(&preview, None, Some("live-card@example.invalid"));
+        let window = gtk::Window::builder().default_width(420).default_height(520).child(&card).build();
+        window.present();
+        let mut found = Vec::new();
+        pictures(card.upcast_ref(), &mut found);
+        assert_eq!(found.len(), 1);
+        let context = glib::MainContext::default();
+        let pump = |ms: u64| {
+            let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+            while std::time::Instant::now() < end {
+                while context.pending() {
+                    context.iteration(false);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while found[0].paintable().is_none() && std::time::Instant::now() < deadline {
+            pump(20);
+        }
+        assert!(found[0].paintable().is_some(), "the GIF never appeared");
+        // It animates: the paintable object changes while the card is on screen.
+        let first = found[0].paintable().unwrap();
+        let mut changed = false;
+        for _ in 0..60 {
+            pump(50);
+            if found[0].paintable().is_some_and(|now| now != first) {
+                changed = true;
+                break;
+            }
+        }
+        assert!(changed, "the GIF did not advance to another frame");
+        // Hover the GIF: the star slides in, top left.
+        let overlay = found[0].parent().and_downcast::<gtk::Overlay>().expect("the GIF sits in an overlay");
+        let motion = overlay
+            .observe_controllers()
+            .into_iter()
+            .flatten()
+            .find_map(|c| c.downcast::<gtk::EventControllerMotion>().ok())
+            .expect("hover controller");
+        motion.emit_by_name::<()>("enter", &[&20.0f64, &20.0f64]);
+        pump(400);
+        let star = {
+            let mut stack = vec![card.clone().upcast::<gtk::Widget>()];
+            let mut star = None;
+            while let Some(widget) = stack.pop() {
+                if widget.has_css_class("gif-star") {
+                    star = Some(widget.clone());
+                }
+                let mut child = widget.first_child();
+                while let Some(current) = child {
+                    child = current.next_sibling();
+                    stack.push(current);
+                }
+            }
+            star.expect("the star")
+        };
+        assert!(star.is_mapped() && star.height() > 0, "the star is shown while hovering");
+        let at = star.compute_point(&found[0], &gtk::graphene::Point::new(0., 0.)).unwrap();
+        assert!(at.x() < found[0].width() as f32 / 2. && at.y() < found[0].height() as f32 / 2., "top left, at {:?}", (at.x(), at.y()));
+        if let Some(out) = std::env::var_os("MONOGRAM_LINK_CAPTURE") {
+            let snapshot = gtk::Snapshot::new();
+            gtk::WidgetPaintable::new(Some(&window)).snapshot(&snapshot, window.width() as f64, window.height() as f64);
+            window.renderer().unwrap().render_texture(&snapshot.to_node().unwrap(), None).save_to_png(&out).unwrap();
+        }
+        window.close();
+    }
+
+    #[test]
     #[ignore = "requires private GTK display, bubblewrap and glycin loaders"]
     fn a_gif_preview_is_drawn_by_the_sandboxed_player_not_gtks_loader() {
         gtk::init().unwrap();
