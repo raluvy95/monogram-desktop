@@ -23,6 +23,7 @@ const SUFFIX_HOSTS: &[&str] = &[
     "klipy.com",
     "klipy.co",
     "gifbox.me",
+    "imgur.com",
 ];
 /// Hosts allowed exactly, because their parent domains also serve non-media content.
 const EXACT_HOSTS: &[&str] = &["cdn.discordapp.com", "media.discordapp.net"];
@@ -487,6 +488,7 @@ mod tests {
             "https://i.gfycat.com/a.gif",
             "https://static.klipy.com/a.gif",
             "https://media.gifbox.me/a.gif",
+            "https://i.imgur.com/AbC123.gif",
             "https://cdn.discordapp.com/attachments/1/2/a.gif?ex=1&is=2&hm=3",
             "https://media.discordapp.net/attachments/1/2/a.gif",
         ] {
@@ -497,6 +499,8 @@ mod tests {
             "https://giphy.com.evil.org/a.gif",
             "https://evilgiphy.com/a.gif",
             "https://notklipy.com/a.gif",
+            "https://fakeimgur.com/a.gif",
+            "https://imgur.com.evil.org/a.gif",
             "https://user@media.giphy.com/a.gif",
             "https://media.giphy.com:444/a.gif",
             "https://media.giphy.com/a.gif#x",

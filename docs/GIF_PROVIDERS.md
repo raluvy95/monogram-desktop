@@ -46,3 +46,23 @@ favorites share it, at most six at a time. Categories and favorites are not devi
 `src/gif_star.rs`: an outline star appears top left while the pointer is anywhere over a GIF
 (chat attachments and picker tiles); hovering the star shows it filled and yellow, and a saved
 GIF stays filled. Clicking saves the GIF to Favorites (or removes it).
+
+## GIFs in chat links
+
+A link to a GIF site shows the playing GIF in its preview card instead of a text card
+(`link_previews.rs`, `link_preview_ui.rs`). The GIF file is found by:
+
+- a direct `.gif` link on an allowlisted host (GIPHY, Tenor, Gfycat, KLIPY, Gifbox, imgur, Discord CDN);
+- `giphy.com/gifs/<slug>-<id>` → `media.giphy.com/media/<id>/giphy.gif`;
+- `tenor.com/view/...` → the first `media*.tenor.com/...gif` link in the page;
+- `i.imgur.com/<id>.gifv` → `.gif`, and `imgur.com/<id>` pages that announce a video;
+- any other page whose `og:image` is a GIF on an allowlisted host.
+
+The download goes through the same limits as other previews (6 MiB for GIFs, public addresses
+only, no redirects), must have a GIF header and come from an allowlisted host, and is stored as
+the original file. It is drawn only by the sandboxed player after a hash check, never by GTK's
+own loader. Anything that fails falls back to the text card.
+
+Not covered: KLIPY and Gifbox *page* links need their API (and a key) to find the file, and
+KLIPY's site refuses automated clients, so those links keep their normal card; imgur and the
+Tenor/GIPHY page patterns have not been run against live pages here.

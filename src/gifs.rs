@@ -796,7 +796,7 @@ fn library_id(item: &GifItem) -> Result<String> {
         Err(Error::InvalidAsset)
     }
 }
-fn gif_dimensions(header: &[u8]) -> Result<(u32, u32)> {
+pub(crate) fn gif_dimensions(header: &[u8]) -> Result<(u32, u32)> {
     if header.len() < 13 || !(header.starts_with(b"GIF87a") || header.starts_with(b"GIF89a")) {
         return Err(Error::InvalidAsset);
     }
@@ -1898,6 +1898,26 @@ fn set_category(owner: &Owner, id: &str, category: Option<String>) -> Result<Gif
     check_owner(owner)?;
     transaction.commit().map_err(|_| Error::Storage)?;
     Ok(item)
+}
+/// A verified descriptor for a GIF file we wrote ourselves (hash, size and dimensions are read
+/// from the file), for the sandboxed animation player. Blocking: call from a worker.
+pub fn file_attachment(path: &Path) -> Result<Attachment> {
+    let sha = file_sha(path)?;
+    let mut input = fs::File::open(path).map_err(|_| Error::MissingFile)?;
+    let size = input.metadata().map_err(|_| Error::Storage)?.len();
+    let mut header = [0; 13];
+    input.read_exact(&mut header).map_err(|_| Error::InvalidAsset)?;
+    let (width, height) = gif_dimensions(&header)?;
+    GifAsset {
+        url: None,
+        path: Some(path.to_owned()),
+        width,
+        height,
+        size,
+        sha256: Some(sha),
+    }
+    .attachment()
+    .ok_or(Error::InvalidAsset)
 }
 /// Account removal. The shared credentials account purge separately removes provider secrets.
 pub async fn forget(account: &str) -> Result<()> {

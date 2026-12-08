@@ -25,6 +25,8 @@ use std::{
 };
 const HTML_LIMIT: usize = 512 * 1024;
 const IMAGE_LIMIT: usize = 2 * 1024 * 1024;
+/// Animated GIFs from the allowlisted GIF hosts (`gif_providers::asset_url`) may be larger.
+const GIF_LIMIT: usize = 6 * 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(15);
 const POSITIVE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 const NEGATIVE_MS: i64 = 60 * 60 * 1000;
@@ -1197,7 +1199,9 @@ fn direct_metadata(media: &Url, mime: &str, original: &Url) -> Result<HashMap<St
         .to_ascii_lowercase();
     let host = original.host_str().unwrap_or_default();
     let mut fields = HashMap::from([("og:site_name".into(), host.into())]);
-    if matches!(mime.as_str(), "image/jpeg" | "image/png" | "image/webp") {
+    if matches!(mime.as_str(), "image/jpeg" | "image/png" | "image/webp")
+        || mime == "image/gif" && gif_host(media)
+    {
         fields.insert("og:type".into(), "photo".into());
         fields.insert("og:image".into(), media.to_string());
     } else if matches!(mime.as_str(), "video/mp4" | "video/webm") {
@@ -1208,6 +1212,56 @@ fn direct_metadata(media: &Url, mime: &str, original: &Url) -> Result<HashMap<St
         return Err("Unsupported preview media");
     }
     Ok(fields)
+}
+/// A GIF is only fetched and shown from the GIF hosts (GIPHY, Tenor, KLIPY, Gifbox, imgur, ...).
+fn gif_host(url: &Url) -> bool {
+    crate::gif_providers::asset_url(url.as_str()).is_some()
+}
+/// `https://i.imgur.com/<id>.gifv` is an HTML wrapper; the same id as `.gif` is the file.
+fn gifv_to_gif(url: &Url) -> Option<Url> {
+    if url.host_str()? != "i.imgur.com" || url.query().is_some() {
+        return None;
+    }
+    let id = url.path().strip_prefix('/')?.strip_suffix(".gifv")?;
+    imgur_id(id).then(|| Url::parse(&format!("https://i.imgur.com/{id}.gif")).ok())?
+}
+fn imgur_id(id: &str) -> bool {
+    (5..=10).contains(&id.len()) && id.bytes().all(|c| c.is_ascii_alphanumeric())
+}
+/// An imgur post page (`imgur.com/<id>`) that announces a video is an animation, whose GIF file
+/// is `i.imgur.com/<id>.gif`. Its own `og:image` is only a still.
+fn imgur_gif(page: &Url, fields: &HashMap<String, String>) -> Option<String> {
+    if !matches!(page.host_str()?, "imgur.com" | "www.imgur.com" | "m.imgur.com")
+        || !fields.keys().any(|key| key.starts_with("og:video"))
+    {
+        return None;
+    }
+    let id = page.path().strip_prefix('/')?;
+    imgur_id(id).then(|| format!("https://i.imgur.com/{id}.gif"))
+}
+/// The GIF file behind a GIF site's page, found without trusting the page's own markup more than
+/// needed: GIPHY's file URL is built from the id in the page address, and Tenor's main image is
+/// the first `media*.tenor.com/...gif` link in its HTML. Whatever this returns is still checked
+/// against the GIF host allowlist, size limit and GIF header before anything is kept.
+fn page_gif(page: &Url, html: &str) -> Option<String> {
+    let host = page.host_str()?;
+    if matches!(host, "giphy.com" | "www.giphy.com") {
+        let slug = page.path().strip_prefix("/gifs/")?.trim_end_matches('/');
+        let id = slug.rsplit('-').next()?;
+        let valid = (8..=24).contains(&id.len()) && id.bytes().all(|c| c.is_ascii_alphanumeric());
+        return valid.then(|| format!("https://media.giphy.com/media/{id}/giphy.gif"));
+    }
+    if matches!(host, "tenor.com" | "www.tenor.com") && page.path().starts_with("/view/") {
+        static MEDIA: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"https://media[0-9]*\.tenor\.com/[A-Za-z0-9_\-]+(?:/[A-Za-z0-9_\-]+)*\.gif").unwrap()
+        });
+        return MEDIA.find(html).map(|found| found.as_str().to_owned());
+    }
+    None
+}
+/// Header check for a GIF we are about to keep: signature and sane dimensions.
+fn gif_bytes(bytes: &[u8]) -> Option<(u32, u32)> {
+    crate::gifs::gif_dimensions(bytes.get(..13)?).ok()
 }
 fn video_url(fields: &HashMap<String, String>, page: &Url) -> Option<Url> {
     let value = fields
@@ -1271,8 +1325,9 @@ async fn fetch_inner(address: &str, permit: &Permit, cancel: &gio::Cancellable, 
             None
         }
     };
+    let target = gifv_to_gif(&original).unwrap_or_else(|| original.clone());
     let (html, direct) = tokio::join!(request(
-        original.as_str(),
+        target.as_str(),
         if youtube.is_some() {
             1024 * 1024
         } else {
@@ -1282,13 +1337,16 @@ async fn fetch_inner(address: &str, permit: &Permit, cancel: &gio::Cancellable, 
         permit,
         enhanced,
     ), direct);
+    let mut found_gif: Option<String> = None;
     let mut fields = match html {
         Ok(response) => {
             let kind = response.mime.to_ascii_lowercase();
             if kind.starts_with("image/") || kind.starts_with("video/") {
                 Some(direct_metadata(&response.url, &response.mime, &original)?)
             } else if kind.starts_with("text/html") || kind.starts_with("application/xhtml+xml") {
-                let fields = metadata(&html_text(&response));
+                let text = html_text(&response);
+                found_gif = page_gif(&response.url, &text);
+                let fields = metadata(&text);
                 if youtube.is_none() {
                     page_url = response.url;
                 }
@@ -1383,7 +1441,10 @@ async fn fetch_inner(address: &str, permit: &Permit, cancel: &gio::Cancellable, 
         media,
         enhanced: false,
     };
-    let image = fields.get("og:image").filter(|s| !s.is_empty());
+    let image = found_gif
+        .or_else(|| imgur_gif(&page_url, &fields))
+        .or_else(|| fields.get("og:image").filter(|s| !s.is_empty()).cloned());
+    let image = image.as_ref();
     let rich = enhanced && platform_page(page_url.host_str().unwrap_or_default());
     page.enhanced = rich;
     if image.is_some() {
@@ -1407,6 +1468,9 @@ async fn fetch_inner(address: &str, permit: &Permit, cancel: &gio::Cancellable, 
             {
                 media.width = thumbnail.width;
                 media.height = thumbnail.height;
+            }
+            if thumbnail.path.extension().is_some_and(|ext| ext == "gif") {
+                page.kind = Kind::Photo;
             }
             page.thumbnail = Some(thumbnail);
         }
@@ -1437,11 +1501,14 @@ pub fn image_root(owner: &str) -> Result<PathBuf> {
         .join(root.file_name().ok_or("Preview cache unavailable")?))
 }
 fn image_path(owner: &str, address: &str) -> Result<PathBuf> {
+    image_path_with(owner, address, "png")
+}
+fn image_path_with(owner: &str, address: &str, extension: &str) -> Result<PathBuf> {
     let key = openssl::sha::sha256(address.as_bytes())
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
-    Ok(image_root(owner)?.join(format!("{key}.png")))
+    Ok(image_root(owner)?.join(format!("{key}.{extension}")))
 }
 fn directory(owner: &str) -> Result<PathBuf> {
     let dir = image_root(owner)?;
@@ -1488,7 +1555,36 @@ async fn thumbnail(
                 .map_err(|_| "Invalid preview image")?
                 .as_str(),
         )?;
-        let response = request(url.as_str(), IMAGE_LIMIT, Body::Strict, permit, false).await?;
+        let limit = if gif_host(&url) && url.path().to_ascii_lowercase().ends_with(".gif") {
+            GIF_LIMIT
+        } else {
+            IMAGE_LIMIT
+        };
+        let response = request(url.as_str(), limit, Body::Strict, permit, false).await?;
+        let mime = response.mime.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+        if mime == "image/gif" {
+            // An animation from a GIF host is kept as the original file: it is verified by hash and
+            // decoded only by the sandboxed player when shown, never by GTK's own loader.
+            if !gif_host(&response.url) {
+                return Err("Unsupported preview image");
+            }
+            let (width, height) = gif_bytes(&response.bytes).ok_or("Unsupported preview image")?;
+            let (permit, address, bytes) = (permit.clone(), original.to_string(), response.bytes.clone());
+            return tokio::task::spawn_blocking(move || {
+                permit.check()?;
+                let _guard = crate::downloads::CACHE_IO.lock().unwrap();
+                let dir = directory(permit.owner())?;
+                let path = image_path_with(permit.owner(), &address, "gif")?;
+                let temporary = Temporary(dir.join(format!(".{}.tmp", uuid::Uuid::new_v4())));
+                write_private(&temporary.0, &bytes)?;
+                permit.check()?;
+                fs::rename(&temporary.0, &path).map_err(|_| "Preview cache unavailable")?;
+                trim_images(&dir);
+                Ok(Thumbnail { path, width, height })
+            })
+            .await
+            .map_err(|_| "Preview image unavailable")?;
+        }
         // Only the platforms' own media servers are decoded at the larger size.
         let wide = rich && platform_media_host(url.host_str().unwrap_or_default());
         if !matches!(
@@ -1587,7 +1683,7 @@ fn trim_images(dir: &std::path::Path) {
         .flatten()
         .filter_map(|entry| {
             let path = entry.path();
-            if path.extension().is_none_or(|ext| ext != "png") {
+            if path.extension().is_none_or(|ext| ext != "png" && ext != "gif") {
                 return None;
             }
             let metadata = entry.metadata().ok()?;
@@ -1602,7 +1698,7 @@ fn trim_images(dir: &std::path::Path) {
     let mut bytes = 0u64;
     for (index, (_, length, path)) in files.into_iter().enumerate() {
         bytes = bytes.saturating_add(length);
-        if index >= 128 || bytes > 16 * 1024 * 1024 {
+        if index >= 128 || bytes > 48 * 1024 * 1024 {
             let _ = fs::remove_file(path);
         }
     }
@@ -2017,5 +2113,51 @@ mod tests {
             candidate(&hidden).is_none(),
             "unknown historical markup remains unknown"
         );
+    }
+
+    #[test]
+    fn gif_site_pages_resolve_to_their_gif_file_and_nothing_else() {
+        let url = |u: &str| Url::parse(u).unwrap();
+        assert_eq!(
+            page_gif(&url("https://giphy.com/gifs/dance-animation-disney-ILx3tjWgaP0cjUf0Wx"), ""),
+            Some("https://media.giphy.com/media/ILx3tjWgaP0cjUf0Wx/giphy.gif".into())
+        );
+        assert_eq!(page_gif(&url("https://giphy.com/gifs/ILx3tjWgaP0cjUf0Wx"), "").as_deref(), Some("https://media.giphy.com/media/ILx3tjWgaP0cjUf0Wx/giphy.gif"));
+        assert_eq!(page_gif(&url("https://giphy.com/gifs/x-short"), ""), None, "ids are bounded");
+        assert_eq!(page_gif(&url("https://giphy.com/gifs/a-../../etc"), ""), None);
+        let html = r#"<img src="https://media1.tenor.com/m/hS6JLQBcWfsAAAAd/sunday.gif"> <img src="https://media.tenor.com/84uaIEzteQAAAAAM/other.gif">"#;
+        assert_eq!(
+            page_gif(&url("https://tenor.com/view/sunday-gif-19457956"), html).as_deref(),
+            Some("https://media1.tenor.com/m/hS6JLQBcWfsAAAAd/sunday.gif"),
+            "the main image comes first"
+        );
+        assert_eq!(page_gif(&url("https://tenor.com/view/x-1"), "<p>no gif</p>"), None);
+        assert_eq!(page_gif(&url("https://tenor.com/view/x-1"), r#"https://evil.example/a.gif"#), None);
+        assert_eq!(page_gif(&url("https://example.com/view/x-1"), html), None, "only the GIF sites");
+    }
+
+    #[test]
+    fn imgur_gifv_and_post_pages_map_to_the_gif_file() {
+        let url = |u: &str| Url::parse(u).unwrap();
+        assert_eq!(gifv_to_gif(&url("https://i.imgur.com/AbC123x.gifv")).unwrap().as_str(), "https://i.imgur.com/AbC123x.gif");
+        assert!(gifv_to_gif(&url("https://i.imgur.com/../x.gifv")).is_none());
+        assert!(gifv_to_gif(&url("https://evil.example/AbC123x.gifv")).is_none());
+        let video = HashMap::from([("og:video".to_string(), "x".to_string())]);
+        assert_eq!(imgur_gif(&url("https://imgur.com/AbC123x"), &video).as_deref(), Some("https://i.imgur.com/AbC123x.gif"));
+        assert!(imgur_gif(&url("https://imgur.com/AbC123x"), &HashMap::new()).is_none(), "stills stay stills");
+        assert!(imgur_gif(&url("https://imgur.com/gallery/AbC123x"), &video).is_none());
+    }
+
+    #[test]
+    fn only_real_gifs_from_gif_hosts_are_kept() {
+        assert!(gif_bytes(b"GIF89a\x02\0\x02\0\x80\0\0").is_some());
+        assert!(gif_bytes(b"<html>not a gif at all").is_none());
+        assert!(gif_bytes(b"GIF89a").is_none(), "truncated");
+        assert!(gif_host(&Url::parse("https://media.tenor.com/a.gif").unwrap()));
+        assert!(gif_host(&Url::parse("https://i.imgur.com/a.gif").unwrap()));
+        assert!(!gif_host(&Url::parse("https://evil.example/a.gif").unwrap()));
+        let direct = direct_metadata(&Url::parse("https://i.imgur.com/a.gif").unwrap(), "image/gif", &Url::parse("https://i.imgur.com/a.gif").unwrap());
+        assert!(direct.is_ok());
+        assert!(direct_metadata(&Url::parse("https://evil.example/a.gif").unwrap(), "image/gif", &Url::parse("https://evil.example/a.gif").unwrap()).is_err());
     }
 }

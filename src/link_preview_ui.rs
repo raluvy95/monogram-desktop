@@ -5,17 +5,56 @@ use crate::{
     widgets::*,
 };
 use adw::prelude::*;
-use gtk::glib;
+use gtk::{gio, glib};
 use std::{cell::Cell, rc::Rc};
 
 const ARTICLE_THUMBNAIL: i32 = 88;
 const LARGE_THUMBNAIL_WIDTH: i32 = 320;
 const LARGE_THUMBNAIL_HEIGHT: i32 = 220;
 
+fn is_gif(path: &std::path::Path) -> bool {
+    path.extension().is_some_and(|extension| extension == "gif")
+}
+
+/// Show the first frame, then loop the GIF while the picture is on screen.
+fn animate_gif(picture: &gtk::Picture, path: &std::path::Path) {
+    let (weak, path) = (picture.downgrade(), path.to_owned());
+    glib::spawn_future_local(async move {
+        let source = path.clone();
+        let prepared = gio::spawn_blocking(move || {
+            let file = crate::gifs::file_attachment(&source).ok()?;
+            let cancel = gio::Cancellable::new();
+            let stopped = std::sync::atomic::AtomicBool::new(false);
+            let image = crate::image_loader::preview(&file, &source, 640, &cancel, &stopped, true).ok()?;
+            Some((file, image.texture))
+        })
+        .await;
+        let Ok(Some((file, texture))) = prepared else { return };
+        let Some(picture) = weak.upgrade() else { return };
+        picture.set_paintable(Some(&texture));
+        crate::image_loader::play(
+            &picture,
+            path,
+            file,
+            640,
+            |picture| picture.is_mapped(),
+            |picture, frame| picture.set_paintable(Some(&frame)),
+        );
+    });
+}
+
 fn preview_picture(thumbnail: &Thumbnail, large: bool, video: bool) -> gtk::Widget {
     // This is a backend-produced, sandbox-decoded local file. Remote thumbnail
     // URLs must never reach GTK's native image loader.
-    let picture = gtk::Picture::for_filename(&thumbnail.path);
+    let animated = is_gif(&thumbnail.path);
+    let picture = if animated {
+        // GIFs never go through GTK's own loader: the sandboxed player verifies and draws them.
+        let picture = gtk::Picture::new();
+        animate_gif(&picture, &thumbnail.path);
+        picture
+    } else {
+        gtk::Picture::for_filename(&thumbnail.path)
+    };
     picture.add_css_class("photo-tile");
     picture.set_content_fit(gtk::ContentFit::Cover);
     picture.set_can_shrink(true);
@@ -134,7 +173,8 @@ pub(crate) fn link_preview_card_with(
         content.append(&words);
         if let Some(thumbnail) = preview.thumbnail.as_ref() {
             let picture = preview_picture(thumbnail, true, video);
-            if let Some(view) = view {
+            // The picture viewer shows stills; a GIF card opens its link instead.
+            if let Some(view) = view.filter(|_| !is_gif(&thumbnail.path)) {
                 view_on_click(&picture, thumbnail.clone(), view);
             }
             content.append(&picture);
@@ -655,6 +695,42 @@ mod tests {
 
     /// Regression for the clipped link-preview bubble: a long link with an article card and a
     /// wide thumbnail in a narrow chat must stay inside its bubble with a usable text column.
+    #[test]
+    #[ignore = "requires private GTK display, bubblewrap and glycin loaders"]
+    fn a_gif_preview_is_drawn_by_the_sandboxed_player_not_gtks_loader() {
+        gtk::init().unwrap();
+        let path = std::env::temp_dir().join(format!("monogram-preview-{}.gif", std::process::id()));
+        std::fs::write(&path, b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff\x2c\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0\x3b").unwrap();
+        let source = "https://tenor.com/view/sunday-gif-19457956";
+        let preview = Preview {
+            url: source.into(),
+            display_url: "tenor.com".into(),
+            site_name: "Tenor".into(),
+            title: "Sunday GIF".into(),
+            description: String::new(),
+            kind: Kind::Photo,
+            thumbnail: Some(Thumbnail { path: path.clone(), width: 1, height: 1 }),
+            media: None,
+            enhanced: false,
+        };
+        let card = link_preview_card(&preview);
+        let window = gtk::Window::builder().child(&card).build();
+        window.present();
+        let mut found = Vec::new();
+        pictures(card.upcast_ref(), &mut found);
+        assert_eq!(found.len(), 1);
+        let context = glib::MainContext::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while found[0].paintable().is_none() && std::time::Instant::now() < deadline {
+            context.iteration(false);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let drawn = found[0].paintable().is_some();
+        let _ = std::fs::remove_file(&path);
+        window.close();
+        assert!(drawn, "the GIF never appeared in the card");
+    }
+
     #[test]
     #[ignore = "requires private GTK display"]
     fn long_link_with_thumbnail_stays_inside_its_bubble() {
