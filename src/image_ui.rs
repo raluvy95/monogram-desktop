@@ -421,7 +421,7 @@ impl Ui {
                             crate::widgets::reveal_media(&controls, &image.texture);
                         }
                         if image.mime == "image/gif" && !sticker {
-                            bind_gif_star(&star, &owner, &path, &file);
+                            bind_gif_star(&star, &owner, &path, file.name.trim_end_matches(".gif"));
                         }
                         if image.animated {
                             let weak = Rc::downgrade(&ui);
@@ -860,9 +860,9 @@ pub(crate) async fn set_gif_favorite(
     Ok(())
 }
 /// Wire the hover star over a chat GIF to the account's GIF favorites.
-fn bind_gif_star(star: &crate::gif_star::Star, owner: &str, path: &std::path::Path, file: &Attachment) {
+pub(crate) fn bind_gif_star(star: &crate::gif_star::Star, owner: &str, path: &std::path::Path, title: &str) {
     star.set_eligible(true);
-    let title = file.name.trim_end_matches(".gif").to_owned();
+    let title = title.to_owned();
     let (owner, path) = (owner.to_owned(), path.to_owned());
     {
         let (star, owner, path) = (star.clone(), owner.clone(), path.clone());

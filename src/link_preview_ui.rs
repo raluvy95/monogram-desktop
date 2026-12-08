@@ -43,7 +43,13 @@ fn animate_gif(picture: &gtk::Picture, path: &std::path::Path) {
     });
 }
 
-fn preview_picture(thumbnail: &Thumbnail, large: bool, video: bool) -> gtk::Widget {
+/// `favorite` is the account and card title: a GIF card then gets the hover star that saves it.
+fn preview_picture(
+    thumbnail: &Thumbnail,
+    large: bool,
+    video: bool,
+    favorite: Option<(&str, &str)>,
+) -> gtk::Widget {
     // This is a backend-produced, sandbox-decoded local file. Remote thumbnail
     // URLs must never reach GTK's native image loader.
     let animated = is_gif(&thumbnail.path);
@@ -85,6 +91,15 @@ fn preview_picture(thumbnail: &Thumbnail, large: bool, video: bool) -> gtk::Widg
         if !video {
             return clamp.upcast();
         }
+    }
+    if animated
+        && large
+        && let Some((owner, title)) = favorite
+    {
+        let overlay = gtk::Overlay::builder().child(&picture).build();
+        let star = crate::gif_star::Star::attach(&overlay);
+        crate::image_ui::bind_gif_star(&star, owner, &thumbnail.path, title);
+        return overlay.upcast();
     }
     if !video {
         return picture.upcast();
@@ -156,7 +171,7 @@ fn metadata(preview: &Preview) -> gtk::Box {
 /// Native preview surface. The validated destination is opened only by the
 /// user's click; no player, iframe, or remote image is loaded here.
 pub(crate) fn link_preview_card(preview: &Preview) -> gtk::LinkButton {
-    link_preview_card_with(preview, None)
+    link_preview_card_with(preview, None, None)
 }
 
 /// A large picture is clicked to look at it: `view` gets its file and the picture itself, and the
@@ -164,6 +179,7 @@ pub(crate) fn link_preview_card(preview: &Preview) -> gtk::LinkButton {
 pub(crate) fn link_preview_card_with(
     preview: &Preview,
     view: Option<Rc<dyn Fn(&Thumbnail, gtk::Widget)>>,
+    owner: Option<&str>,
 ) -> gtk::LinkButton {
     let content = bx(true, 6);
     let large = !matches!(&preview.kind, Kind::Article);
@@ -172,7 +188,7 @@ pub(crate) fn link_preview_card_with(
     if large {
         content.append(&words);
         if let Some(thumbnail) = preview.thumbnail.as_ref() {
-            let picture = preview_picture(thumbnail, true, video);
+            let picture = preview_picture(thumbnail, true, video, owner.map(|owner| (owner, preview.title.as_str())));
             // The picture viewer shows stills; a GIF card opens its link instead.
             if let Some(view) = view.filter(|_| !is_gif(&thumbnail.path)) {
                 view_on_click(&picture, thumbnail.clone(), view);
@@ -183,7 +199,7 @@ pub(crate) fn link_preview_card_with(
         let row = bx(false, 9);
         row.append(&words);
         if let Some(thumbnail) = preview.thumbnail.as_ref() {
-            row.append(&preview_picture(thumbnail, false, false));
+            row.append(&preview_picture(thumbnail, false, false, None));
         }
         content.append(&row);
     }
@@ -726,6 +742,24 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let drawn = found[0].paintable().is_some();
+        // The saved-GIF star is only offered when the card knows the account.
+        let starred = |card: &gtk::LinkButton| {
+            let mut stack = vec![card.clone().upcast::<gtk::Widget>()];
+            while let Some(widget) = stack.pop() {
+                if widget.has_css_class("gif-star") {
+                    return true;
+                }
+                let mut child = widget.first_child();
+                while let Some(current) = child {
+                    child = current.next_sibling();
+                    stack.push(current);
+                }
+            }
+            false
+        };
+        assert!(!starred(&card), "no account, no star");
+        let with_star = link_preview_card_with(&preview, None, Some("me@example.invalid"));
+        assert!(starred(&with_star), "a GIF card carries the hover star");
         let _ = std::fs::remove_file(&path);
         window.close();
         assert!(drawn, "the GIF never appeared in the card");
@@ -831,7 +865,7 @@ mod tests {
                 .filter(|controller| controller.is::<gtk::GestureClick>())
                 .count()
         };
-        let card = link_preview_card_with(&preview, Some(Rc::new(|_, _| {})));
+        let card = link_preview_card_with(&preview, Some(Rc::new(|_, _| {})), None);
         assert_eq!(clicks(&card), 1, "the picture is clickable");
         assert_eq!(clicks(&link_preview_card(&preview)), 0, "without a viewer the card only links");
         assert!(ui.active_media.borrow().is_none());

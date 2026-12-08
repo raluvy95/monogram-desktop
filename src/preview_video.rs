@@ -39,7 +39,8 @@ pub(crate) fn card(ui: &Rc<Ui>, preview: &Preview) -> gtk::Widget {
             }
         })
     };
-    let card = link_preview_card_with(preview, Some(view));
+    let owner = ui.state.borrow().account.clone();
+    let card = link_preview_card_with(preview, Some(view), Some(&owner));
     let Some((media, url)) = preview
         .media
         .as_ref()
