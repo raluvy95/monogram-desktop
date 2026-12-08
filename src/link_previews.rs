@@ -1808,15 +1808,22 @@ impl Store {
     }
     pub fn link_preview_expiry(&self, owner: &str, address: &str) -> Option<i64> {
         let url = safe_url(address).ok()?;
-        self.db
+        let (expires, has_card): (i64, bool) = self
+            .db
             .query_row(
-                "SELECT expires FROM link_previews WHERE account=? AND url=?",
+                "SELECT expires,body IS NOT NULL FROM link_previews WHERE account=? AND url=?",
                 params![owner, url.as_str()],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .ok()
-            .flatten()
+            .flatten()?;
+        // A saved GIF-page card that `cached_link_preview` refuses (made before GIFs were shown)
+        // is stale at once, or it would stay "fresh" and never be fetched again.
+        if has_card && gif_page(&url) && self.cached_link_preview(owner, address).is_none() {
+            return Some(0);
+        }
+        Some(expires)
     }
     pub fn link_preview_fresh(&self, owner: &str, address: &str, now: i64) -> bool {
         let Ok(url) = safe_url(address) else {
@@ -2264,6 +2271,7 @@ mod tests {
         // An old card with no GIF is not served: the link is fetched again.
         store.save_link_preview(owner, link, Some(&card(None)), 1000, &permit).unwrap();
         assert!(store.cached_link_preview(owner, link).is_none(), "text-only GIF cards are rebuilt");
+        assert_eq!(store.link_preview_expiry(owner, link), Some(0), "and count as stale so they are fetched again");
         // A GIF thumbnail at the GIF cache path is kept across a reload.
         let path = image_path_with(owner, link, "gif").unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
