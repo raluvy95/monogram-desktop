@@ -12,9 +12,12 @@ const ARTICLE_THUMBNAIL: i32 = 88;
 const LARGE_THUMBNAIL_WIDTH: i32 = 320;
 const LARGE_THUMBNAIL_HEIGHT: i32 = 220;
 
+fn is_gif_preview_thumbnail(preview: &Preview) -> bool {
+    preview.thumbnail.as_ref().is_some_and(|t| is_gif(&t.path))
+}
 /// A card that is shown as the bare GIF.
 pub(crate) fn is_gif_preview(preview: &Preview) -> bool {
-    !matches!(preview.kind, Kind::Article) && preview.thumbnail.as_ref().is_some_and(|t| is_gif(&t.path))
+    is_gif_preview_thumbnail(preview)
 }
 
 fn is_gif(path: &std::path::Path) -> bool {
@@ -22,8 +25,8 @@ fn is_gif(path: &std::path::Path) -> bool {
 }
 
 /// Show the first frame, then loop the GIF while the picture is on screen.
-fn animate_gif(picture: &gtk::Picture, path: &std::path::Path) {
-    let (weak, path) = (picture.downgrade(), path.to_owned());
+fn animate_gif(image: &AspectImage, path: &std::path::Path) {
+    let (weak, path) = (image.downgrade(), path.to_owned());
     glib::spawn_future_local(async move {
         let source = path.clone();
         let prepared = gio::spawn_blocking(move || {
@@ -35,17 +38,35 @@ fn animate_gif(picture: &gtk::Picture, path: &std::path::Path) {
         })
         .await;
         let Ok(Some((file, texture))) = prepared else { return };
-        let Some(picture) = weak.upgrade() else { return };
-        picture.set_paintable(Some(&texture));
+        let Some(image) = weak.upgrade() else { return };
+        image.set_paintable(Some(texture.upcast()));
         crate::image_loader::play(
-            &picture,
+            &image,
             path,
             file,
             640,
-            |picture| picture.is_mapped(),
-            |picture, frame| picture.set_paintable(Some(&frame)),
+            |image| image.is_mapped(),
+            |image, frame| image.set_paintable(Some(frame.upcast())),
         );
     });
+}
+
+/// A GIF card is drawn like a GIF attachment: at its own size up to 420x360, keeping its shape.
+fn gif_picture(thumbnail: &Thumbnail, favorite: Option<(&str, &str)>) -> gtk::Widget {
+    let image = AspectImage::thumbnail(if thumbnail.width == 0 { 420 } else { thumbnail.width as i32 }, false);
+    if thumbnail.width > 0 && thumbnail.height > 0 {
+        image.set_ratio(f64::from(thumbnail.width) / f64::from(thumbnail.height));
+    }
+    image.set_halign(gtk::Align::Start);
+    image.set_valign(gtk::Align::Start);
+    image.set_tooltip_text(Some("Link preview GIF"));
+    animate_gif(&image, &thumbnail.path);
+    let overlay = gtk::Overlay::builder().child(&image).halign(gtk::Align::Start).build();
+    if let Some((owner, title)) = favorite {
+        let star = crate::gif_star::Star::attach(&overlay);
+        crate::image_ui::bind_gif_star(&star, owner, &thumbnail.path, title);
+    }
+    overlay.upcast()
 }
 
 /// `favorite` is the account and card title: a GIF card then gets the hover star that saves it.
@@ -57,15 +78,12 @@ fn preview_picture(
 ) -> gtk::Widget {
     // This is a backend-produced, sandbox-decoded local file. Remote thumbnail
     // URLs must never reach GTK's native image loader.
-    let animated = is_gif(&thumbnail.path);
-    let picture = if animated {
-        // GIFs never go through GTK's own loader: the sandboxed player verifies and draws them.
-        let picture = gtk::Picture::new();
-        animate_gif(&picture, &thumbnail.path);
-        picture
-    } else {
-        gtk::Picture::for_filename(&thumbnail.path)
-    };
+    // GIFs never go through GTK's own loader: the sandboxed player verifies and draws them.
+    if large && is_gif(&thumbnail.path) {
+        return gif_picture(thumbnail, favorite);
+    }
+    // Cards with a GIF are always large (see `link_preview_card_with`), so this is a still.
+    let picture = gtk::Picture::for_filename(&thumbnail.path);
     picture.add_css_class("photo-tile");
     picture.set_content_fit(gtk::ContentFit::Cover);
     picture.set_can_shrink(true);
@@ -98,15 +116,6 @@ fn preview_picture(
         if !video {
             return clamp.upcast();
         }
-    }
-    if animated
-        && large
-        && let Some((owner, title)) = favorite
-    {
-        let overlay = gtk::Overlay::builder().child(&picture).build();
-        let star = crate::gif_star::Star::attach(&overlay);
-        crate::image_ui::bind_gif_star(&star, owner, &thumbnail.path, title);
-        return overlay.upcast();
     }
     if !video {
         return picture.upcast();
@@ -189,7 +198,7 @@ pub(crate) fn link_preview_card_with(
     owner: Option<&str>,
 ) -> gtk::LinkButton {
     let content = bx(true, 6);
-    let large = !matches!(&preview.kind, Kind::Article);
+    let large = !matches!(&preview.kind, Kind::Article) || is_gif_preview_thumbnail(preview);
     let video = matches!(&preview.kind, Kind::Video);
     let words = metadata(preview);
     // A GIF is shown as the GIF alone, like a sent one: no frame, site name, title or blurb.
@@ -205,15 +214,18 @@ pub(crate) fn link_preview_card_with(
                 view_on_click(&picture, thumbnail.clone(), view);
             }
             // Natural width 320, but free to shrink with the chat instead of refusing to.
-            content.append(
-                &adw::Clamp::builder()
+            content.append(&if bare {
+                picture.clone()
+            } else {
+                adw::Clamp::builder()
                     .orientation(gtk::Orientation::Horizontal)
                     .maximum_size(LARGE_THUMBNAIL_WIDTH)
                     .tightening_threshold(LARGE_THUMBNAIL_WIDTH)
                     .halign(gtk::Align::Start)
                     .child(&picture)
-                    .build(),
-            );
+                    .build()
+                    .upcast()
+            });
         }
     } else {
         let row = bx(false, 9);
@@ -578,6 +590,16 @@ mod tests {
         }
     }
 
+    fn aspect_images(widget: &gtk::Widget, found: &mut Vec<AspectImage>) {
+        if let Some(image) = widget.downcast_ref::<AspectImage>() {
+            found.push(image.clone());
+        }
+        let mut child = widget.first_child();
+        while let Some(current) = child {
+            aspect_images(&current, found);
+            child = current.next_sibling();
+        }
+    }
     fn pictures(widget: &gtk::Widget, found: &mut Vec<gtk::Picture>) {
         if let Some(picture) = widget.downcast_ref::<gtk::Picture>() {
             found.push(picture.clone());
@@ -760,7 +782,7 @@ mod tests {
         let window = gtk::Window::builder().default_width(420).default_height(520).child(&card).build();
         window.present();
         let mut found = Vec::new();
-        pictures(card.upcast_ref(), &mut found);
+        aspect_images(card.upcast_ref(), &mut found);
         assert_eq!(found.len(), 1);
         let context = glib::MainContext::default();
         let pump = |ms: u64| {
@@ -846,7 +868,7 @@ mod tests {
         let window = gtk::Window::builder().child(&card).build();
         window.present();
         let mut found = Vec::new();
-        pictures(card.upcast_ref(), &mut found);
+        aspect_images(card.upcast_ref(), &mut found);
         assert_eq!(found.len(), 1);
         let context = glib::MainContext::default();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
