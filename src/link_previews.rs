@@ -545,9 +545,9 @@ enum Body {
     HtmlPrefix,
 }
 /// GIF hosts pick the format from `Accept` (GIPHY and Tenor answer with MP4 or WebP unless the
-/// GIF is asked for), so a `.gif` address on a GIF host asks for exactly that.
+/// GIF is asked for), so a `.gif` address asks for exactly that.
 fn accept_for(url: &Url) -> &'static str {
-    if gif_host(url) && url.path().to_ascii_lowercase().ends_with(".gif") {
+    if is_gif_path(url) {
         "image/gif"
     } else {
         "text/html, application/json, image/jpeg, image/png, image/webp"
@@ -1212,7 +1212,7 @@ fn direct_metadata(media: &Url, mime: &str, original: &Url) -> Result<HashMap<St
     let host = original.host_str().unwrap_or_default();
     let mut fields = HashMap::from([("og:site_name".into(), host.into())]);
     if matches!(mime.as_str(), "image/jpeg" | "image/png" | "image/webp")
-        || mime == "image/gif" && gif_host(media)
+        || mime == "image/gif"
     {
         fields.insert("og:type".into(), "photo".into());
         fields.insert("og:image".into(), media.to_string());
@@ -1233,9 +1233,10 @@ fn direct_metadata(media: &Url, mime: &str, original: &Url) -> Result<HashMap<St
     }
     Ok(fields)
 }
-/// A GIF is only fetched and shown from the GIF hosts (GIPHY, Tenor, KLIPY, Gifbox, imgur, ...).
-fn gif_host(url: &Url) -> bool {
-    crate::gif_providers::asset_url(url.as_str()).is_some()
+/// Any host may serve a GIF: what is kept is decided by the bytes (a real GIF header, sane size
+/// and dimensions) and by the sandboxed player that draws it, not by who sent it.
+fn is_gif_path(url: &Url) -> bool {
+    url.path().to_ascii_lowercase().ends_with(".gif")
 }
 /// `https://i.imgur.com/<id>.gifv` is an HTML wrapper; the same id as `.gif` is the file.
 fn gifv_to_gif(url: &Url) -> Option<Url> {
@@ -1284,7 +1285,7 @@ fn gif_page(url: &Url) -> bool {
     let host = url.host_str().unwrap_or_default();
     (matches!(host, "giphy.com" | "www.giphy.com") && url.path().starts_with("/gifs/"))
         || (matches!(host, "tenor.com" | "www.tenor.com") && url.path().starts_with("/view/"))
-        || gif_host(url) && url.path().to_ascii_lowercase().ends_with(".gif")
+        || is_gif_path(url)
 }
 /// Header check for a GIF we are about to keep: signature and sane dimensions.
 fn gif_bytes(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -1476,7 +1477,7 @@ async fn fetch_inner(address: &str, permit: &Permit, cancel: &gio::Cancellable, 
             page_url
                 .join(value)
                 .ok()
-                .is_some_and(|url| gif_host(&url) && url.path().to_ascii_lowercase().ends_with(".gif"))
+                .is_some_and(|url| is_gif_path(&url))
         })
         .cloned();
     let image = og_gif
@@ -1594,7 +1595,7 @@ async fn thumbnail(
                 .map_err(|_| "Invalid preview image")?
                 .as_str(),
         )?;
-        let limit = if gif_host(&url) && url.path().to_ascii_lowercase().ends_with(".gif") {
+        let limit = if is_gif_path(&url) {
             GIF_LIMIT
         } else {
             IMAGE_LIMIT
@@ -1602,11 +1603,8 @@ async fn thumbnail(
         let response = request(url.as_str(), limit, Body::Strict, permit, false).await?;
         let mime = response.mime.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
         if mime == "image/gif" {
-            // An animation from a GIF host is kept as the original file: it is verified by hash and
-            // decoded only by the sandboxed player when shown, never by GTK's own loader.
-            if !gif_host(&response.url) {
-                return Err("Unsupported preview image");
-            }
+            // An animation is kept as the original file once its header checks out: it is verified
+            // by hash and decoded only by the sandboxed player when shown, never by GTK's loader.
             let (width, height) = gif_bytes(&response.bytes).ok_or("Unsupported preview image")?;
             let (permit, address, bytes) = (permit.clone(), original.to_string(), response.bytes.clone());
             return tokio::task::spawn_blocking(move || {
@@ -2216,20 +2214,20 @@ mod tests {
         assert_eq!(accept("https://media1.tenor.com/m/hS6JLQBcWfsAAAAd/sunday.gif"), "image/gif");
         assert_eq!(accept("https://i.imgur.com/AbC123x.GIF"), "image/gif");
         assert!(accept("https://tenor.com/view/sunday-gif-19457956").starts_with("text/html"));
-        assert!(accept("https://evil.example/a.gif").starts_with("text/html"), "not a GIF host");
+        assert_eq!(accept("https://anywhere.example/a.gif"), "image/gif", "any host may serve a GIF");
     }
 
     #[test]
-    fn only_real_gifs_from_gif_hosts_are_kept() {
+    fn only_real_gifs_are_kept_whatever_the_host() {
         assert!(gif_bytes(b"GIF89a\x02\0\x02\0\x80\0\0").is_some());
         assert!(gif_bytes(b"<html>not a gif at all").is_none());
         assert!(gif_bytes(b"GIF89a").is_none(), "truncated");
-        assert!(gif_host(&Url::parse("https://media.tenor.com/a.gif").unwrap()));
-        assert!(gif_host(&Url::parse("https://i.imgur.com/a.gif").unwrap()));
-        assert!(!gif_host(&Url::parse("https://evil.example/a.gif").unwrap()));
+        assert!(is_gif_path(&Url::parse("https://media.tenor.com/a.GIF").unwrap()));
+        assert!(!is_gif_path(&Url::parse("https://example.com/a.png?x=.gif").unwrap()));
         let direct = direct_metadata(&Url::parse("https://i.imgur.com/a.gif").unwrap(), "image/gif", &Url::parse("https://i.imgur.com/a.gif").unwrap());
         assert!(direct.is_ok());
-        assert!(direct_metadata(&Url::parse("https://evil.example/a.gif").unwrap(), "image/gif", &Url::parse("https://evil.example/a.gif").unwrap()).is_err());
+        assert!(direct_metadata(&Url::parse("https://anywhere.example/a.gif").unwrap(), "image/gif", &Url::parse("https://anywhere.example/a.gif").unwrap()).is_ok());
+        assert!(direct_metadata(&Url::parse("https://anywhere.example/a.gif").unwrap(), "text/html", &Url::parse("https://anywhere.example/a.gif").unwrap()).is_err());
     }
 
     #[test]
