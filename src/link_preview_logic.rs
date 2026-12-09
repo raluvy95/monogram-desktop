@@ -1192,6 +1192,8 @@ mod tests {
             thumbnail: None,
             media: None,
             enhanced,
+            direct_image: false,
+            cache: link_previews::Cache::Default,
         }
     }
     fn wanting(cached: Option<&Preview>) -> UpgradeWanted<'_> {

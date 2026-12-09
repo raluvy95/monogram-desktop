@@ -20,14 +20,12 @@ pub(crate) fn is_gif_preview(preview: &Preview) -> bool {
     is_gif_preview_thumbnail(preview)
 }
 
-/// A link straight to a still picture file (not a page that merely has a picture).
+/// A link that itself answered with a still picture (`Content-Type: image/*`), whatever its
+/// address looks like; a page that merely has a picture keeps its card.
 fn is_picture_link(preview: &Preview) -> bool {
-    preview.kind == Kind::Photo
+    preview.direct_image
+        && preview.kind == Kind::Photo
         && preview.thumbnail.as_ref().is_some_and(|t| !is_gif(&t.path))
-        && reqwest::Url::parse(&preview.url).is_ok_and(|url| {
-            let path = url.path().to_ascii_lowercase();
-            [".jpg", ".jpeg", ".png", ".webp"].iter().any(|ext| path.ends_with(ext))
-        })
 }
 
 /// A card shown as the bare picture, like a sent one: no frame, site name or title.
@@ -616,9 +614,9 @@ mod tests {
     };
 
     #[test]
-    fn only_a_link_to_a_picture_file_is_a_bare_picture() {
-        let card = |url: &str, kind: Kind, file: &str| Preview {
-            url: url.into(),
+    fn only_a_link_that_answered_with_a_picture_is_a_bare_picture() {
+        let card = |direct_image: bool, kind: Kind, file: &str| Preview {
+            url: "https://example.com/whatever".into(),
             display_url: "example.com".into(),
             site_name: String::new(),
             title: String::new(),
@@ -627,11 +625,14 @@ mod tests {
             thumbnail: Some(Thumbnail { path: file.into(), width: 10, height: 10 }),
             media: None,
             enhanced: false,
+            direct_image,
+            cache: crate::link_previews::Cache::Default,
         };
-        assert!(is_bare_preview(&card("https://example.com/a.PNG", Kind::Photo, "t.png")));
-        assert!(!is_bare_preview(&card("https://example.com/post/1", Kind::Photo, "t.png")), "a page keeps its card");
-        assert!(!is_bare_preview(&card("https://example.com/a.png", Kind::Article, "t.png")));
-        assert!(is_bare_preview(&card("https://example.com/post", Kind::Photo, "t.gif")));
+        // The address does not matter (no extension above): the server said image/*.
+        assert!(is_bare_preview(&card(true, Kind::Photo, "t.png")));
+        assert!(!is_bare_preview(&card(false, Kind::Photo, "t.png")), "a page that has a picture keeps its card");
+        assert!(!is_bare_preview(&card(true, Kind::Article, "t.png")));
+        assert!(is_bare_preview(&card(false, Kind::Photo, "t.gif")), "a GIF card is bare as before");
     }
 
     fn labels(widget: &gtk::Widget, found: &mut Vec<gtk::Label>) {
@@ -756,7 +757,7 @@ mod tests {
             kind: Kind::Article,
             thumbnail: None,
             media: None,
-            enhanced: false,
+            enhanced: false, direct_image: false, cache: crate::link_previews::Cache::Default,
         };
         let card = link_preview_card(&preview);
         assert_eq!(card.uri(), preview.url);
@@ -782,7 +783,7 @@ mod tests {
         let source="https://github.com/doromiert/monogram-desktop/pull/1";
         let body=wrap(source,"message-text");
         linkify_message_label(&body,source,&crate::link_previews::clickable_urls(source,None));
-        let preview=Preview{url:source.into(),display_url:source.into(),site_name:"GitHub".into(),title:"Pure-Rust sticker renderer, no Java in the Arch package, opt-in Discord emoji completion by raluvy95 · Pull Request #1 · doromiert/monogram-desktop".into(),description:"What changed Sticker renderer Replaces the rlottie C helper with src/bin/monogram-sticker-renderer.rs, which uses the pure-Rust rasterlottie crate. Protocol, size/frame limits, ...".into(),kind:Kind::Article,thumbnail:None,media:None,enhanced:false};
+        let preview=Preview{url:source.into(),display_url:source.into(),site_name:"GitHub".into(),title:"Pure-Rust sticker renderer, no Java in the Arch package, opt-in Discord emoji completion by raluvy95 · Pull Request #1 · doromiert/monogram-desktop".into(),description:"What changed Sticker renderer Replaces the rlottie C helper with src/bin/monogram-sticker-renderer.rs, which uses the pure-Rust rasterlottie crate. Protocol, size/frame limits, ...".into(),kind:Kind::Article,thumbnail:None,media:None,enhanced:false,direct_image:false,cache:crate::link_previews::Cache::Default};
         let card=link_preview_card(&preview);
         let bubble=crate::components::MessageBubble::new(crate::components::BubbleKind::Text);bubble.append(&body);bubble.append(&card);
         let meta=label("14:25","message-meta");meta.set_halign(gtk::Align::End);bubble.append(&meta);
@@ -917,7 +918,7 @@ mod tests {
             kind: Kind::Photo,
             thumbnail: Some(Thumbnail { path: path.clone(), width: 1, height: 1 }),
             media: None,
-            enhanced: false,
+            enhanced: false, direct_image: false, cache: crate::link_previews::Cache::Default,
         };
         let card = link_preview_card(&preview);
         let window = gtk::Window::builder().child(&card).build();
@@ -967,7 +968,7 @@ mod tests {
         let source="https://x.com/stonetoss/status/2121649346471219227?a=OryBhoQnfblv81EkuT0&s=19";
         let body=wrap(source,"message-text");
         linkify_message_label(&body,source,&crate::link_previews::clickable_urls(source,None));
-        let preview=Preview{url:source.into(),display_url:"x.com/stonetoss/status/2121649346471219227".into(),site_name:"X (formerly Twitter)".into(),title:"Stoneto-ss Comics (@stonetoss)".into(),description:"Stoneto-ss Comics (@stonetoss) on X".into(),kind:Kind::Article,thumbnail:Some(Thumbnail{path:path.clone(),width:600,height:400}),media:None,enhanced:false};
+        let preview=Preview{url:source.into(),display_url:"x.com/stonetoss/status/2121649346471219227".into(),site_name:"X (formerly Twitter)".into(),title:"Stoneto-ss Comics (@stonetoss)".into(),description:"Stoneto-ss Comics (@stonetoss) on X".into(),kind:Kind::Article,thumbnail:Some(Thumbnail{path:path.clone(),width:600,height:400}),media:None,enhanced:false,direct_image:false,cache:crate::link_previews::Cache::Default};
         let card=link_preview_card(&preview);
         let bubble=crate::components::MessageBubble::new(crate::components::BubbleKind::Text);bubble.append(&body);bubble.append(&card);
         let meta=label("14:25","message-meta");meta.set_halign(gtk::Align::End);bubble.append(&meta);
@@ -1043,7 +1044,7 @@ mod tests {
             kind: Kind::Photo,
             thumbnail: Some(Thumbnail { path: path.clone(), width: 64, height: 48 }),
             media: None,
-            enhanced: false,
+            enhanced: false, direct_image: false, cache: crate::link_previews::Cache::Default,
         };
         let clicks = |card: &gtk::LinkButton| {
             let mut found = Vec::new();

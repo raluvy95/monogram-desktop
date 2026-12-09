@@ -66,6 +66,56 @@ pub struct Preview {
     /// the user turned Enhanced preview on; older messages keep the card they have.
     #[serde(default)]
     pub enhanced: bool,
+    /// The link itself answered with an image (`Content-Type: image/*`), not a page that has one.
+    #[serde(default)]
+    pub direct_image: bool,
+    /// What the server's `Cache-Control` allows for this card.
+    #[serde(default)]
+    pub cache: Cache,
+}
+/// A response's `Cache-Control`, reduced to what a preview card needs.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Cache {
+    /// No directive: kept for the default time.
+    #[default]
+    Default,
+    /// `no-store`: never written to the card cache; fetched again on every render.
+    NoStore,
+    /// `max-age=N` seconds. `no-cache` and `max-age=0` are `MaxAge(0)`: kept for display, but
+    /// stale at once, so every render fetches again.
+    MaxAge(u32),
+}
+impl Cache {
+    fn parse(values: impl Iterator<Item = String>) -> Self {
+        let mut result = Cache::Default;
+        for value in values {
+            for directive in value.split(',').map(|d| d.trim().to_ascii_lowercase()) {
+                let found = match directive.split_once('=') {
+                    None if directive == "no-store" => Cache::NoStore,
+                    None if directive == "no-cache" => Cache::MaxAge(0),
+                    Some(("max-age", n)) => match n.trim().trim_matches('"').parse::<u32>() {
+                        Ok(n) => Cache::MaxAge(n),
+                        Err(_) => continue,
+                    },
+                    _ => continue,
+                };
+                result = match (result, found) {
+                    (Cache::NoStore, _) | (_, Cache::NoStore) => Cache::NoStore,
+                    (Cache::MaxAge(a), Cache::MaxAge(b)) => Cache::MaxAge(a.min(b)),
+                    (Cache::Default, other) | (other, Cache::Default) => other,
+                };
+            }
+        }
+        result
+    }
+    /// Milliseconds a saved card stays fresh; None when it must not be saved at all.
+    fn lifetime_ms(self) -> Option<i64> {
+        match self {
+            Cache::Default => Some(POSITIVE_MS),
+            Cache::NoStore => None,
+            Cache::MaxAge(seconds) => Some((i64::from(seconds) * 1000).min(POSITIVE_MS)),
+        }
+    }
 }
 struct Policy {
     owner: String,
@@ -538,6 +588,7 @@ struct Response {
     url: Url,
     mime: String,
     bytes: Vec<u8>,
+    cache: Cache,
 }
 #[derive(Clone, Copy)]
 enum Body {
@@ -642,6 +693,12 @@ async fn request(address: &str, limit: usize, mode: Body, permit: &Permit, bot: 
             .unwrap_or_default()
             .to_string();
         let kind = mime.to_ascii_lowercase();
+        let cache = Cache::parse(
+            headers
+                .get_all(header::CACHE_CONTROL)
+                .iter()
+                .filter_map(|v| v.to_str().ok().map(str::to_owned)),
+        );
         if matches!(mode, Body::HtmlPrefix)
             && (kind.starts_with("image/") || kind.starts_with("video/"))
         {
@@ -649,6 +706,7 @@ async fn request(address: &str, limit: usize, mode: Body, permit: &Permit, bot: 
                 url,
                 mime,
                 bytes: vec![],
+                cache,
             });
         }
         let prefix = matches!(mode, Body::HtmlPrefix)
@@ -675,7 +733,7 @@ async fn request(address: &str, limit: usize, mode: Body, permit: &Permit, bot: 
                 break;
             }
         }
-        return Ok(Response { url, mime, bytes });
+        return Ok(Response { url, mime, bytes, cache });
     }
     Err("Preview redirect limit")
 }
@@ -1091,6 +1149,8 @@ pub fn metadata(html: &str) -> HashMap<String, String> {
                 | "og:description"
                 | "og:site_name"
                 | "og:image"
+                | "twitter:image"
+                | "twitter:image:src"
                 | "og:type"
                 | "description"
                 | "og:video"
@@ -1104,6 +1164,7 @@ pub fn metadata(html: &str) -> HashMap<String, String> {
         }
         if let Some(value) = attrs.get("content") {
             let limit = if name == "og:image"
+                || name.starts_with("twitter:image")
                 || name == "og:video"
                 || name.ends_with(":url")
                 || name.ends_with(":secure_url")
@@ -1118,6 +1179,12 @@ pub fn metadata(html: &str) -> HashMap<String, String> {
             if !value.is_empty() {
                 fields.entry(name).or_insert(value);
             }
+        }
+    }
+    // Twitter's card tags are the fallback picture when a page has no Open Graph one.
+    for name in ["twitter:image", "twitter:image:src"] {
+        if let Some(value) = fields.remove(name) && !fields.contains_key("og:image") {
+            fields.insert("og:image".into(), value);
         }
     }
     if let Some((start, _)) = lower.match_indices("<title").find(|(at, _)| {
@@ -1366,9 +1433,12 @@ async fn fetch_inner(address: &str, permit: &Permit, cancel: &gio::Cancellable, 
         enhanced,
     ), direct);
     let mut found_gif: Option<String> = None;
+    let (mut direct_image, mut cache) = (false, Cache::Default);
     let mut fields = match html {
         Ok(response) => {
             let kind = response.mime.to_ascii_lowercase();
+            cache = response.cache;
+            direct_image = kind.starts_with("image/");
             if kind.starts_with("image/") || kind.starts_with("video/") {
                 Some(direct_metadata(&response.url, &response.mime, &original)?)
             } else if kind.starts_with("text/html") || kind.starts_with("application/xhtml+xml") {
@@ -1468,6 +1538,8 @@ async fn fetch_inner(address: &str, permit: &Permit, cancel: &gio::Cancellable, 
         thumbnail: None,
         media,
         enhanced: false,
+        direct_image,
+        cache,
     };
     // The page's own og:image wins when it already is a GIF on a GIF host (Tenor lists several
     // variants in its markup, and og:image is the real one); the derived addresses are fallbacks.
@@ -1710,6 +1782,8 @@ pub fn embedded_preview(
         thumbnail,
         media: None,
         enhanced: false,
+        direct_image: false,
+        cache: Cache::Default,
     })
 }
 fn trim_images(dir: &std::path::Path) {
@@ -1860,12 +1934,21 @@ impl Store {
             .map(serde_json::to_string)
             .transpose()
             .map_err(|_| rusqlite::Error::InvalidQuery)?;
-        let expires = now.saturating_add(if preview.is_some() {
-            POSITIVE_MS
-        } else {
-            NEGATIVE_MS
-        });
         let tx = self.db.unchecked_transaction()?;
+        let lifetime = match preview {
+            Some(preview) => preview.cache.lifetime_ms(),
+            None => Some(NEGATIVE_MS),
+        };
+        // `no-store`: nothing of the card is kept, and any older copy goes too.
+        let Some(lifetime) = lifetime else {
+            tx.execute("DELETE FROM link_previews WHERE account=? AND url=?", params![owner, url.as_str()])?;
+            if !permit.allowed() {
+                return Ok(false);
+            }
+            tx.commit()?;
+            return Ok(true);
+        };
+        let expires = now.saturating_add(lifetime);
         tx.execute("INSERT INTO link_previews VALUES(?,?,?,?) ON CONFLICT(account,url) DO UPDATE SET expires=excluded.expires,body=excluded.body",params![owner,url.as_str(),expires,body])?;
         tx.execute("DELETE FROM link_previews WHERE account=?1 AND url NOT IN(SELECT url FROM link_previews WHERE account=?1 ORDER BY expires DESC,url LIMIT 256)",[owner])?;
         if !permit.allowed() {
@@ -2054,6 +2137,8 @@ mod tests {
             thumbnail: None,
             media: None,
             enhanced: false,
+            direct_image: false,
+            cache: Cache::Default,
         };
         assert!(
             store
@@ -2280,6 +2365,8 @@ mod tests {
             thumbnail,
             media: None,
             enhanced: false,
+            direct_image: false,
+            cache: Cache::Default,
         };
         // An old card with no GIF is not served: the link is fetched again.
         store.save_link_preview(owner, link, Some(&card(None)), 1000, &permit).unwrap();
@@ -2299,4 +2386,188 @@ mod tests {
         assert!(store.cached_link_preview(owner, link).is_none());
         let _ = std::fs::remove_file(path);
     }
+    #[test]
+    fn cache_control_decides_how_long_a_card_is_kept() {
+        let parse = |values: &[&str]| Cache::parse(values.iter().map(|v| v.to_string()));
+        assert_eq!(parse(&[]), Cache::Default);
+        assert_eq!(parse(&["public"]), Cache::Default);
+        assert_eq!(parse(&["public, max-age=600"]), Cache::MaxAge(600));
+        assert_eq!(parse(&["Max-Age=\"30\""]), Cache::MaxAge(30));
+        assert_eq!(parse(&["max-age=0"]), Cache::MaxAge(0));
+        assert_eq!(parse(&["no-cache"]), Cache::MaxAge(0));
+        assert_eq!(parse(&["max-age=abc"]), Cache::Default);
+        assert_eq!(parse(&["max-age=600", "no-store"]), Cache::NoStore, "no-store wins");
+        assert_eq!(parse(&["max-age=600, max-age=60"]), Cache::MaxAge(60), "the shortest wins");
+        assert_eq!(Cache::Default.lifetime_ms(), Some(POSITIVE_MS));
+        assert_eq!(Cache::MaxAge(90).lifetime_ms(), Some(90_000));
+        assert_eq!(Cache::MaxAge(u32::MAX).lifetime_ms(), Some(POSITIVE_MS), "capped");
+        assert_eq!(Cache::NoStore.lifetime_ms(), None);
+    }
+    #[test]
+    fn a_saved_card_follows_its_cache_control() {
+        let (owner, address) = ("owner@example.invalid", "https://example.org/cached");
+        let privacy = Privacy::new(owner, true, true);
+        let permit = privacy.ticket(true).unwrap();
+        let store = Store::open(true).unwrap();
+        store.init_link_previews().unwrap();
+        store
+            .save_account(&crate::model::Account { jid: owner.into(), host: String::new(), port: 5222, direct_tls: false })
+            .unwrap();
+        let card = |cache| Preview {
+            url: address.into(),
+            display_url: "example.org".into(),
+            site_name: "Example".into(),
+            title: "Title".into(),
+            description: "Description".into(),
+            kind: Kind::Article,
+            thumbnail: None,
+            media: None,
+            enhanced: false,
+            direct_image: false,
+            cache,
+        };
+        let save = |cache, now| store.save_link_preview(owner, address, Some(&card(cache)), now, &permit).unwrap();
+        assert!(save(Cache::MaxAge(60), 1000));
+        assert!(store.link_preview_fresh(owner, address, 1000 + 59_999));
+        assert!(!store.link_preview_fresh(owner, address, 1000 + 60_000));
+        assert!(save(Cache::MaxAge(0), 1000));
+        assert!(!store.link_preview_fresh(owner, address, 1000), "max-age=0 is stale at once");
+        assert!(store.cached_link_preview(owner, address).is_some(), "but still shown until the fetch answers");
+        assert!(save(Cache::NoStore, 1000));
+        assert!(store.cached_link_preview(owner, address).is_none(), "no-store keeps nothing, and drops the older copy");
+        assert_eq!(store.link_preview_expiry(owner, address), None);
+    }
+    #[test]
+    fn a_page_without_open_graph_picture_uses_its_twitter_card_picture() {
+        let fields = metadata("<meta property='og:title' content='T'><meta name='twitter:image' content='https://example.org/t.png'>");
+        assert_eq!(fields["og:image"], "https://example.org/t.png");
+        let fields = metadata("<meta name='twitter:image:src' content='/s.png'><meta property='og:image' content='/o.png'><meta property='og:title' content='T'>");
+        assert_eq!(fields["og:image"], "/o.png", "Open Graph wins");
+        assert!(!fields.contains_key("twitter:image:src"));
+    }
+
+    #[test]
+    fn cache_control_edge_cases() {
+        let parse = |values: &[&str]| Cache::parse(values.iter().map(|v| v.to_string()));
+        assert_eq!(parse(&[""]), Cache::Default, "an empty header");
+        assert_eq!(parse(&[" , ,"]), Cache::Default, "only separators");
+        assert_eq!(parse(&["NO-STORE"]), Cache::NoStore, "directives are case-insensitive");
+        assert_eq!(parse(&["  max-age = 5 "]), Cache::Default, "spaces around = are not valid, so it is ignored");
+        assert_eq!(parse(&["max-age=-1"]), Cache::Default, "negative");
+        assert_eq!(parse(&["max-age=99999999999"]), Cache::Default, "beyond u32 is ignored, not wrapped");
+        assert_eq!(parse(&["max-age=4294967295"]), Cache::MaxAge(u32::MAX));
+        assert_eq!(parse(&["max-age"]), Cache::Default, "no value");
+        assert_eq!(parse(&["s-maxage=0, max-age=100"]), Cache::MaxAge(100), "shared-cache directives do not apply");
+        assert_eq!(parse(&["no-cache, max-age=600"]), Cache::MaxAge(0), "no-cache beats a longer max-age");
+        assert_eq!(parse(&["private, must-revalidate"]), Cache::Default);
+        assert_eq!(parse(&["max-age=60", "max-age=30"]), Cache::MaxAge(30), "repeated headers combine");
+        assert_eq!(parse(&["no-store", "no-store"]), Cache::NoStore);
+        assert_eq!(parse(&["no-store=1"]), Cache::Default, "no-store takes no argument");
+    }
+    #[test]
+    fn cache_survives_the_card_being_saved_and_old_cards_still_load() {
+        let json = serde_json::to_string(&Preview {
+            url: "https://example.org/a.png".into(),
+            display_url: "example.org".into(),
+            site_name: String::new(),
+            title: "a".into(),
+            description: String::new(),
+            kind: Kind::Photo,
+            thumbnail: None,
+            media: None,
+            enhanced: false,
+            direct_image: true,
+            cache: Cache::MaxAge(120),
+        })
+        .unwrap();
+        let back: Preview = serde_json::from_str(&json).unwrap();
+        assert!(back.direct_image);
+        assert_eq!(back.cache, Cache::MaxAge(120));
+        // A card saved before these fields existed: a page card, with the default lifetime.
+        let old = r#"{"url":"https://example.org/","display_url":"example.org","site_name":"","title":"t","description":"","kind":"Article","thumbnail":null,"media":null}"#;
+        let old: Preview = serde_json::from_str(old).unwrap();
+        assert!(!old.direct_image);
+        assert_eq!(old.cache, Cache::Default);
+    }
+    #[test]
+    fn a_saved_card_follows_cache_control_at_its_edges() {
+        let (owner, address) = ("owner@example.invalid", "https://example.org/edges");
+        let privacy = Privacy::new(owner, true, true);
+        let permit = privacy.ticket(true).unwrap();
+        let store = Store::open(true).unwrap();
+        store.init_link_previews().unwrap();
+        store
+            .save_account(&crate::model::Account { jid: owner.into(), host: String::new(), port: 5222, direct_tls: false })
+            .unwrap();
+        let card = |cache| Preview {
+            url: address.into(),
+            display_url: "example.org".into(),
+            site_name: "Example".into(),
+            title: "Title".into(),
+            description: "Description".into(),
+            kind: Kind::Article,
+            thumbnail: None,
+            media: None,
+            enhanced: false,
+            direct_image: false,
+            cache,
+        };
+        // No row yet: no-store has nothing to delete and still succeeds.
+        assert!(store.save_link_preview(owner, address, Some(&card(Cache::NoStore)), 1000, &permit).unwrap());
+        assert_eq!(store.link_preview_expiry(owner, address), None);
+        // A huge max-age is capped at the default lifetime.
+        store.save_link_preview(owner, address, Some(&card(Cache::MaxAge(u32::MAX))), 1000, &permit).unwrap();
+        assert!(store.link_preview_fresh(owner, address, 1000 + POSITIVE_MS - 1));
+        assert!(!store.link_preview_fresh(owner, address, 1000 + POSITIVE_MS));
+        // A failed lookup is kept for its own, short time whatever the old card said.
+        store.save_link_preview(owner, address, None, 1000, &permit).unwrap();
+        assert!(store.link_preview_fresh(owner, address, 1000 + NEGATIVE_MS - 1));
+        assert!(!store.link_preview_fresh(owner, address, 1000 + NEGATIVE_MS));
+        // Another account's no-store never touches this one's card.
+        store.save_link_preview(owner, address, Some(&card(Cache::MaxAge(60))), 1000, &permit).unwrap();
+        let revoked = privacy.ticket(true).unwrap();
+        privacy.set_permissions(false, false);
+        assert!(!store.save_link_preview(owner, address, Some(&card(Cache::NoStore)), 2000, &revoked).unwrap(), "no permit, no change");
+        assert!(store.cached_link_preview(owner, address).is_some());
+    }
+    #[test]
+    fn twitter_image_edge_cases() {
+        let og = |html: &str| metadata(html).get("og:image").cloned();
+        assert_eq!(og("<meta name=twitter:image content=/a.png>"), Some("/a.png".into()));
+        assert_eq!(og("<meta property='twitter:image' content='/p.png'>"), Some("/p.png".into()), "property= works too");
+        assert_eq!(og("<META NAME='TWITTER:IMAGE' CONTENT='/u.png'>"), Some("/u.png".into()), "case-insensitive name");
+        assert_eq!(og("<meta name='twitter:image' content=''>"), None, "an empty tag is no image");
+        assert_eq!(og("<meta name='twitter:image' content='  '>"), None);
+        assert_eq!(og("<meta name='twitter:image' content='/a.png'><meta name='twitter:image:src' content='/b.png'>"), Some("/a.png".into()), "the first fallback wins");
+        assert_eq!(og("<meta name='twitter:image:src' content='/b.png'>"), Some("/b.png".into()));
+        assert_eq!(og("<meta name='twitter:image' content='/t.png'><meta property='og:image' content='/o.png'>"), Some("/o.png".into()), "og:image wins whatever the order");
+        assert_eq!(og("<meta name='twitter:imagex' content='/x.png'>"), None, "a look-alike name is ignored");
+        assert_eq!(og("<meta name='twitter:card' content='summary'>"), None);
+        let long = format!("<meta name='twitter:image' content='https://example.org/{}'>", "a".repeat(3000));
+        assert_eq!(og(&long).map(|v| v.len()), Some(3000 + "https://example.org/".len()), "long addresses up to 4096 are kept");
+        let too_long = format!("<meta name='twitter:image' content='https://example.org/{}'>", "a".repeat(5000));
+        assert!(og(&too_long).is_none_or(|v| v.len() <= 4096));
+        assert!(useful_metadata(&metadata("<meta property='og:title' content='T'><meta name='twitter:image' content='/a.png'>")));
+    }
+    #[test]
+    fn direct_media_follows_the_content_type_not_the_address() {
+        let host = safe_url("https://example.org/anything").unwrap();
+        let media = safe_url("https://example.org/no-extension").unwrap();
+        for mime in ["image/png", "image/jpeg", "image/webp", "IMAGE/PNG", "image/png; charset=binary"] {
+            let fields = direct_metadata(&media, mime, &host).unwrap();
+            assert_eq!(fields["og:type"], "photo", "{mime}");
+            assert_eq!(fields["og:image"], media.as_str());
+            assert!(!fields["og:title"].is_empty());
+        }
+        assert_eq!(direct_metadata(&media, "image/gif", &host).unwrap()["og:type"], "photo");
+        for mime in ["image/svg+xml", "image/x-icon", "text/plain", "application/octet-stream", "", "image"] {
+            assert!(direct_metadata(&media, mime, &host).is_err(), "{mime:?} is not previewed");
+        }
+        // The file name stands in for the title; a bare host has none.
+        let named = safe_url("https://example.org/dir/my-cat_photo.JPG?x=1").unwrap();
+        assert_eq!(direct_metadata(&named, "image/jpeg", &host).unwrap()["og:title"], "my cat photo");
+        let root = safe_url("https://example.org/").unwrap();
+        assert_eq!(direct_metadata(&root, "image/png", &host).unwrap()["og:title"], "example.org");
+    }
+
 }
