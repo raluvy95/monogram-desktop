@@ -5,6 +5,10 @@
 //! (see `sysinfo`), as a code block so the columns stay aligned. It is left in the composer for
 //! the user to read, edit and send: nothing about their machine leaves it without that step. The
 //! report contains no user name or host name.
+//!
+//! `s/old/new/flags` edits the last message the user sent in this conversation, with sed's syntax
+//! (see `sed_edit`). It is a correction like the inline editor's Save: it goes out as an XEP-0308
+//! edit and the typed command is never sent as a message.
 use crate::{sysinfo, ui::Ui};
 use adw::prelude::*;
 use gtk::{gio, glib};
@@ -14,6 +18,20 @@ impl Ui {
     /// Handle `text` if it is a client command. Returns true when it was one, in which case the
     /// caller must not send it; the generated content arrives in the composer a moment later.
     pub fn run_client_command(self: &Rc<Self>, text: &str) -> bool {
+        match crate::sed_edit::parse(text) {
+            crate::sed_edit::Parsed::NotSed => {}
+            crate::sed_edit::Parsed::Invalid(message) => {
+                self.notice(&format!("sed: {message}"));
+                return true;
+            }
+            crate::sed_edit::Parsed::Command(sed) => {
+                if self.edit_last_message_with(&sed) {
+                    self.composer.buffer().set_text("");
+                    self.save_draft();
+                }
+                return true;
+            }
+        }
         if !sysinfo::is_neofetch(text) {
             return false;
         }
@@ -28,6 +46,65 @@ impl Ui {
             }
         });
         true
+    }
+
+    /// Apply `sed` to the last text message sent here. Returns true when an edit was made (or
+    /// queued); otherwise says why and the command stays in the composer to be fixed.
+    fn edit_last_message_with(self: &Rc<Self>, sed: &crate::sed_edit::Sed) -> bool {
+        let Some(message) = self
+            .state
+            .borrow()
+            .current()
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.own && !m.retracted)
+            .cloned()
+        else {
+            self.notice("sed: you have no message to edit here");
+            return false;
+        };
+        if message.kind != "text" || message.attachment.is_some() || message.poll.is_some() || message.action.is_some() {
+            self.notice("sed: your last message is not plain text");
+            return false;
+        }
+        let original = crate::formatting_ui::model(&message);
+        // Substituting would leave the style ranges pointing at the wrong characters.
+        if !original.ranges.is_empty() || original.spoiler {
+            self.notice("sed: your last message has formatting and cannot be edited this way");
+            return false;
+        }
+        let Some(edited) = sed.apply(&message.text) else {
+            self.notice("sed: no match in your last message");
+            return false;
+        };
+        if edited.trim().is_empty() {
+            self.notice("sed: that would leave the message empty");
+            return false;
+        }
+        if edited.len() > 64 * 1024 {
+            self.notice("sed: the edited message is too long");
+            return false;
+        }
+        if self.state.borrow().account.is_empty() {
+            if let Some(m) = self.state.borrow_mut().current_mut().messages.iter_mut().find(|m| m.id == message.id) {
+                m.text = edited.clone();
+                m.formatting = Some(crate::formatting::Markup::plain(&edited).styled());
+                m.preview_spoilers = None;
+            }
+            self.render_messages(false);
+            self.refresh_chats(None);
+            return true;
+        }
+        let Some(target) = crate::message_actions::original_wire(&message) else {
+            self.notice("sed: your last message cannot be edited yet");
+            return false;
+        };
+        let mut formatting = crate::formatting::Markup { body: edited, markdown: original.markdown, ..Default::default() };
+        if formatting.markdown {
+            formatting.unstyled = true;
+        }
+        self.send_formatted_action(&message.id, crate::message_actions::Action::Correct { target }, formatting.styled())
     }
 
     /// Replace the command in the composer with `content` as a code block. If the user changed
@@ -112,6 +189,52 @@ mod tests {
             "the code block is {} px wide but its content needs {wanted} px: values are cut off",
             scroll.width()
         );
+        ui.window.close();
+    }
+
+    /// `s/old/new/` in the composer edits the last message that was sent and is never sent itself.
+    #[test]
+    #[ignore = "requires a private GTK display and D-Bus"]
+    fn a_sed_command_edits_the_last_sent_message_instead_of_being_sent() {
+        adw::init().unwrap();
+        let app = adw::Application::builder()
+            .application_id("com.negzero.SedEditFixture")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let ui = Ui::new(&app, true);
+        ui.window.present();
+        settle(300);
+        let add = |id: &str, text: &str, own: bool| {
+            ui.state.borrow_mut().current_mut().messages.push(crate::model::Message {
+                id: id.into(),
+                wire_id: id.into(),
+                text: text.into(),
+                own,
+                kind: "text".into(),
+                ..Default::default()
+            });
+        };
+        add("a", "their message, cat", false);
+        add("b", "my cat sat on a cat", true);
+        add("c", "their reply, cat", false);
+        let seeded = ui.state.borrow().current().messages.len() - 3;
+        let texts = |ui: &Rc<Ui>| {
+            ui.state.borrow().current().messages[seeded..].iter().map(|m| m.text.clone()).collect::<Vec<_>>()
+        };
+
+        ui.composer.buffer().set_text("s/cat/dog/g");
+        ui.send();
+        settle(500);
+        assert_eq!(texts(&ui), ["their message, cat", "my dog sat on a dog", "their reply, cat"]);
+        assert_eq!(ui.composer_text(), "", "a done edit clears the command");
+
+        ui.composer.buffer().set_text("s/zebra/x/");
+        ui.send();
+        settle(200);
+        assert_eq!(texts(&ui)[1], "my dog sat on a dog");
+        assert_eq!(ui.composer_text(), "s/zebra/x/", "a command that did nothing stays to be fixed");
+        assert_eq!(ui.state.borrow().current().messages.len(), seeded + 3, "the command was not sent");
         ui.window.close();
     }
 

@@ -102,6 +102,7 @@ mod audio_check;
 mod audio_player;
 mod audio_preview_run;
 mod client_commands_ui;
+mod sed_edit;
 mod confined;
 mod crop_area;
 mod noto_emoji;
