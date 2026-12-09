@@ -20,6 +20,21 @@ pub(crate) fn is_gif_preview(preview: &Preview) -> bool {
     is_gif_preview_thumbnail(preview)
 }
 
+/// A link straight to a still picture file (not a page that merely has a picture).
+fn is_picture_link(preview: &Preview) -> bool {
+    preview.kind == Kind::Photo
+        && preview.thumbnail.as_ref().is_some_and(|t| !is_gif(&t.path))
+        && reqwest::Url::parse(&preview.url).is_ok_and(|url| {
+            let path = url.path().to_ascii_lowercase();
+            [".jpg", ".jpeg", ".png", ".webp"].iter().any(|ext| path.ends_with(ext))
+        })
+}
+
+/// A card shown as the bare picture, like a sent one: no frame, site name or title.
+pub(crate) fn is_bare_preview(preview: &Preview) -> bool {
+    is_gif_preview(preview) || is_picture_link(preview)
+}
+
 fn is_gif(path: &std::path::Path) -> bool {
     path.extension().is_some_and(|extension| extension == "gif")
 }
@@ -69,18 +84,38 @@ fn gif_picture(thumbnail: &Thumbnail, favorite: Option<(&str, &str)>) -> gtk::Wi
     overlay.upcast()
 }
 
+/// A linked still is drawn like a picture attachment: at its own size up to 420x360, keeping its shape.
+fn still_picture(thumbnail: &Thumbnail) -> gtk::Widget {
+    let image = AspectImage::thumbnail(if thumbnail.width == 0 { 420 } else { thumbnail.width as i32 }, false);
+    if thumbnail.width > 0 && thumbnail.height > 0 {
+        image.set_ratio(f64::from(thumbnail.width) / f64::from(thumbnail.height));
+    }
+    image.set_halign(gtk::Align::Start);
+    image.set_valign(gtk::Align::Start);
+    image.set_tooltip_text(Some("Link preview picture"));
+    // Same backend-produced local file as the card's other stills.
+    if let Ok(texture) = gtk::gdk::Texture::from_filename(&thumbnail.path) {
+        image.set_paintable(Some(texture.upcast()));
+    }
+    image.upcast()
+}
+
 /// `favorite` is the account and card title: a GIF card then gets the hover star that saves it.
 fn preview_picture(
     thumbnail: &Thumbnail,
     large: bool,
     video: bool,
     favorite: Option<(&str, &str)>,
+    bare_still: bool,
 ) -> gtk::Widget {
     // This is a backend-produced, sandbox-decoded local file. Remote thumbnail
     // URLs must never reach GTK's native image loader.
     // GIFs never go through GTK's own loader: the sandboxed player verifies and draws them.
     if large && is_gif(&thumbnail.path) {
         return gif_picture(thumbnail, favorite);
+    }
+    if large && bare_still {
+        return still_picture(thumbnail);
     }
     // Cards with a GIF are always large (see `link_preview_card_with`), so this is a still.
     let picture = gtk::Picture::for_filename(&thumbnail.path);
@@ -202,13 +237,14 @@ pub(crate) fn link_preview_card_with(
     let video = matches!(&preview.kind, Kind::Video);
     let words = metadata(preview);
     // A GIF is shown as the GIF alone, like a sent one: no frame, site name, title or blurb.
-    let bare = large && preview.thumbnail.as_ref().is_some_and(|thumbnail| is_gif(&thumbnail.path));
+    let bare_still = is_picture_link(preview);
+    let bare = large && (bare_still || preview.thumbnail.as_ref().is_some_and(|thumbnail| is_gif(&thumbnail.path)));
     if large {
         if !bare {
             content.append(&words);
         }
         if let Some(thumbnail) = preview.thumbnail.as_ref() {
-            let picture = preview_picture(thumbnail, true, video, owner.map(|owner| (owner, preview.title.as_str())));
+            let picture = preview_picture(thumbnail, true, video, owner.map(|owner| (owner, preview.title.as_str())), bare_still);
             // The picture viewer shows stills; a GIF card opens its link instead.
             if let Some(view) = view.filter(|_| !is_gif(&thumbnail.path)) {
                 view_on_click(&picture, thumbnail.clone(), view);
@@ -231,7 +267,7 @@ pub(crate) fn link_preview_card_with(
         let row = bx(false, 9);
         row.append(&words);
         if let Some(thumbnail) = preview.thumbnail.as_ref() {
-            row.append(&preview_picture(thumbnail, false, false, None));
+            row.append(&preview_picture(thumbnail, false, false, None, false));
         }
         content.append(&row);
     }
@@ -578,6 +614,25 @@ mod tests {
         inline_emoji_ui::InlineMessageText,
         packs::{InlineAsset, InlineEmoji, InlineRange},
     };
+
+    #[test]
+    fn only_a_link_to_a_picture_file_is_a_bare_picture() {
+        let card = |url: &str, kind: Kind, file: &str| Preview {
+            url: url.into(),
+            display_url: "example.com".into(),
+            site_name: String::new(),
+            title: String::new(),
+            description: String::new(),
+            kind,
+            thumbnail: Some(Thumbnail { path: file.into(), width: 10, height: 10 }),
+            media: None,
+            enhanced: false,
+        };
+        assert!(is_bare_preview(&card("https://example.com/a.PNG", Kind::Photo, "t.png")));
+        assert!(!is_bare_preview(&card("https://example.com/post/1", Kind::Photo, "t.png")), "a page keeps its card");
+        assert!(!is_bare_preview(&card("https://example.com/a.png", Kind::Article, "t.png")));
+        assert!(is_bare_preview(&card("https://example.com/post", Kind::Photo, "t.gif")));
+    }
 
     fn labels(widget: &gtk::Widget, found: &mut Vec<gtk::Label>) {
         if let Some(label) = widget.downcast_ref::<gtk::Label>() {

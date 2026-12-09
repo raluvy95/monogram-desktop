@@ -1097,8 +1097,8 @@ impl Ui {
                         let l=wrap(&display.body,css);
                         l.set_max_width_chars(-1);
                         if let Some(preview)=preview {
-                            // A message that is only a GIF link shows just the GIF.
-                            let bare_gif=crate::link_preview_ui::is_gif_preview(&preview)&&crate::link_previews::is_only_a_link(&display.body);
+                            // A message that is only a GIF or picture link shows just the media.
+                            let bare_gif=crate::link_preview_ui::is_bare_preview(&preview)&&crate::link_previews::is_only_a_link(&display.body);
                             if bare_gif {
                                 // No bubble either: the GIF stands alone, the time sits on it.
                                 bubble.set_kind(BubbleKind::Sticker);
