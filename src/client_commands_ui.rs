@@ -48,6 +48,18 @@ impl Ui {
         true
     }
 
+    /// Put `text` at the cursor of the message being written, set apart from the words around it
+    /// by a space, and give the composer the focus. Nothing is sent.
+    pub(crate) fn insert_into_composer(self: &Rc<Self>, text: &str) {
+        let buffer = self.composer.buffer();
+        let at = buffer.iter_at_mark(&buffer.get_insert());
+        let mut before = at.clone();
+        let spaced = before.backward_char() && !before.char().is_whitespace();
+        buffer.insert_at_cursor(&if spaced { format!(" {text}") } else { text.to_owned() });
+        self.composer.grab_focus();
+        self.save_draft();
+    }
+
     /// Apply `sed` to the last text message sent here. Returns true when an edit was made (or
     /// queued); otherwise says why and the command stays in the composer to be fixed.
     fn edit_last_message_with(self: &Rc<Self>, sed: &crate::sed_edit::Sed) -> bool {
@@ -189,6 +201,40 @@ mod tests {
             "the code block is {} px wide but its content needs {wanted} px: values are cut off",
             scroll.width()
         );
+        ui.window.close();
+    }
+
+    /// A link from the GIF tab lands in the message being written, set apart from its words.
+    #[test]
+    #[ignore = "requires a private GTK display and D-Bus"]
+    fn a_gif_link_is_inserted_at_the_cursor_with_a_space_and_never_sent() {
+        adw::init().unwrap();
+        let app = adw::Application::builder()
+            .application_id("com.negzero.GifLinkFixture")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let ui = Ui::new(&app, true);
+        ui.window.present();
+        settle(300);
+        let before = ui.state.borrow().current().messages.len();
+        let link = "https://media.giphy.com/media/abc/giphy.gif";
+        ui.composer.buffer().set_text("");
+        ui.insert_into_composer(link);
+        assert_eq!(ui.composer_text(), link, "an empty box gets the bare link");
+        ui.composer.buffer().set_text("look");
+        ui.composer.buffer().place_cursor(&ui.composer.buffer().end_iter());
+        ui.insert_into_composer(link);
+        assert_eq!(ui.composer_text(), format!("look {link}"), "a word before it gets a space");
+        ui.composer.buffer().set_text("look ");
+        ui.composer.buffer().place_cursor(&ui.composer.buffer().end_iter());
+        ui.insert_into_composer(link);
+        assert_eq!(ui.composer_text(), format!("look {link}"), "an existing space is not doubled");
+        ui.composer.buffer().set_text("a\n");
+        ui.composer.buffer().place_cursor(&ui.composer.buffer().end_iter());
+        ui.insert_into_composer(link);
+        assert_eq!(ui.composer_text(), format!("a\n{link}"), "a new line counts as a space");
+        assert_eq!(ui.state.borrow().current().messages.len(), before, "nothing was sent");
         ui.window.close();
     }
 

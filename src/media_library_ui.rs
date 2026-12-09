@@ -390,6 +390,25 @@ pub(crate) struct GifLibraryPage {
     query: RefCell<String>,
     offset: RefCell<Option<String>>,
     on_send: Box<dyn Fn(std::path::PathBuf)>,
+    /// A search result is handed over as its link, which the chat then previews as a GIF.
+    on_link: Box<dyn Fn(String)>,
+}
+
+/// The address a provider GIF is shared as: its GIF file on the provider's own host, without the
+/// query string (tracking and session parameters belong to this client, not to the chat). None for
+/// any GIF kept from elsewhere, which is shared as the stored file.
+fn gif_link(item: &crate::gifs::GifItem) -> Option<String> {
+    let address = item.original.url.as_deref()?;
+    if !crate::gifs::valid_asset_url(address) {
+        return None;
+    }
+    let mut url = reqwest::Url::parse(address).ok()?;
+    if url.scheme() != "https" || !url.path().to_ascii_lowercase().ends_with(".gif") {
+        return None;
+    }
+    url.set_query(None);
+    url.set_fragment(None);
+    Some(url.to_string())
 }
 
 impl GifLibraryPage {
@@ -398,6 +417,7 @@ impl GifLibraryPage {
         parent: &adw::ApplicationWindow,
         ui: std::rc::Weak<Ui>,
         on_send: impl Fn(std::path::PathBuf) + 'static,
+        on_link: impl Fn(String) + 'static,
     ) -> Rc<Self> {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
         root.add_css_class("gif-library-page");
@@ -479,6 +499,7 @@ impl GifLibraryPage {
             query: RefCell::new(String::new()),
             offset: RefCell::new(None),
             on_send: Box::new(on_send),
+            on_link: Box::new(on_link),
         });
         let weak = Rc::downgrade(&page);
         page.grid.set_factory(move |index| {
@@ -1013,6 +1034,19 @@ impl GifLibraryPage {
             let peer = ui.state.borrow().current().jid.clone();
             let owner = ui.state.borrow().account.clone();
             let generation = ui.generation.get();
+            // A GIF that lives on a provider's own host becomes its link, whether it came from a
+            // search, Favorites or Recents: nothing is downloaded to send, and the chat shows the
+            // same GIF preview as for any pasted link. A GIF from anywhere else (a chat server's
+            // upload CDN, an imported file) stays as stored and is attached as a file.
+            if let Some(link) = gif_link(&item) {
+                (page.on_link)(link);
+                page.status.set_label("Link added to the message");
+                let (library, item) = (library.clone(), item.clone());
+                glib::spawn_future_local(async move {
+                    let _ = library.remember(item, crate::gifs::Request::new()).await;
+                });
+                return;
+            }
             page.status.set_label("Preparing GIF…");
             let library = library.clone();
             let item = item.clone();
@@ -2972,6 +3006,7 @@ impl Ui {
             };
             let weak = Rc::downgrade(&ui);
             let send_owner = owner.clone();
+            let (link_weak, link_owner) = (weak.clone(), owner.clone());
             let page = GifLibraryPage::new(
                 library.clone(),
                 &ui.window,
@@ -2981,6 +3016,13 @@ impl Ui {
                         ui.generation.get() == generation && ui.state.borrow().account == send_owner
                     }) {
                         ui.send_library_file(&path, false);
+                    }
+                },
+                move |link| {
+                    if let Some(ui) = link_weak.upgrade().filter(|ui| {
+                        ui.generation.get() == generation && ui.state.borrow().account == link_owner
+                    }) {
+                        ui.insert_into_composer(&link);
                     }
                 },
             );
@@ -3195,6 +3237,7 @@ mod tests {
             &window,
             std::rc::Weak::new(),
             |_| {},
+            |_| {},
         );
         page.landing.set_visible(true);
         page.favorite_preview.set_visible(false);
@@ -3204,6 +3247,44 @@ mod tests {
         assert!(!page.landing.is_visible(), "cards are hidden while results show");
         assert!(page.favorite_preview.is_visible(), "the grid is shown");
         assert!(!page.back.is_visible() && !page.filters.is_visible());
+    }
+
+    fn result(url: Option<&str>) -> crate::gifs::GifItem {
+        crate::gifs::GifItem {
+            id: "x".into(),
+            original: crate::gifs::GifAsset { url: url.map(str::to_owned), ..Default::default() },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_provider_gif_is_shared_as_its_gif_file_without_tracking_parameters() {
+        let link = |url: &str| gif_link(&result(Some(url)));
+        assert_eq!(link("https://media.giphy.com/media/abc/giphy.gif").as_deref(), Some("https://media.giphy.com/media/abc/giphy.gif"));
+        assert_eq!(
+            link("https://media1.giphy.com/media/abc/giphy.gif?cid=1234&ep=v1_gifs_search&rid=giphy.gif&ct=g").as_deref(),
+            Some("https://media1.giphy.com/media/abc/giphy.gif"),
+            "the query string is dropped"
+        );
+        assert_eq!(link("https://static.klipy.com/h.GIF").as_deref(), Some("https://static.klipy.com/h.GIF"), "extension case does not matter");
+        assert_eq!(link("https://media.gifbox.me/g.gif").as_deref(), Some("https://media.gifbox.me/g.gif"));
+    }
+
+    #[test]
+    fn what_cannot_be_a_safe_gif_link_stays_a_file() {
+        let link = |url: Option<&str>| gif_link(&result(url));
+        assert_eq!(link(None), None, "an imported file has no address");
+        assert_eq!(link(Some("https://local-gifs.invalid/abc.gif")), None, "a local descriptor is not a link");
+        assert_eq!(link(Some("https://evil.example/a.gif")), None, "only the providers' hosts");
+        assert_eq!(link(Some("https://upload.chat.example.org/share/4f2a/cat.gif")), None, "a chat server's upload CDN stays a stored file");
+        assert_eq!(link(Some("http://media.giphy.com/a.gif")), None, "no plain http");
+        assert_eq!(link(Some("https://media.giphy.com/a.mp4")), None, "not a GIF file");
+        assert_eq!(link(Some("https://media.giphy.com/a.gif#frag")), None, "fragments are refused by the provider check");
+        assert_eq!(link(Some("https://media.giphy.com/a.gif?api_key=SECRET")), None, "a credential never travels");
+        assert_eq!(link(Some("https://user:pw@media.giphy.com/a.gif")), None);
+        assert_eq!(link(Some("https://media.giphy.com:8443/a.gif")), None);
+        assert_eq!(link(Some("")), None);
+        assert_eq!(link(Some("not a url")), None);
     }
 
     #[test]
@@ -3431,7 +3512,7 @@ mod gif_native_tests {
             .unwrap();
         let page = GifLibraryPage::new(library.clone(), &window, std::rc::Weak::new(), |_| {
             panic!("fixture must not send")
-        });
+        }, |_| panic!("fixture must not insert a link"));
         window.set_content(Some(&page.root));
         window.present();
         wait(|| page.add_key.is_visible());
