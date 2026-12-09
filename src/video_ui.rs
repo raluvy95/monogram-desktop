@@ -9,6 +9,8 @@ unsafe extern "C" {
     fn monogram_playback_init() -> i32;
     fn monogram_playback_network_blocked() -> i32;
     #[cfg(test)]
+    fn monogram_video_frame_size(stream: *mut gtk::ffi::GtkMediaStream, width: *mut i32, height: *mut i32);
+    #[cfg(test)]
     fn monogram_playback_probe(uri: *const std::ffi::c_char, ms: u32);
     fn monogram_video_new(
         uri: *const std::ffi::c_char,
@@ -931,6 +933,7 @@ mod cold_playback_tests {
 #[cfg(test)]
 mod video_audio_tests {
     use super::*;
+    use gtk::glib::translate::ToGlibPtr;
 
     /// The videos with a sound track: what is common in chats (H.264 and AAC in MP4) and WebM.
     const FIXTURES: [&str; 2] = ["video-with-aac.mp4", "video-with-audio.webm"];
@@ -952,6 +955,23 @@ mod video_audio_tests {
             glib::timeout_future(Duration::from_millis(10)).await;
         }
         done()
+    }
+
+    /// Frames beyond 1080p are scaled down in the pipeline, so a 4K clip reaches the picture at
+    /// most 1920x1080 with its aspect ratio kept.
+    #[test]
+    #[ignore = "requires isolated native display and media plugins"]
+    fn a_video_beyond_1080p_is_downscaled_to_1080p() {
+        gtk::init().unwrap();
+        glib::MainContext::default().block_on(async {
+            assert!(gio::spawn_blocking(initialize).await.unwrap(), "playback initializes");
+            let player = player_for("uhd_4k.mp4");
+            player.media.play();
+            assert!(wait(Duration::from_secs(25), || player.media.is_prepared()).await, "never became ready");
+            let (mut w, mut h) = (0, 0);
+            unsafe { monogram_video_frame_size(player.media.to_glib_none().0, &mut w, &mut h) };
+            assert!(w <= 1920 && h <= 1080 && w * 9 == h * 16, "expected 16:9 within 1080p, got {w}x{h}");
+        });
     }
 
     /// A video with a sound track must say it has sound once it is ready. GTK silences a stream
