@@ -279,7 +279,11 @@ static GstPadProbeReturn limit_resolution (GstPad *pad, GstPadProbeInfo *info, g
       || !gst_structure_get_int (format, "height", &height)) return GST_PAD_PROBE_OK;
   int longer = MAX (width, height), shorter = MIN (width, height);
   GstCaps *limit;
-  if (longer > MAX_LONG_SIDE || shorter > MAX_SHORT_SIDE) {
+  /* Only GPU frames are scaled: the GPU scales them for free, but software-decoded frames would
+   * cost CPU on top of a decoder that is already the bottleneck, so those pass untouched. */
+  GstCapsFeatures *memory = gst_caps_get_features (caps, 0);
+  gboolean on_gpu = memory && !gst_caps_features_is_equal (memory, GST_CAPS_FEATURES_MEMORY_SYSTEM_MEMORY);
+  if (on_gpu && (longer > MAX_LONG_SIDE || shorter > MAX_SHORT_SIDE)) {
     double scale = MIN ((double) MAX_LONG_SIDE / longer, (double) MAX_SHORT_SIDE / shorter);
     int w = MAX (2, (int) (width * scale) & ~1), h = MAX (2, (int) (height * scale) & ~1);
     limit = gst_caps_from_string ("video/x-raw(ANY)");
@@ -289,10 +293,10 @@ static GstPadProbeReturn limit_resolution (GstPad *pad, GstPadProbeInfo *info, g
   gst_caps_unref (limit);
   return GST_PAD_PROBE_OK;
 }
-/* vapostproc scales GPU frames without a download; videoscale is the software fallback. */
+/* vapostproc scales GPU frames without a download. There is no software fallback: videoscale
+ * on 4K made software-decoded playback slower, not faster. */
 static GstElement *resolution_limiter (void) {
   GstElement *scale = gst_element_factory_make ("vapostproc", NULL);
-  if (!scale) scale = gst_element_factory_make ("videoscale", NULL);
   GstElement *filter = gst_element_factory_make ("capsfilter", NULL);
   GstElement *bin = gst_bin_new (NULL);
   if (!scale || !filter || !bin) {
