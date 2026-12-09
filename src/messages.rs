@@ -348,7 +348,7 @@ fn local_day(message: &Message) -> String {
         })
         .unwrap_or_else(|_| "Today".into())
 }
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub enum ScrollTarget {
     Bottom,
     Message(String),
@@ -1969,7 +1969,11 @@ impl Ui {
         actions.set_halign(gtk::Align::End);
         let cancel = gtk::Button::with_label("Cancel");
         let weak=Rc::downgrade(self);let cancel_id=id.to_string();
-        cancel.connect_clicked(move |_|{if let Some(ui)=weak.upgrade(){ui.rendered_rows.borrow_mut().rows.remove(&cancel_id);ui.render_messages(false);}});
+        cancel.connect_clicked(move |_|{if let Some(ui)=weak.upgrade(){
+            // The editor holds the focus and its row is rebuilt below. Dropping the cache entry hides that row from the
+            // focus guard in apply_message_batch, and GTK then focuses the first row and scrolls the timeline there.
+            ui.composer.grab_focus();
+            ui.rendered_rows.borrow_mut().rows.remove(&cancel_id);ui.render_messages(false);}});
         actions.append(&cancel);
         let save = gtk::Button::with_label("Save");
         save.add_css_class("suggested-action");
@@ -2294,5 +2298,97 @@ mod hats_tests {
         assert_eq!(strip.chips().len(), 1);
         show_hats(&strip, &author, &[]);
         assert!(author.hexpands() && !strip.hexpands() && !strip.is_visible(), "and back again");
+    }
+}
+
+#[cfg(test)]
+mod edit_scroll_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn settle(milliseconds: u64) {
+        let context = glib::MainContext::default();
+        let until = Instant::now() + Duration::from_millis(milliseconds);
+        while Instant::now() < until {
+            while context.iteration(false) {}
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Leaving the inline editor, with Cancel or Esc, must leave the timeline where it was.
+    #[test]
+    #[ignore = "requires a private GTK display and D-Bus"]
+    fn cancelling_an_edit_keeps_the_timeline_in_place() {
+        adw::init().unwrap();
+        let app = adw::Application::builder()
+            .application_id("com.negzero.EditScrollFixture")
+            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gtk::gio::Cancellable>).unwrap();
+        let ui = Ui::new(&app, true);
+        ui.window.set_default_size(1100, 700);
+        ui.window.present();
+        settle(300);
+        for i in 0..80 {
+            let id = format!("fixture-{i:03}");
+            ui.state.borrow_mut().current_mut().messages.push(Message {
+                id: id.clone(),
+                wire_id: id,
+                text: format!("message number {i} with a little text so rows have some height"),
+                own: i % 3 == 0,
+                kind: "text".into(),
+                time: format!("12:{:02}", i % 60),
+                ..Default::default()
+            });
+        }
+        ui.render_messages(true);
+        settle(2500);
+        let adjustment = ui.scroll.vadjustment();
+        for (label, back) in [("at the bottom", 0usize), ("scrolled up", 25)] {
+            if back == 0 {
+                adjustment.set_value(adjustment.upper());
+            } else {
+                adjustment.set_value(adjustment.upper() - adjustment.page_size() - 25. * 60.);
+            }
+            settle(600);
+            // The own message nearest the bottom of what is visible.
+            let (target, _) = {
+                let state = ui.state.borrow();
+                let visible = state
+                    .current()
+                    .messages
+                    .iter()
+                    .filter(|m| m.own)
+                    .filter_map(|m| {
+                        let bubble = ui.bubbles.borrow().get(&m.id).cloned()?;
+                        let y = bubble.compute_bounds(&ui.timeline)?.y() as f64 - adjustment.value();
+                        (y >= 0. && y < adjustment.page_size() - 80.).then(|| (m.id.clone(), y))
+                    })
+                    .last()
+                    .expect("an own message is visible");
+                visible
+            };
+            let top = |ui: &Rc<Ui>| ui.capture_scroll_position();
+            let before = match top(&ui) {
+                ScrollTarget::Position { anchor: Some((id, offset)), .. } => (id, offset),
+                other => panic!("no anchor {other:?}"),
+            };
+            let value_before = adjustment.value();
+            ui.edit_message(&target);
+            settle(400);
+            let bubble = ui.bubbles.borrow()[&target].clone();
+            crate::smoke::button(&bubble, "Cancel").expect("Cancel").emit_clicked();
+            settle(1500);
+            let after = match top(&ui) {
+                ScrollTarget::Position { anchor: Some((id, offset)), .. } => (id, offset),
+                other => panic!("no anchor {other:?}"),
+            };
+            eprintln!(
+                "{label}: top message {} @ {:.0} px -> {} @ {:.0} px; scroll {:.0} -> {:.0}",
+                before.0, before.1, after.0, after.1, value_before, adjustment.value()
+            );
+            assert_eq!(before.0, after.0, "{label}: the timeline jumped after cancelling the edit");
+        }
+        ui.window.close();
     }
 }
