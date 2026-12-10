@@ -169,6 +169,8 @@ pub struct Ui {
     pub smoke: bool,
     pub folder_serial: Cell<u32>,
     pub active_media: RefCell<Option<Rc<crate::media::MediaViewer>>>,
+    /// The app's one progressive video player, in the viewer or in a chat bubble.
+    pub progressive: crate::progressive_video_ui::Slot,
     pub active_story: RefCell<Option<Rc<crate::media::StoryViewer>>>,
     pub sidebar_cards: RefCell<Vec<Rc<crate::wallet::WalletCard>>>,
     pub(crate) pack_library: RefCell<Option<crate::packs::Library>>,
@@ -518,6 +520,7 @@ impl Ui {
             smoke,
             folder_serial: Cell::new(0),
             active_media: RefCell::new(None),
+            progressive: Default::default(),
             active_story: RefCell::new(None),
             sidebar_cards: RefCell::new(Vec::new()),
             pack_library: RefCell::new(None),

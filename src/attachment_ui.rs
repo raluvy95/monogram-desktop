@@ -26,6 +26,14 @@ pub(crate) fn download_status(status: Option<&Status>) -> String {
         None => "Preparing download…".into(),
     }
 }
+/// Whether a bubble offers "Play while downloading": a video (not a sticker) that is not in the
+/// cache yet and is not already playing in its bubble.
+fn offers_play(file: &crate::file_share::Attachment, status: Option<&Status>, inline: bool) -> bool {
+    file.video_candidate()
+        && !file.sticker
+        && !inline
+        && matches!(status, None | Some(Status::Running { .. } | Status::Deferred { .. }))
+}
 impl Ui {
     pub fn attachment_content(self: &Rc<Self>, message: &Message) -> gtk::Box {
         let file = message.attachment.as_ref().unwrap().clone();
@@ -48,7 +56,7 @@ impl Ui {
         let controls = bx(true, 4);
         controls.add_css_class("attachment-controls");
         if file.video_candidate() {
-            self.attach_video(message, &content, &controls);
+            self.attach_video(message, &content, &controls, None);
         } else {
             self.attach_image(message, &content, &controls);
         }
@@ -247,7 +255,23 @@ impl Ui {
         button.set_halign(gtk::Align::Center);
         button.set_valign(gtk::Align::Center);
         action.add_overlay(&button);
-        controls.append(&action);
+        // "Play while downloading", next to the download button: plays the video in the bubble.
+        let play = gtk::Button::from_icon_name("media-playback-start-symbolic");
+        play.add_css_class("circular");
+        play.add_css_class("media-download-action");
+        play.set_tooltip_text(Some("Play while downloading"));
+        play.update_property(&[gtk::accessible::Property::Label("Play while downloading")]);
+        play.set_valign(gtk::Align::Center);
+        play.set_visible(offers_play(
+            &file,
+            self.downloads.borrow().status(&owner, &file).as_ref(),
+            self.progressive.is_inline(&id),
+        ));
+        let row = bx(false, 8);
+        row.set_halign(gtk::Align::Center);
+        row.append(&action);
+        row.append(&play);
+        controls.append(&row);
         let status = wrap("", "caption");
         status.set_visible(false);
         status.set_max_width_chars(26);
@@ -255,7 +279,7 @@ impl Ui {
         controls.append(&status);
         overlay.add_overlay(&controls);
         if file.video_candidate() {
-            self.attach_video(message, &actual, &controls);
+            self.attach_video(message, &actual, &controls, Some(&play));
         } else {
             self.attach_image(message, &actual, &controls);
         }
@@ -316,6 +340,7 @@ impl Ui {
                 || state.is_none() && allow_auto && !cancelled_action.get()
             {
                 cancelled_action.set(true);
+                ui.progressive.stop_for(&account, &source);
                 ui.downloads.borrow_mut().cancel(&account, &source);
                 ui.images.borrow_mut().invalidate(&source);
             } else {
@@ -331,6 +356,7 @@ impl Ui {
         let action = button.downgrade();
         let ring = disk.downgrade();
         let feedback = status.downgrade();
+        let offer = play.downgrade();
         let animating = Rc::new(Cell::new(false));
         let tick_running = Rc::new(Cell::new(false));
         let last_frame = Rc::new(Cell::new(None::<i64>));
@@ -378,6 +404,14 @@ impl Ui {
                     state.as_ref(),
                     Some(Status::Running { .. } | Status::Ready(_))
                 ) || state.is_none() && allow_auto);
+            // While the video plays in the bubble, the download button moves to the corner so the
+            // player's own controls stay reachable.
+            let inline = ui.progressive.is_inline(&id);
+            if let Some(play) = offer.upgrade() {
+                play.set_visible(!preview_error && offers_play(&file, state.as_ref(), inline));
+            }
+            controls.set_halign(if inline { gtk::Align::End } else { gtk::Align::Center });
+            controls.set_valign(if inline { gtk::Align::Start } else { gtk::Align::Center });
             let (icon, title, reason, progress) = if preview_error {
                 (
                     "view-refresh-symbolic",
@@ -645,5 +679,159 @@ mod automatic_media_tests {
         let chat = crate::model::Chat::default();
         assert!(!automatic_media_allowed(false,false,true,&chat));
         assert!(!automatic_media_allowed(false,false,false,&chat));
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod bubble_progressive_tests {
+    use super::*;
+    use crate::{file_share::Attachment, model::Chat};
+    use std::{sync::mpsc, time::Instant};
+
+    const OWNER: &str = "owner@fixture.invalid";
+    const PEER: &str = "friend@fixture.invalid";
+
+    /// GTK may only be used from the thread that initialized it, and each test runs on its own
+    /// thread: every test body runs on one shared GTK thread instead.
+    pub(crate) fn on_gtk_thread(test: fn()) {
+        type Job = (fn(), mpsc::Sender<std::thread::Result<()>>);
+        static RUNNER: std::sync::OnceLock<std::sync::Mutex<mpsc::Sender<Job>>> = std::sync::OnceLock::new();
+        let runner = RUNNER.get_or_init(|| {
+            let (jobs, queue) = mpsc::channel::<Job>();
+            std::thread::spawn(move || {
+                adw::init().unwrap();
+                for (test, done) in queue {
+                    let _ = done.send(std::panic::catch_unwind(test));
+                }
+            });
+            std::sync::Mutex::new(jobs)
+        });
+        let (done, result) = mpsc::channel();
+        runner.lock().unwrap().send((test, done)).unwrap();
+        if let Err(panic) = result.recv().unwrap() {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    fn wait(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+        let context = glib::MainContext::default();
+        let end = Instant::now() + limit;
+        while Instant::now() < end {
+            if done() {
+                return true;
+            }
+            context.iteration(false);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        done()
+    }
+
+    fn fixture(name: &str) -> Rc<Ui> {
+        let app = adw::Application::builder()
+            .application_id(format!("com.negzero.MonogramDesktop.{name}"))
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let ui = Ui::new(&app, true);
+        ui.state.borrow_mut().account = OWNER.into();
+        ui
+    }
+
+    /// A chat with one video message, and that message's bubble.
+    fn bubble(ui: &Rc<Ui>, file: Attachment) -> (Message, gtk::Box) {
+        let message = Message { id: "clip".into(), attachment: Some(file), ..Default::default() };
+        {
+            let mut state = ui.state.borrow_mut();
+            state.chats.retain(|chat| chat.id != "bubble-chat");
+            state.chats.push(Chat { id: "bubble-chat".into(), jid: PEER.into(), messages: vec![message.clone()], ..Default::default() });
+            state.active = "bubble-chat".into();
+        }
+        let content = ui.media_attachment(&message);
+        (message, content)
+    }
+
+    fn video(wire: &str, bytes: &[u8]) -> Attachment {
+        let mut file = Attachment::bare(wire).unwrap();
+        file.mime = "video/mp4".into();
+        file.size = Some(bytes.len() as u64);
+        file.hashes.insert("sha-256".into(), openssl::sha::sha256(bytes).to_vec());
+        file
+    }
+
+    fn find(root: &gtk::Widget, matches: &dyn Fn(&gtk::Widget) -> bool) -> Option<gtk::Widget> {
+        if matches(root) {
+            return Some(root.clone());
+        }
+        let mut child = root.first_child();
+        while let Some(widget) = child {
+            if let Some(found) = find(&widget, matches) {
+                return Some(found);
+            }
+            child = widget.next_sibling();
+        }
+        None
+    }
+
+    /// The bubble's ▶ and its download (✕) button.
+    fn buttons(content: &gtk::Box) -> (gtk::Button, gtk::Button) {
+        let tooltip = |text: &'static str| move |widget: &gtk::Widget| widget.is::<gtk::Button>() && widget.tooltip_text().as_deref() == Some(text);
+        let play = find(content.upcast_ref(), &tooltip("Play while downloading")).expect("the ▶ button").downcast().unwrap();
+        let cancel = find(content.upcast_ref(), &|widget| widget.is::<gtk::Button>() && widget.has_css_class("media-download-action") && widget.tooltip_text().as_deref() == Some("Cancel download"))
+            .expect("the download button")
+            .downcast()
+            .unwrap();
+        (play, cancel)
+    }
+
+    #[test]
+    #[ignore = "needs a display"]
+    fn bubble_progressive_play_shows_next_to_cancel_only_while_downloading() {
+        on_gtk_thread(|| {
+            let ui = fixture("BubbleProgressiveOffer");
+            let bytes = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/video-with-aac.mp4")).unwrap();
+            // Not downloaded yet.
+            let (_, content) = bubble(&ui, video("https://127.0.0.1:9/offer.mp4", &bytes));
+            let (play, cancel) = buttons(&content);
+            assert!(play.is_visible(), "▶ is offered while the video is not downloaded");
+            assert_eq!(play.icon_name().as_deref(), Some("media-playback-start-symbolic"));
+            let action = cancel.parent().expect("the button's ring");
+            assert_eq!(play.parent(), action.parent(), "▶ sits next to the download button");
+            assert_eq!(play.parent().unwrap().downcast::<gtk::Box>().unwrap().orientation(), gtk::Orientation::Horizontal);
+            // Downloaded and verified: no ▶.
+            let file = video("https://127.0.0.1:9/cached.mp4", &bytes);
+            let root = crate::downloads::account_root(OWNER).unwrap();
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join(file.key()), &bytes).unwrap();
+            ui.downloads.borrow_mut().restore_cached(OWNER, file.clone()).unwrap();
+            assert!(wait(Duration::from_secs(10), || matches!(ui.downloads.borrow().status(OWNER, &file), Some(Status::Ready(_)))), "the cached copy is verified");
+            let (_, content) = bubble(&ui, file);
+            let (play, _) = buttons(&content);
+            assert!(!play.is_visible(), "no ▶ for a verified, cached video");
+            assert!(!offers_play(&video("https://127.0.0.1:9/a.mp4", &bytes), Some(&Status::Ready(root.clone())), false));
+            assert!(!offers_play(&video("https://127.0.0.1:9/a.mp4", &bytes), None, true), "hidden while it plays inline");
+            assert!(offers_play(&video("https://127.0.0.1:9/a.mp4", &bytes), Some(&Status::Running { bytes: 1, total: None, reconnecting: false }), false));
+        });
+    }
+
+    #[test]
+    #[ignore = "needs a display"]
+    fn bubble_progressive_cancel_while_inline_stops_playback_and_the_download() {
+        on_gtk_thread(|| {
+            let ui = fixture("BubbleProgressiveCancel");
+            // A local server that never answers keeps the download running.
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = server.local_addr().unwrap().port();
+            let file = video(&format!("https://127.0.0.1:{port}/clip.mp4"), b"not downloaded");
+            let (message, content) = bubble(&ui, file.clone());
+            let (play, cancel) = buttons(&content);
+            play.emit_clicked();
+            assert!(ui.progressive.is_inline(&message.id), "▶ starts inline playback");
+            assert!(!play.is_visible(), "▶ hides while it plays inline");
+            assert!(matches!(ui.downloads.borrow().status(OWNER, &file), Some(Status::Running { .. })), "the download started");
+            cancel.emit_clicked();
+            assert!(!ui.progressive.is_inline(&message.id), "✕ stops inline playback");
+            assert!(matches!(ui.downloads.borrow().status(OWNER, &file), Some(Status::Cancelled)), "✕ still cancels the download");
+            drop(server);
+        });
     }
 }

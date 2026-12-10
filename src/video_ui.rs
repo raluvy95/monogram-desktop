@@ -293,7 +293,9 @@ struct InlinePlayback {
     visible: Cell<bool>,
 }
 impl InlinePlayback {
-    fn new(player: Rc<Playback>, image: &AspectImage) -> Self {
+    /// `held`: the progressive player still owns the image (`Slot::is_inline`); its paintable is
+    /// left alone then.
+    fn new(player: Rc<Playback>, image: &AspectImage, held: Box<dyn Fn() -> bool>) -> Self {
         let picture = image.downgrade();
         let contents = player.media.connect_invalidate_contents(move |_| {
             if let Some(image) = picture.upgrade() {
@@ -302,7 +304,7 @@ impl InlinePlayback {
         });
         let picture = image.downgrade();
         let size = player.media.connect_invalidate_size(move |media| {
-            if let Some(image) = picture.upgrade() {
+            if let Some(image) = picture.upgrade().filter(|_| !held()) {
                 image.set_paintable(Some(media.clone().upcast()));
             }
         });
@@ -330,6 +332,35 @@ impl InlinePlayback {
                 self.player.media.set_playing(playing);
             }
         }
+    }
+}
+/// The bubble's verified player is ready to be bound. When `id` was playing inline,
+/// `handover` (`Slot::take_inline_handover`) takes over and returns `true`: the tile then keeps
+/// from muting or pausing the player until the slot calls `done`, and the slot puts it in the
+/// image. Returns the binding and whether the handover happened.
+fn bind_verified(
+    player: Rc<Playback>,
+    image: &AspectImage,
+    held: Box<dyn Fn() -> bool>,
+    handover: impl FnOnce(&gtk::MediaStream, Box<dyn FnOnce()>) -> bool,
+) -> (InlinePlayback, bool) {
+    let interactive = Rc::downgrade(&player);
+    let done: Box<dyn FnOnce()> = Box::new(move || {
+        if let Some(player) = interactive.upgrade() {
+            player.inline_interactive.set(false);
+        }
+    });
+    let handed = handover(&player.media, done);
+    if handed {
+        player.inline_interactive.set(true);
+    }
+    (InlinePlayback::new(player, image, held), handed)
+}
+/// The verified player is shown in the tile: its image shows it, unless the progressive player
+/// still owns the image (`inline`), which then puts it there itself.
+fn show_verified(image: &AspectImage, media: &gtk::MediaStream, inline: bool) {
+    if !inline {
+        image.set_paintable(Some(media.clone().upcast()));
     }
 }
 impl Drop for InlinePlayback {
@@ -423,6 +454,7 @@ impl Ui {
         message: &Message,
         content: &gtk::Box,
         controls: &gtk::Box,
+        play: Option<&gtk::Button>,
     ) {
         let file = message.attachment.as_ref().unwrap().clone();
         let owner = self.state.borrow().account.clone();
@@ -672,12 +704,53 @@ impl Ui {
             update_round_mute_button(button, muted);
         });
         content.append(&stage);
+        // The tile was shown for the progressive player ("Play while downloading"), before the
+        // verified player exists.
+        let inline_shown = Rc::new(Cell::new(false));
+        if let Some(play) = play.filter(|_| !file.sticker) {
+            let dimensions = self.store.media_dimensions(&owner, &peer, &id, &file);
+            let (width, height) = dimensions.unwrap_or((1, 1));
+            let round = file.round_video(width, height, 1);
+            let weak = Rc::downgrade(self);
+            let (view, tile, place, fallback) = (image.downgrade(), button.downgrade(), stage.downgrade(), controls.downgrade());
+            let shown = inline_shown.clone();
+            let (owner, peer, id, file) = (owner.clone(), peer.clone(), id.clone(), file.clone());
+            play.connect_clicked(move |play| {
+                let (Some(ui), Some(image), Some(button), Some(stage)) = (weak.upgrade(), view.upgrade(), tile.upgrade(), place.upgrade()) else {
+                    return;
+                };
+                if !ui.attachment_is_current(&owner, &peer, &id, &file) {
+                    return;
+                }
+                if round {
+                    image.set_circular(true);
+                    if let Some(overlay) = fallback.upgrade().and_then(|controls| controls.parent()).and_downcast::<gtk::Overlay>()
+                        && let Some(placeholder) = overlay.child().and_downcast::<AspectImage>()
+                    {
+                        placeholder.set_circular(true);
+                    }
+                } else if let Some((width, height)) = dimensions {
+                    image.set_ratio((f64::from(width) / f64::from(height)).clamp(0.3, 4.));
+                }
+                if !button.is_visible() {
+                    button.set_visible(true);
+                    shown.set(true);
+                }
+                ui.progressive.play_inline(&ui, &owner, &id, &file, &image, &stage, round);
+                let inline = ui.progressive.is_inline(&id);
+                play.set_visible(!inline);
+                if !inline && shown.replace(false) {
+                    button.set_visible(false);
+                }
+            });
+        }
         let weak = Rc::downgrade(self);
         let view = image.downgrade();
         let tile = button.downgrade();
         let fallback = controls.downgrade();
         let location = content.downgrade();
         let mut attached: Option<InlinePlayback> = None;
+        let mut round_ready = false;
         let captionless = message.text.is_empty();
         let load = move || {
             let (Some(ui), Some(image), Some(button), Some(controls), Some(location)) = (
@@ -696,6 +769,7 @@ impl Ui {
                 if let Some(binding) = attached.as_ref() {
                     binding.visible(false);
                 }
+                ui.progressive.visible(&id, false);
                 return glib::ControlFlow::Continue;
             }
             if !ui.attachment_is_current(&owner, &peer, &id, &file) {
@@ -724,7 +798,8 @@ impl Ui {
                     let width = player.media.intrinsic_width().max(0) as u32;
                     let height = player.media.intrinsic_height().max(0) as u32;
                     let round = file.round_video(width, height, player.media.duration());
-                    if round && !image.is_circular() {
+                    if round && !round_ready {
+                        round_ready = true;
                         image.set_circular(true);
                         button.add_css_class("round-video");
                         button.set_tooltip_text(Some("Play or pause round video"));
@@ -806,8 +881,8 @@ impl Ui {
                                 }
                             }));
                     }
-                    if !button.is_visible() {
-                        image.set_paintable(Some(player.media.clone().upcast()));
+                    if inline_shown.replace(false) || !button.is_visible() {
+                        show_verified(&image, &player.media, ui.progressive.is_inline(&id));
                         button.set_visible(true);
                         reveal_media(&controls, &player.media);
                         if width > 0 && height > 0 {
@@ -821,9 +896,17 @@ impl Ui {
                             );
                         }
                     }
-                    binding.visible(ui.in_chat_viewport(&location));
+                    let visible = ui.in_chat_viewport(&location);
+                    binding.visible(visible);
+                    ui.progressive.visible(&id, visible);
                 }
                 return glib::ControlFlow::Continue;
+            }
+            // Still downloading: the tile shows only while the progressive player plays in it.
+            ui.progressive.visible(&id, ui.in_chat_viewport(&location));
+            if inline_shown.get() && !ui.progressive.is_inline(&id) {
+                inline_shown.set(false);
+                button.set_visible(false);
             }
             if !ui.in_chat_prefetch(&location) {
                 return glib::ControlFlow::Continue;
@@ -836,7 +919,12 @@ impl Ui {
             if let Some(path) = ui.cached_image_source(&file)
                 && let Some(player) = ui.video(&file, &path)
             {
-                attached = Some(InlinePlayback::new(player, &image));
+                let held = {
+                    let (weak, id) = (Rc::downgrade(&ui), id.clone());
+                    Box::new(move || weak.upgrade().is_some_and(|ui| ui.progressive.is_inline(&id)))
+                };
+                let (binding, _) = bind_verified(player, &image, held, |media, done| ui.progressive.take_inline_handover(&id, media, done));
+                attached = Some(binding);
             }
             glib::ControlFlow::Continue
         };
@@ -1133,3 +1221,55 @@ mod video_audio_tests {
 #[cfg(test)]
 #[path="../tests/hdr_video_native.rs"]
 mod hdr_video_native;
+
+#[cfg(test)]
+mod bubble_progressive_tests {
+    use super::*;
+
+    fn player() -> Rc<Playback> {
+        Rc::new(Playback {
+            media: gtk::MediaFile::new().upcast(),
+            controls: gtk::Box::new(gtk::Orientation::Horizontal, 0).upcast(),
+            replay: gtk::Button::new(),
+            _input: None,
+            expanded: Cell::new(false),
+            inline_interactive: Cell::new(false),
+            inline_users: Cell::new(0),
+            prepared_at: Cell::new(None),
+        })
+    }
+
+    #[test]
+    #[ignore = "needs a display"]
+    fn bubble_progressive_handover_leaves_the_image_to_the_slot() {
+        crate::attachment_ui::bubble_progressive_tests::on_gtk_thread(|| {
+            let image = AspectImage::thumbnail(320, false);
+            let frame = gtk::gdk::Paintable::new_empty(16, 9);
+            image.set_paintable(Some(frame.clone()));
+            // The slot takes the verified player over: the image is left alone.
+            let player = player();
+            let done = Rc::new(RefCell::new(None::<Box<dyn FnOnce()>>));
+            let stash = done.clone();
+            let media = player.media.clone();
+            let (binding, handed) = bind_verified(player.clone(), &image, Box::new(|| true), move |offered, finish| {
+                assert_eq!(offered, &media);
+                stash.replace(Some(finish));
+                true
+            });
+            assert!(handed);
+            assert!(player.inline_interactive.get(), "the tile keeps from muting or pausing it");
+            player.media.invalidate_size();
+            show_verified(&image, &player.media, true);
+            assert_eq!(image.paintable(), Some(frame.clone()), "the image's paintable is not overwritten");
+            (done.take().expect("done is handed to the slot"))();
+            assert!(!player.inline_interactive.get(), "cleared when the slot is done");
+            drop(binding);
+            // Nothing played inline: as before.
+            let player = super::bubble_progressive_tests::player();
+            let (_binding, handed) = bind_verified(player.clone(), &image, Box::new(|| false), |_, _| false);
+            assert!(!handed && !player.inline_interactive.get());
+            show_verified(&image, &player.media, false);
+            assert_eq!(image.paintable(), Some(player.media.clone().upcast()), "the tile shows its player");
+        });
+    }
+}

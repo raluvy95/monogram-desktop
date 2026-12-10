@@ -798,7 +798,7 @@ pub struct MediaViewer {
     active_video: RefCell<Option<Rc<crate::video_ui::Playback>>>,
     playbacks: RefCell<HashMap<String, Rc<crate::video_ui::Playback>>>,
     /// Playing the current video while it downloads, until the verified player takes over.
-    progressive: crate::progressive_video_ui::Slot,
+    progressive: crate::progressive_video_ui::Viewer,
     progress: Cell<f64>,
     closing: Cell<bool>,
     was_fullscreen: bool,
@@ -1041,7 +1041,7 @@ impl MediaViewer {
             motions: RefCell::new(HashMap::new()),
             active_video: RefCell::new(None),
             playbacks: RefCell::new(HashMap::new()),
-            progressive: Default::default(),
+            progressive: ui.progressive.viewer(),
             progress: Cell::new(0.),
             closing: Cell::new(false),
             was_fullscreen: ui.window.is_fullscreen(),

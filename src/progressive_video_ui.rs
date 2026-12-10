@@ -17,6 +17,7 @@ use crate::file_share::Attachment;
 use crate::ui::Ui;
 use crate::video_preview_run::{self as run, Container, Control, VideoPreview};
 use crate::video_records::{Header, Record};
+use crate::widgets::AspectImage;
 use adw::prelude::*;
 use gst::prelude::*;
 use gstreamer as gst;
@@ -482,7 +483,8 @@ pub struct ProgressivePlayer {
     part: PathBuf,
     container: Container,
     source: Box<dyn Fn() -> Feed>,
-    picture: gtk::Picture,
+    /// Where the frames are drawn: the viewer's picture or a chat bubble's image.
+    target: RefCell<Target>,
     audio_sink: &'static str,
     controls: Controls,
     session: RefCell<Option<Session>>,
@@ -520,12 +522,23 @@ impl ProgressivePlayer {
         picture: &gtk::Picture,
         audio_sink: &'static str,
     ) -> Rc<Self> {
+        Self::new_in(part, container, source, Target::Picture(picture.clone()), audio_sink)
+    }
+
+    /// [`ProgressivePlayer::new`], drawing into `target`.
+    pub(crate) fn new_in(
+        part: PathBuf,
+        container: Container,
+        source: impl Fn() -> Feed + 'static,
+        target: Target,
+        audio_sink: &'static str,
+    ) -> Rc<Self> {
         let player = Rc::new(Self {
             session: RefCell::new(Some(Session::start(&part, container, 0))),
             part,
             container,
             source: Box::new(source),
-            picture: picture.clone(),
+            target: RefCell::new(target),
             audio_sink,
             controls: Controls::new(),
             want_play: Cell::new(true),
@@ -596,13 +609,73 @@ impl ProgressivePlayer {
     pub fn header(&self) -> Option<Header> {
         self.session.borrow().as_ref().and_then(|session| session.header)
     }
-    #[cfg(test)]
     fn playable_ms(&self) -> u64 {
         self.playable_ms.get()
     }
-    #[cfg(test)]
     fn duration_ms(&self) -> u64 {
         self.duration_ms.get()
+    }
+    /// Play was asked for (and the end not reached).
+    fn wants_play(&self) -> bool {
+        self.want_play.get()
+    }
+    /// Waiting for data, or for the first frame.
+    fn waiting(&self) -> bool {
+        self.buffering.get() && (self.want_play.get() || self.seek_target.get().is_some()) || self.header().is_none()
+    }
+    /// The download is complete and everything was played.
+    fn finished(&self) -> bool {
+        self.complete.get() && self.session.borrow().as_ref().is_some_and(|session| session.eos)
+    }
+    fn pause(&self) {
+        self.want_play.set(false);
+        self.apply_state();
+        self.refresh();
+    }
+    fn resume(&self) {
+        self.want_play.set(true);
+        self.apply_state();
+        self.refresh();
+    }
+    /// What a verified player needs to go on from here.
+    fn carry(&self) -> Carry {
+        Carry { position_ms: self.position_ms(), paused: !self.want_play.get(), volume: self.volume.get(), muted: self.muted.get() }
+    }
+    /// The helper's session, to tell whether it was restarted.
+    #[cfg(test)]
+    fn session_id(&self) -> Option<usize> {
+        self.session.borrow().as_ref().map(|session| Arc::as_ptr(&session.pushed) as usize)
+    }
+
+    /// Draw into `target` from now on, leaving a still of the current frame where it was.
+    fn show_in(&self, target: Target) {
+        let paintable = self.paintable();
+        if let Some(paintable) = &paintable {
+            let old = self.target.borrow();
+            if old.get().as_ref() == Some(paintable) {
+                old.set(Some(&paintable.current_image()));
+            }
+            target.set(Some(paintable));
+        }
+        self.target.replace(target);
+    }
+
+    /// Stop for good: the helper is aborted and the pipeline taken down now, even while
+    /// something still holds the player.
+    fn halt(&self) {
+        if let Some(tick) = self.tick.borrow_mut().take() {
+            tick.remove();
+        }
+        if self.fallback.get().is_none() {
+            self.fallback.set(Some(Fallback::Status));
+        }
+        if let Some(paintable) = self.paintable() {
+            let target = self.target.borrow();
+            if target.get().as_ref() == Some(&paintable) {
+                target.set(Some(&paintable.current_image()));
+            }
+        }
+        self.session.take();
     }
 
     /// Position in milliseconds into the file.
@@ -693,7 +766,7 @@ impl ProgressivePlayer {
         }
         // Keep the last frame on screen while the helper starts again.
         if let Some(poster) = self.paintable() {
-            self.picture.set_paintable(Some(&poster.current_image()));
+            self.target.borrow().set(Some(&poster.current_image()));
         }
         self.session.take();
         self.position_ms.set(start_ms);
@@ -760,7 +833,7 @@ impl ProgressivePlayer {
                         match build_output(&header, self.audio_sink) {
                             Some(output) => {
                                 let sinks = Sinks { video: output.sinks.video.clone(), audio: output.sinks.audio.clone() };
-                                self.picture.set_paintable(Some(&output.paintable));
+                                self.target.borrow().set(Some(&output.paintable));
                                 session.output = Some(output);
                                 if let Some(reply) = &session.reply {
                                     let _ = reply.send(Some(sinks));
@@ -901,8 +974,7 @@ impl ProgressivePlayer {
         } else {
             controls.time.set_text(&clock(position));
         }
-        let waiting = self.buffering.get() && (playing || self.seek_target.get().is_some()) || self.header().is_none();
-        controls.spinner.set_visible(waiting);
+        controls.spinner.set_visible(self.waiting());
         let has_audio = self.header().is_some_and(|header| header.has_audio);
         controls.mute.set_visible(has_audio);
         if controls.mute.is_active() != self.muted.get() {
@@ -967,36 +1039,302 @@ impl Drop for ProgressivePlayer {
             tick.remove();
         }
         if let Some(paintable) = self.paintable() {
-            if self.picture.paintable().as_ref() == Some(&paintable) {
-                self.picture.set_paintable(Some(&paintable.current_image()));
+            let target = self.target.borrow();
+            if target.get().as_ref() == Some(&paintable) {
+                target.set(Some(&paintable.current_image()));
             }
         }
         self.session.take();
     }
 }
 
-// ---- the viewer side ----
+// ---- where it is shown ----
 
-/// Progressive playback for one media viewer. Holds at most one player, for the current item.
-#[derive(Default)]
-pub struct Slot(Rc<RefCell<SlotState>>);
+/// Where a player draws its frames.
+#[derive(Clone)]
+pub(crate) enum Target {
+    /// The media viewer's picture.
+    Picture(gtk::Picture),
+    /// A chat bubble's image (round videos keep the image's own round mask).
+    Image(AspectImage),
+}
+impl Target {
+    fn set(&self, paintable: Option<&gdk::Paintable>) {
+        match self {
+            Self::Picture(picture) => picture.set_paintable(paintable),
+            Self::Image(image) => image.set_paintable(paintable.cloned()),
+        }
+    }
+    fn get(&self) -> Option<gdk::Paintable> {
+        match self {
+            Self::Picture(picture) => picture.paintable(),
+            Self::Image(image) => image.paintable(),
+        }
+    }
+}
 
+/// Where the app's one progressive player is shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    Viewer,
+    Bubble,
+}
+
+/// The few controls drawn over a bubble that plays inline: tap to pause or resume, a spinner
+/// while buffering, a thin progress line (played and playable) and "Not verified yet".
+struct InlineControls {
+    root: gtk::Overlay,
+    tap: gtk::Box,
+    play: gtk::Button,
+    spinner: adw::Spinner,
+    line: gtk::DrawingArea,
+    /// Played and playable, as fractions of the duration.
+    progress: Rc<Cell<(f64, f64)>>,
+}
+
+impl InlineControls {
+    fn new(slot: &Weak<RefCell<SlotState>>, id: &str, round: bool) -> Self {
+        let tap = gtk::Box::builder()
+            .accessible_role(gtk::AccessibleRole::Button)
+            .focusable(true)
+            .hexpand(true)
+            .vexpand(true)
+            .build();
+        let click = gtk::GestureClick::new();
+        {
+            let (slot, id) = (slot.clone(), id.to_owned());
+            click.connect_released(move |gesture, _, _, _| {
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                inline_toggle(&slot, &id);
+            });
+        }
+        tap.add_controller(click);
+        let keys = gtk::EventControllerKey::new();
+        {
+            let (slot, id) = (slot.clone(), id.to_owned());
+            keys.connect_key_pressed(move |_, key, _, _| match key {
+                gdk::Key::space | gdk::Key::Return | gdk::Key::KP_Enter => {
+                    inline_toggle(&slot, &id);
+                    glib::Propagation::Stop
+                }
+                _ => glib::Propagation::Proceed,
+            });
+        }
+        tap.add_controller(keys);
+        let play = gtk::Button::from_icon_name("media-playback-start-symbolic");
+        play.add_css_class("osd");
+        play.add_css_class("circular");
+        play.set_tooltip_text(Some("Play"));
+        accessible(&play, "Play");
+        play.set_halign(gtk::Align::Center);
+        play.set_valign(gtk::Align::Center);
+        play.set_visible(false);
+        {
+            let (slot, id) = (slot.clone(), id.to_owned());
+            play.connect_clicked(move |_| inline_toggle(&slot, &id));
+        }
+        let spinner = adw::Spinner::new();
+        spinner.set_size_request(32, 32);
+        spinner.set_halign(gtk::Align::Center);
+        spinner.set_valign(gtk::Align::Center);
+        spinner.set_tooltip_text(Some("Buffering"));
+        accessible(spinner.upcast_ref::<gtk::Widget>(), "Buffering");
+        let progress = Rc::new(Cell::new((0., 0.)));
+        let line = gtk::DrawingArea::builder().accessible_role(gtk::AccessibleRole::ProgressBar).can_target(false).build();
+        accessible(&line, "Playback progress");
+        line.set_visible(false);
+        {
+            let progress = progress.clone();
+            line.set_draw_func(move |_, ctx, width, height| draw_progress(ctx, width, height, progress.get(), round));
+        }
+        if round {
+            // Around the edge, as the round video's own progress ring.
+            line.set_hexpand(true);
+            line.set_vexpand(true);
+        } else {
+            line.set_valign(gtk::Align::End);
+            line.set_height_request(3);
+            line.set_margin_start(8);
+            line.set_margin_end(8);
+            line.set_margin_bottom(6);
+        }
+        let caption = gtk::Label::new(Some("Not verified yet"));
+        caption.add_css_class("caption");
+        caption.add_css_class("osd");
+        caption.set_tooltip_text(Some("The download is checked when it finishes"));
+        caption.set_can_target(true);
+        if round {
+            caption.set_halign(gtk::Align::Center);
+            caption.set_valign(gtk::Align::End);
+            caption.set_margin_bottom(20);
+        } else {
+            caption.set_halign(gtk::Align::Start);
+            caption.set_valign(gtk::Align::Start);
+            caption.set_margin_start(6);
+            caption.set_margin_top(6);
+        }
+        let root = gtk::Overlay::builder().child(&tap).build();
+        root.add_overlay(&line);
+        root.add_overlay(&spinner);
+        root.add_overlay(&play);
+        root.add_overlay(&caption);
+        root.update_property(&[
+            gtk::accessible::Property::Label("Video playback"),
+            gtk::accessible::Property::Description("Not verified yet"),
+        ]);
+        let controls = Self { root, tap, play, spinner, line, progress };
+        controls.starting();
+        controls
+    }
+
+    /// Before the player exists.
+    fn starting(&self) {
+        self.tap.set_tooltip_text(Some("Loading video"));
+        accessible(&self.tap, "Loading video");
+        self.spinner.set_visible(true);
+        self.play.set_visible(false);
+        self.line.set_visible(false);
+    }
+
+    fn refresh(&self, player: &ProgressivePlayer) {
+        let playing = player.wants_play();
+        let label = if playing { "Pause" } else { "Play" };
+        self.tap.set_tooltip_text(Some(label));
+        accessible(&self.tap, label);
+        let waiting = player.waiting();
+        self.spinner.set_visible(waiting);
+        self.play.set_visible(!playing && !waiting);
+        let duration = player.duration_ms();
+        self.line.set_visible(duration > 0);
+        if duration > 0 {
+            let played = player.position_ms().min(duration) as f64 / duration as f64;
+            let playable = player.playable_ms().min(duration) as f64 / duration as f64;
+            self.progress.set((played, playable.max(played)));
+            self.line.update_property(&[
+                gtk::accessible::Property::ValueMax(duration as f64 / 1000.),
+                gtk::accessible::Property::ValueNow(player.position_ms() as f64 / 1000.),
+            ]);
+            self.line.queue_draw();
+        }
+    }
+}
+
+fn draw_progress(ctx: &gtk::cairo::Context, width: i32, height: i32, (played, playable): (f64, f64), round: bool) {
+    let (width, height) = (f64::from(width), f64::from(height));
+    if round {
+        let (x, y) = (width / 2., height / 2.);
+        let radius = x.min(y) - 3.;
+        if radius <= 0. {
+            return;
+        }
+        let start = -std::f64::consts::FRAC_PI_2;
+        ctx.set_line_width(3.);
+        ctx.set_line_cap(gtk::cairo::LineCap::Round);
+        for (amount, alpha) in [(playable, 0.35), (played, 0.82)] {
+            if amount > 0. {
+                ctx.set_source_rgba(1., 1., 1., alpha);
+                ctx.arc(x, y, radius, start, start + amount * std::f64::consts::TAU);
+                let _ = ctx.stroke();
+            }
+        }
+        return;
+    }
+    ctx.set_source_rgba(1., 1., 1., 0.2);
+    ctx.rectangle(0., 0., width, height);
+    let _ = ctx.fill();
+    for (amount, alpha) in [(playable, 0.45), (played, 0.9)] {
+        ctx.set_source_rgba(1., 1., 1., alpha);
+        ctx.rectangle(0., 0., width * amount, height);
+        let _ = ctx.fill();
+    }
+}
+
+/// A chat bubble that plays (or played) a video inline.
+struct Bubble {
+    image: glib::WeakRef<AspectImage>,
+    overlay: glib::WeakRef<gtk::Overlay>,
+    controls: InlineControls,
+    /// What the image showed before, put back when playback stops.
+    poster: Option<gdk::Paintable>,
+}
+
+impl Bubble {
+    fn new(slot: &Weak<RefCell<SlotState>>, id: &str, image: &AspectImage, overlay: &gtk::Overlay, round: bool) -> Self {
+        Self { image: image.downgrade(), overlay: overlay.downgrade(), controls: InlineControls::new(slot, id, round), poster: image.paintable() }
+    }
+    fn image(&self) -> Option<AspectImage> {
+        self.image.upgrade()
+    }
+    fn mount(&self) {
+        if let Some(overlay) = self.overlay.upgrade() {
+            if self.controls.root.parent().is_none() {
+                overlay.add_overlay(&self.controls.root);
+            }
+        }
+    }
+    fn unmount(&self) {
+        if let Some(overlay) = self.overlay.upgrade().filter(|overlay| self.controls.root.parent().as_ref() == Some(overlay.upcast_ref())) {
+            overlay.remove_overlay(&self.controls.root);
+        }
+    }
+    /// Playback stopped: the bubble looks as it did before.
+    fn restore(&self) {
+        self.unmount();
+        if let Some(image) = self.image() {
+            image.set_paintable(self.poster.clone());
+        }
+    }
+}
+
+/// The app's one progressive player.
+struct Current {
+    id: String,
+    account: String,
+    key: String,
+    player: Rc<ProgressivePlayer>,
+    place: Place,
+    /// The bubble it plays in, or that it came from while the viewer shows it.
+    bubble: Option<Bubble>,
+}
+
+/// Play was pressed in a bubble; waiting for the first bytes and the tail decision.
+struct Starting {
+    id: String,
+    account: String,
+    file: Attachment,
+    bubble: Bubble,
+}
+
+/// The bubble's verified player taking over from the progressive one.
+struct Handing {
+    id: String,
+    player: Rc<ProgressivePlayer>,
+    media: gtk::MediaStream,
+    bubble: Bubble,
+    done: Option<Box<dyn FnOnce()>>,
+}
+
+/// What the media viewer has of its own.
 #[derive(Default)]
-struct SlotState {
+struct ViewerState {
+    /// Which viewer this belongs to (see [`Slot::viewer`]).
+    token: u64,
     id: String,
     root: Option<glib::WeakRef<gtk::Overlay>>,
     offer: Option<gtk::Button>,
     /// Play was pressed; waiting for the first bytes and the tail decision.
     starting: bool,
-    player: Option<Rc<ProgressivePlayer>>,
+    /// The bubble a starting video came from, when the viewer was opened on it.
+    origin: Option<Bubble>,
     keys: Option<gtk::EventControllerKey>,
+    binding: Option<glib::Binding>,
     fallback: Option<Fallback>,
     /// When the handover started waiting for the verified player.
     waiting_since: Option<Instant>,
     carry: Option<Carry>,
 }
 
-impl SlotState {
+impl ViewerState {
     fn root(&self) -> Option<gtk::Overlay> {
         self.root.as_ref().and_then(|root| root.upgrade())
     }
@@ -1007,23 +1345,243 @@ impl SlotState {
             }
         }
     }
-    fn remove_player(&mut self) {
-        let root = self.root();
-        if let Some(player) = self.player.take() {
-            if let Some(root) = root.as_ref().filter(|root| player.controls().parent().as_ref() == Some(root.upcast_ref())) {
-                root.remove_overlay(player.controls());
+    /// Show `player`'s controls over the viewer.
+    fn mount(&mut self, player: &Rc<ProgressivePlayer>, root: &gtk::Overlay, status: &gtk::Label) {
+        self.binding = Some(status.bind_property("opacity", player.controls(), "opacity").sync_create().build());
+        root.add_overlay(player.controls());
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = Rc::downgrade(player);
+        keys.connect_key_pressed(move |_, key, _, _| match (key, weak.upgrade()) {
+            (gdk::Key::space, Some(player)) => {
+                player.toggle();
+                glib::Propagation::Stop
             }
+            _ => glib::Propagation::Proceed,
+        });
+        root.add_controller(keys.clone());
+        self.keys = Some(keys);
+    }
+    fn unmount(&mut self, player: &ProgressivePlayer) {
+        let root = self.root();
+        if let Some(root) = root.as_ref().filter(|root| player.controls().parent().as_ref() == Some(root.upcast_ref())) {
+            root.remove_overlay(player.controls());
         }
         if let (Some(keys), Some(root)) = (self.keys.take(), root) {
             root.remove_controller(&keys);
         }
+        if let Some(binding) = self.binding.take() {
+            binding.unbind();
+        }
         self.waiting_since = None;
     }
-    fn reset(&mut self, id: &str) {
-        self.remove_offer();
-        self.remove_player();
-        let root = self.root.take();
-        *self = Self { id: id.into(), root, ..Self::default() };
+}
+
+#[derive(Default)]
+struct SlotState {
+    viewer: ViewerState,
+    current: Option<Current>,
+    starting: Option<Starting>,
+    handing: Option<Handing>,
+    ui: Weak<Ui>,
+    tick: Option<glib::SourceId>,
+    tokens: u64,
+    /// The inline video a new viewer (its token) paused when it was created; it goes on if
+    /// the viewer opens on that video.
+    opening_pause: Option<(u64, String)>,
+}
+
+impl SlotState {
+    fn viewer_player(&self) -> Option<Rc<ProgressivePlayer>> {
+        self.current.as_ref().filter(|current| current.place == Place::Viewer && current.id == self.viewer.id).map(|current| current.player.clone())
+    }
+    fn inline(&self, id: &str) -> Option<&Current> {
+        self.current.as_ref().filter(|current| current.place == Place::Bubble && current.id == id)
+    }
+
+    /// Pause the video playing in its bubble, if any, unless it is `id`. One video at a time:
+    /// nothing plays inline behind a viewer that shows another item.
+    fn pause_inline_except(&mut self, id: Option<&str>) {
+        if let Some(current) = self.current.as_ref().filter(|current| current.place == Place::Bubble && Some(current.id.as_str()) != id) {
+            if current.player.wants_play() {
+                current.player.pause();
+            }
+            if let Some(bubble) = &current.bubble {
+                bubble.controls.refresh(&current.player);
+            }
+        }
+    }
+    /// The viewer `token` shows `id`: a video in its bubble that is not `id` pauses; the one the
+    /// viewer paused when it was created goes on when the viewer opened on it.
+    fn viewer_on(&mut self, token: u64, id: &str) {
+        if let Some((by, paused)) = self.opening_pause.take() {
+            if by == token && paused == id {
+                if let Some(current) = self.inline(id) {
+                    current.player.resume();
+                }
+            }
+        }
+        self.pause_inline_except(Some(id));
+    }
+
+    fn stop_current(&mut self) {
+        let Some(current) = self.current.take() else { return };
+        if current.place == Place::Viewer {
+            self.viewer.unmount(&current.player);
+        }
+        current.player.halt();
+        drop(current.player);
+        if let Some(bubble) = current.bubble {
+            bubble.restore();
+        }
+    }
+    fn cancel_starting(&mut self) {
+        if let Some(starting) = self.starting.take() {
+            starting.bubble.restore();
+        }
+    }
+    fn abort_handing(&mut self) {
+        let Some(mut handing) = self.handing.take() else { return };
+        handing.player.halt();
+        handing.bubble.unmount();
+        handing.media.set_muted(true);
+        handing.media.set_loop(true);
+        if let Some(image) = handing.bubble.image() {
+            image.set_paintable(Some(handing.media.clone().upcast()));
+        }
+        if let Some(done) = handing.done.take() {
+            // Never from inside the slot: `done` may call back into it.
+            glib::idle_add_local_once(done);
+        }
+    }
+    /// Before anything starts playing: whatever played stops, wherever it was.
+    fn stop_all(&mut self) {
+        self.stop_current();
+        self.cancel_starting();
+        self.abort_handing();
+        self.viewer.starting = false;
+        if let Some(origin) = self.viewer.origin.take() {
+            origin.restore();
+        }
+    }
+
+    /// The viewer lets go of its player: back to its bubble when that is still there,
+    /// otherwise it stops.
+    fn release_viewer_player(&mut self) {
+        let Some(player) = self.current.as_ref().filter(|current| current.place == Place::Viewer).map(|current| current.player.clone()) else { return };
+        self.viewer.unmount(&player);
+        let current = self.current.as_mut().expect("checked above");
+        let back = current.bubble.as_ref().filter(|_| player.fallback().is_none()).and_then(|bubble| Some((bubble, bubble.image()?)));
+        match back {
+            Some((bubble, image)) => {
+                player.show_in(Target::Image(image));
+                bubble.mount();
+                bubble.controls.refresh(&player);
+                current.place = Place::Bubble;
+            }
+            None => self.stop_current(),
+        }
+    }
+    /// The viewer stops its player for good (failure or handover).
+    fn drop_viewer_player(&mut self) {
+        if self.current.as_ref().is_some_and(|current| current.place == Place::Viewer) {
+            self.stop_current();
+        }
+        self.viewer.waiting_since = None;
+    }
+    fn reset_viewer(&mut self, id: &str) {
+        self.viewer.remove_offer();
+        self.release_viewer_player();
+        if let Some(origin) = self.viewer.origin.take() {
+            origin.restore();
+        }
+        let (root, token) = (self.viewer.root.take(), self.viewer.token);
+        self.viewer = ViewerState { id: id.into(), root, token, ..ViewerState::default() };
+    }
+
+    /// The viewer shows `id`: a player for it in a bubble moves here, same helper, same position.
+    fn adopt_from_bubble(&mut self, id: &str, root: &gtk::Overlay, picture: &gtk::Picture, status: &gtk::Label) {
+        if let Some(player) = self.inline(id).map(|current| current.player.clone()) {
+            let current = self.current.as_mut().expect("checked above");
+            if let Some(bubble) = &current.bubble {
+                bubble.unmount();
+            }
+            current.place = Place::Viewer;
+            player.show_in(Target::Picture(picture.clone()));
+            self.viewer.mount(&player, root, status);
+            self.viewer.remove_offer();
+            self.viewer.starting = false;
+            self.viewer.fallback = None;
+            status.set_visible(false);
+            player.refresh();
+        } else if self.starting.as_ref().is_some_and(|starting| starting.id == id) {
+            let starting = self.starting.take().expect("checked above");
+            starting.bubble.unmount();
+            self.viewer.remove_offer();
+            self.viewer.starting = true;
+            self.viewer.fallback = None;
+            self.viewer.origin = Some(starting.bubble);
+        }
+    }
+
+    /// One step of the bubble's handover to its verified player.
+    fn step_handing(&mut self) {
+        let Some(handing) = self.handing.as_ref() else { return };
+        let Some(image) = handing.bubble.image() else {
+            self.abort_handing();
+            return;
+        };
+        if handing.media.error().is_some() || handing.player.fallback().is_some() {
+            self.abort_handing();
+            return;
+        }
+        let Step::Ready(carry) = handing.player.hand_over(&handing.media) else { return };
+        let mut handing = self.handing.take().expect("checked above");
+        carry.apply(&handing.media);
+        // Sound on until the end, then the usual muted, looping preview.
+        handing.media.set_loop(false);
+        image.set_paintable(Some(handing.media.clone().upcast()));
+        handing.bubble.unmount();
+        handing.player.halt();
+        drop(handing.player);
+        back_to_preview_at_end(&handing.media, handing.done.take());
+    }
+
+    fn needs_tick(&self) -> bool {
+        self.starting.is_some() || self.handing.is_some() || self.current.as_ref().is_some_and(|current| current.place == Place::Bubble)
+    }
+}
+
+/// When `media` ends: muted and looping again, and `done` is called.
+fn back_to_preview_at_end(media: &gtk::MediaStream, done: Option<Box<dyn FnOnce()>>) {
+    let done = RefCell::new(done);
+    let handler = Rc::new(RefCell::new(None::<glib::SignalHandlerId>));
+    let held = handler.clone();
+    let signal = media.connect_ended_notify(move |media| {
+        if !media.is_ended() {
+            return;
+        }
+        let done = done.borrow_mut().take();
+        media.set_muted(true);
+        media.set_loop(true);
+        media.seek(0);
+        media.play();
+        if let Some(signal) = held.borrow_mut().take() {
+            media.disconnect(signal);
+        }
+        if let Some(done) = done {
+            done();
+        }
+    });
+    handler.replace(Some(signal));
+}
+
+fn inline_toggle(slot: &Weak<RefCell<SlotState>>, id: &str) {
+    let Some(slot) = slot.upgrade() else { return };
+    let Some(player) = slot.borrow().inline(id).map(|current| current.player.clone()) else { return };
+    player.toggle();
+    if let Some(bubble) = slot.borrow().inline(id).and_then(|current| current.bubble.as_ref()) {
+        bubble.controls.refresh(&player);
     }
 }
 
@@ -1043,28 +1601,313 @@ fn head(part: &Path, ranges: &[(u64, u64)]) -> Option<Vec<u8>> {
     Some(head)
 }
 
+enum Readiness {
+    Wait,
+    Fail(Fallback),
+    Go(PathBuf, Container),
+}
+
+/// Whether a started download can be played yet: the first bytes are there and, for a
+/// moov-at-end file, the tail was fetched.
+fn readiness(ui: &Ui, account: &str, file: &Attachment) -> Readiness {
+    let Some(progress) = ui.downloads.borrow().progressive(account, file) else { return Readiness::Wait };
+    match progress.tail {
+        TailState::Refused => Readiness::Fail(Fallback::AfterDownload),
+        TailState::Unknown | TailState::Pending => Readiness::Wait,
+        TailState::NotNeeded | TailState::Fetched => {
+            let Some(head) = head(&progress.part, &progress.ranges) else { return Readiness::Wait };
+            match run::container(&head) {
+                Some(container) => Readiness::Go(progress.part, container),
+                None => Readiness::Fail(Fallback::Status),
+            }
+        }
+    }
+}
+
+fn feed(ui: &Rc<Ui>, account: &str, file: &Attachment) -> impl Fn() -> Feed + 'static {
+    let (weak, account, file) = (Rc::downgrade(ui), account.to_owned(), file.clone());
+    move || download_feed(&weak, &account, &file)
+}
+
+/// Starts the download if it is not running, and asks for the tail. `false` when it cannot.
+fn start_download(ui: &Ui, account: &str, file: &Attachment) -> bool {
+    let running = matches!(ui.downloads.borrow().status(account, file), Some(Status::Running { .. }));
+    if !running {
+        let started = ui.downloads.borrow_mut().start(account, file.clone());
+        if let Err(reason) = started {
+            ui.notice(reason);
+            return false;
+        }
+    }
+    ui.downloads.borrow().want_tail(account, file);
+    true
+}
+
+/// Progressive playback for the whole app (`Ui::progressive`): at most one player, shown in the
+/// media viewer or inline in a chat bubble. Starting playback anywhere stops the previous one.
+#[derive(Clone, Default)]
+pub struct Slot(Rc<RefCell<SlotState>>);
+
+/// The media viewer's handle on the app's [`Slot`].
+pub struct Viewer {
+    slot: Slot,
+    token: u64,
+}
+
 impl Slot {
+    /// A handle for a new media viewer. Only the latest viewer's state is kept. A video playing
+    /// inline pauses now, and goes on (moving into the viewer) only if the viewer opens on it.
+    pub fn viewer(&self) -> Viewer {
+        let mut state = self.0.borrow_mut();
+        state.tokens += 1;
+        let token = state.tokens;
+        // Paused right away; it goes on if this viewer opens on it (see `SlotState::viewer_on`).
+        state.opening_pause = state
+            .current
+            .as_ref()
+            .filter(|current| current.place == Place::Bubble && current.player.wants_play())
+            .map(|current| (token, current.id.clone()));
+        state.pause_inline_except(None);
+        Viewer { slot: self.clone(), token }
+    }
+
+    fn ensure_tick(&self) {
+        let mut state = self.0.borrow_mut();
+        if state.tick.is_some() || !state.needs_tick() {
+            return;
+        }
+        let weak = Rc::downgrade(&self.0);
+        state.tick = Some(glib::timeout_add_local(TICK, move || {
+            let Some(state) = weak.upgrade() else { return glib::ControlFlow::Break };
+            if Slot(state.clone()).inline_tick() {
+                glib::ControlFlow::Continue
+            } else {
+                state.borrow_mut().tick = None;
+                glib::ControlFlow::Break
+            }
+        }));
+    }
+
+    /// Every 100 ms while something plays inline: start a waiting player, refresh the bubble's
+    /// controls, stop on failure, account change or a bubble that is gone, step a handover.
+    fn inline_tick(&self) -> bool {
+        let ui = self.0.borrow().ui.upgrade();
+        let mut notice = None;
+        {
+            let mut guard = self.0.borrow_mut();
+            let state = &mut *guard;
+            if let Some(starting) = state.starting.as_ref() {
+                let image = starting.bubble.image();
+                let next = match (&ui, image) {
+                    (_, None) => Some(Readiness::Fail(Fallback::Status)),
+                    (None, Some(_)) => None,
+                    (Some(ui), Some(_)) if ui.state.borrow().account != starting.account => Some(Readiness::Fail(Fallback::Status)),
+                    (Some(ui), Some(_)) => match ui.downloads.borrow().status(&starting.account, &starting.file) {
+                        Some(Status::Failed(_) | Status::Cancelled | Status::Ready(_)) => Some(Readiness::Fail(Fallback::Status)),
+                        _ => None,
+                    }
+                    .or_else(|| Some(readiness(ui, &starting.account, &starting.file))),
+                };
+                match next {
+                    None | Some(Readiness::Wait) => {}
+                    Some(Readiness::Fail(why)) => {
+                        notice = why.text();
+                        state.cancel_starting();
+                    }
+                    Some(Readiness::Go(part, container)) => {
+                        let starting = state.starting.take().expect("checked above");
+                        let ui = ui.as_ref().expect("matched above");
+                        let image = starting.bubble.image().expect("matched above");
+                        let source = feed(ui, &starting.account, &starting.file);
+                        let player = ProgressivePlayer::new_in(part, container, source, Target::Image(image), "autoaudiosink");
+                        if state.viewer.root().is_some() && state.viewer.id != starting.id {
+                            player.pause();
+                        }
+                        starting.bubble.controls.refresh(&player);
+                        state.stop_current();
+                        state.abort_handing();
+                        state.current = Some(Current {
+                            key: starting.file.key(),
+                            id: starting.id,
+                            account: starting.account,
+                            player,
+                            place: Place::Bubble,
+                            bubble: Some(starting.bubble),
+                        });
+                    }
+                }
+            }
+            if let Some(current) = state.current.as_ref().filter(|current| current.place == Place::Bubble) {
+                let gone = current.bubble.as_ref().and_then(Bubble::image).is_none();
+                let switched = ui.as_ref().is_some_and(|ui| ui.state.borrow().account != current.account);
+                let fallback = current.player.fallback();
+                if gone || switched || fallback.is_some() || current.player.finished() {
+                    notice = notice.or(fallback.and_then(Fallback::text));
+                    state.stop_current();
+                } else if let Some(bubble) = &current.bubble {
+                    bubble.controls.refresh(&current.player);
+                }
+            }
+            state.step_handing();
+        }
+        if let (Some(ui), Some(text)) = (&ui, notice) {
+            ui.notice(text);
+        }
+        self.0.borrow().needs_tick()
+    }
+
+    /// The ▶ in a chat bubble was pressed. Stops whatever played, starts the download if needed,
+    /// asks for the tail, and starts playing once it can (the viewer's rules), with sound, the
+    /// frames drawn in `image`. Pause, a spinner, a progress line and "Not verified yet" are added
+    /// over `overlay` (the bubble's stage) and removed when playback stops. `round`: a round video;
+    /// the image keeps its own round mask. Nothing happens when `id` already plays inline.
+    #[allow(clippy::too_many_arguments)]
+    pub fn play_inline(&self, ui: &Rc<Ui>, account: &str, id: &str, file: &Attachment, image: &AspectImage, overlay: &gtk::Overlay, round: bool) {
+        if self.is_inline(id) || ui.state.borrow().account != account {
+            return;
+        }
+        {
+            let mut state = self.0.borrow_mut();
+            state.ui = Rc::downgrade(ui);
+            state.stop_all();
+        }
+        if !start_download(ui, account, file) {
+            return;
+        }
+        let bubble = Bubble::new(&Rc::downgrade(&self.0), id, image, overlay, round);
+        bubble.mount();
+        self.0.borrow_mut().starting = Some(Starting { id: id.to_owned(), account: account.to_owned(), file: file.clone(), bubble });
+        self.ensure_tick();
+    }
+
+    /// Whether `id` plays (or is starting, or is handing over) in its bubble.
+    pub fn is_inline(&self, id: &str) -> bool {
+        let state = self.0.borrow();
+        state.inline(id).is_some() || state.starting.as_ref().is_some_and(|starting| starting.id == id) || state.handing.as_ref().is_some_and(|handing| handing.id == id)
+    }
+
+    /// The download of `file` is being cancelled (the bubble's ✕): its playback stops, wherever
+    /// it is.
+    pub fn stop_for(&self, account: &str, file: &Attachment) {
+        let key = file.key();
+        let mut state = self.0.borrow_mut();
+        if state.current.as_ref().is_some_and(|current| current.account == account && current.key == key) {
+            state.stop_current();
+        }
+        if state.starting.as_ref().is_some_and(|starting| starting.account == account && starting.file.key() == key) {
+            state.cancel_starting();
+        }
+    }
+
+    /// The bubble of `id` scrolled out of view (`false`): inline playback pauses. Coming back into
+    /// view (`true`) does not resume it.
+    pub fn visible(&self, id: &str, visible: bool) {
+        if visible {
+            return;
+        }
+        let state = self.0.borrow();
+        if let Some(current) = state.inline(id) {
+            current.player.pause();
+            if let Some(bubble) = &current.bubble {
+                bubble.controls.refresh(&current.player);
+            }
+        }
+    }
+
+    /// The download of `id` is `Ready` and the bubble built its verified player (`media`, from
+    /// `InlinePlayback`). `true` when `id` was playing inline: the slot then keeps `media` silent
+    /// and paused while it seeks it to where the progressive player is, shows it in the bubble's
+    /// image with the same volume, mute (sound on) and paused state, loop off, and stops the
+    /// progressive player. When `media` ends it is muted, set to loop and played from the start
+    /// again, and `done` is called. Until then the caller keeps its tile from muting or pausing
+    /// it (set `inline_interactive`, cleared in `done`) and leaves the image's paintable alone.
+    /// `false`: nothing played inline; go on as usual.
+    pub fn take_inline_handover(&self, id: &str, media: &gtk::MediaStream, done: impl FnOnce() + 'static) -> bool {
+        {
+            let mut guard = self.0.borrow_mut();
+            let state = &mut *guard;
+            if state.starting.as_ref().is_some_and(|starting| starting.id == id) {
+                state.cancel_starting();
+                return false;
+            }
+            if state.handing.as_ref().is_some_and(|handing| handing.id == id) {
+                return true;
+            }
+            if state.inline(id).is_none() {
+                return false;
+            }
+            let current = state.current.take().expect("checked above");
+            let bubble = current.bubble.expect("a bubble plays inline");
+            state.abort_handing();
+            state.handing = Some(Handing { id: current.id, player: current.player, media: media.clone(), bubble, done: Some(Box::new(done)) });
+            state.step_handing();
+        }
+        self.ensure_tick();
+        true
+    }
+
+    /// Play `player` inline in a bubble, as `play_inline` does once it can start.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn adopt_inline(&self, id: &str, account: &str, key: &str, player: Rc<ProgressivePlayer>, image: &AspectImage, overlay: &gtk::Overlay, round: bool) {
+        {
+            let mut state = self.0.borrow_mut();
+            state.stop_all();
+            let bubble = Bubble::new(&Rc::downgrade(&self.0), id, image, overlay, round);
+            player.show_in(Target::Image(image.clone()));
+            bubble.mount();
+            bubble.controls.refresh(&player);
+            state.current = Some(Current { id: id.into(), account: account.into(), key: key.into(), player, place: Place::Bubble, bubble: Some(bubble) });
+        }
+        self.ensure_tick();
+    }
+    #[cfg(test)]
+    fn place(&self) -> Option<Place> {
+        self.0.borrow().current.as_ref().map(|current| current.place)
+    }
+    #[cfg(test)]
+    fn player(&self) -> Option<Rc<ProgressivePlayer>> {
+        self.0.borrow().current.as_ref().map(|current| current.player.clone())
+    }
+}
+
+impl Viewer {
+    /// The slot's state, claimed for this viewer: what an earlier viewer left is let go first.
+    fn state(&self) -> std::cell::RefMut<'_, SlotState> {
+        let mut state = self.slot.0.borrow_mut();
+        if state.viewer.token != self.token {
+            state.reset_viewer("");
+            state.viewer.root = None;
+            state.viewer.token = self.token;
+        }
+        state
+    }
+
     /// From the viewer's 100 ms tick, for the current item: a video that is not in the cache.
     /// Shows "Play while downloading", starts the player once pressed, and falls back to the
-    /// download status when it cannot play.
+    /// download status when it cannot play. A video playing in its bubble moves here.
     #[allow(clippy::too_many_arguments)]
     pub fn offer(&self, ui: &Rc<Ui>, account: &str, id: &str, file: &Attachment, root: &gtk::Overlay, picture: &gtk::Picture, status: &gtk::Label) {
-        let mut state = self.0.borrow_mut();
-        if state.id != id {
-            state.reset(id);
+        let mut guard = self.state();
+        let state = &mut *guard;
+        if state.viewer.id != id {
+            state.reset_viewer(id);
         }
-        state.root = Some(root.downgrade());
+        state.viewer.root = Some(root.downgrade());
+        state.ui = Rc::downgrade(ui);
+        state.viewer_on(self.token, id);
+        state.adopt_from_bubble(id, root, picture, status);
         let download = ui.downloads.borrow().status(account, file);
         let gone = matches!(download, Some(Status::Failed(_) | Status::Cancelled));
-        if let Some(player) = state.player.clone() {
+        if let Some(player) = state.viewer_player() {
             match player.fallback() {
                 Some(why) => {
-                    state.remove_player();
-                    state.fallback = Some(why);
+                    state.drop_viewer_player();
+                    state.viewer.fallback = Some(why);
                 }
                 None if gone => {
-                    state.remove_player();
-                    state.fallback = Some(Fallback::Status);
+                    state.drop_viewer_player();
+                    state.viewer.fallback = Some(Fallback::Status);
                 }
                 None => {
                     status.set_visible(false);
@@ -1072,65 +1915,46 @@ impl Slot {
                 }
             }
         }
-        if let Some(why) = state.fallback {
-            state.remove_offer();
+        if let Some(why) = state.viewer.fallback {
+            state.viewer.remove_offer();
             if let Some(text) = why.text() {
                 status.set_text(text);
                 status.set_visible(true);
             }
             return;
         }
-        if state.starting {
-            if gone {
-                state.starting = false;
-                state.fallback = Some(Fallback::Status);
-                return;
-            }
-            let Some(progress) = ui.downloads.borrow().progressive(account, file) else { return };
-            match progress.tail {
-                TailState::Refused => {
-                    state.starting = false;
-                    state.fallback = Some(Fallback::AfterDownload);
-                    status.set_text(Fallback::AfterDownload.text().unwrap_or_default());
+        if state.viewer.starting {
+            let next = if gone { Readiness::Fail(Fallback::Status) } else { readiness(ui, account, file) };
+            match next {
+                Readiness::Wait => {}
+                Readiness::Fail(why) => {
+                    state.viewer.starting = false;
+                    state.viewer.fallback = Some(why);
+                    if let Some(origin) = state.viewer.origin.take() {
+                        origin.restore();
+                    }
+                    if let Some(text) = why.text() {
+                        status.set_text(text);
+                    }
                 }
-                TailState::Unknown | TailState::Pending => {}
-                TailState::NotNeeded | TailState::Fetched => {
-                    let Some(head) = head(&progress.part, &progress.ranges) else { return };
-                    state.starting = false;
-                    let Some(container) = run::container(&head) else {
-                        state.fallback = Some(Fallback::Status);
-                        return;
-                    };
-                    let source = {
-                        let (weak, account, file) = (Rc::downgrade(ui), account.to_owned(), file.clone());
-                        move || download_feed(&weak, &account, &file)
-                    };
-                    let player = ProgressivePlayer::new(progress.part.clone(), container, source, picture, "autoaudiosink");
-                    status.bind_property("opacity", player.controls(), "opacity").sync_create().build();
-                    root.add_overlay(player.controls());
-                    let keys = gtk::EventControllerKey::new();
-                    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-                    let weak = Rc::downgrade(&player);
-                    keys.connect_key_pressed(move |_, key, _, _| match (key, weak.upgrade()) {
-                        (gdk::Key::space, Some(player)) => {
-                            player.toggle();
-                            glib::Propagation::Stop
-                        }
-                        _ => glib::Propagation::Proceed,
-                    });
-                    root.add_controller(keys.clone());
-                    state.keys = Some(keys);
-                    state.player = Some(player);
+                Readiness::Go(part, container) => {
+                    state.viewer.starting = false;
+                    let player = ProgressivePlayer::new(part, container, feed(ui, account, file), picture, "autoaudiosink");
+                    state.stop_current();
+                    state.abort_handing();
+                    state.viewer.mount(&player, root, status);
+                    let bubble = state.viewer.origin.take();
+                    state.current = Some(Current { id: id.to_owned(), account: account.to_owned(), key: file.key(), player, place: Place::Viewer, bubble });
                     status.set_visible(false);
                 }
             }
             return;
         }
         if !(file.video_candidate() && offerable(download.as_ref())) {
-            state.remove_offer();
+            state.viewer.remove_offer();
             return;
         }
-        if state.offer.is_none() {
+        if state.viewer.offer.is_none() {
             let button = gtk::Button::from_icon_name("media-playback-start-symbolic");
             button.add_css_class("osd");
             button.add_css_class("circular");
@@ -1141,47 +1965,65 @@ impl Slot {
             // Below the download status, which is centred too.
             button.set_margin_top(96);
             status.bind_property("opacity", &button, "opacity").sync_create().build();
-            let (slot, weak_ui, account, file) = (Rc::downgrade(&self.0), Rc::downgrade(ui), account.to_owned(), file.clone());
+            let (slot, weak_ui, account, file, token) = (Rc::downgrade(&self.slot.0), Rc::downgrade(ui), account.to_owned(), file.clone(), self.token);
             let id = id.to_owned();
-            button.connect_clicked(move |_| press(&slot, &weak_ui, &account, &id, &file));
+            button.connect_clicked(move |_| press(&slot, token, &weak_ui, &account, &id, &file));
             root.add_overlay(&button);
-            state.offer = Some(button);
+            state.viewer.offer = Some(button);
         }
     }
 
     /// From the viewer's tick once the file is in the cache. While a player for `id` exists, the
     /// verified player is prepared and positioned, and `true` keeps the viewer from showing it
-    /// yet. `false`: go on as usual (and call [`Slot::settle`] after making it active).
+    /// yet. `false`: go on as usual (and call [`Viewer::settle`] after making it active).
     pub fn hand_over(&self, ui: &Rc<Ui>, id: &str, file: &Attachment, path: &Path) -> bool {
-        let mut state = self.0.borrow_mut();
-        if state.id != id {
+        let mut guard = self.state();
+        let state = &mut *guard;
+        if state.viewer.id != id {
             return false;
         }
-        state.remove_offer();
-        state.starting = false;
-        state.fallback = None;
-        let Some(player) = state.player.clone() else { return false };
+        state.viewer_on(self.token, id);
+        state.viewer.remove_offer();
+        state.viewer.starting = false;
+        state.viewer.fallback = None;
+        if let Some(origin) = state.viewer.origin.take() {
+            origin.restore();
+        }
+        // Playing in its bubble while the viewer shows it: the viewer's verified player goes on
+        // from there, and the bubble's stops.
+        if let Some(player) = state.inline(id).map(|current| current.player.clone()) {
+            state.viewer.carry = Some(player.carry());
+            state.stop_current();
+        }
+        if state.handing.as_ref().is_some_and(|handing| handing.id == id) {
+            state.viewer.carry = state.handing.as_ref().map(|handing| handing.player.carry());
+            state.abort_handing();
+        }
+        if state.starting.as_ref().is_some_and(|starting| starting.id == id) {
+            state.cancel_starting();
+        }
+        let Some(player) = state.viewer_player() else { return false };
         if player.fallback().is_some() {
-            state.remove_player();
+            state.drop_viewer_player();
             return false;
         }
         let Some(target) = ui.video(file, path) else {
-            let since = *state.waiting_since.get_or_insert_with(Instant::now);
+            let since = *state.viewer.waiting_since.get_or_insert_with(Instant::now);
             if ui.images.borrow().video_failures.contains_key(&file.key()) || since.elapsed() > Duration::from_secs(20) {
-                state.remove_player();
+                state.drop_viewer_player();
                 return false;
             }
             return true;
         };
         if target.media.error().is_some() {
-            state.remove_player();
+            state.drop_viewer_player();
             return false;
         }
         match player.hand_over(&target.media) {
             Step::Pending => true,
             Step::Ready(carry) => {
-                state.carry = Some(carry);
-                state.remove_player();
+                state.viewer.carry = Some(carry);
+                state.drop_viewer_player();
                 false
             }
         }
@@ -1190,25 +2032,50 @@ impl Slot {
     /// Right after the viewer made the verified player active: carry over position, volume, mute
     /// and the paused state, once.
     pub fn settle(&self, id: &str, media: &gtk::MediaStream) {
-        let mut state = self.0.borrow_mut();
-        if state.id == id {
-            if let Some(carry) = state.carry.take() {
+        let mut state = self.state();
+        if state.viewer.id == id {
+            if let Some(carry) = state.viewer.carry.take() {
                 carry.apply(media);
             }
         }
     }
 
-    /// The viewer moved to `id`: anything for another item stops.
+    /// The viewer moved to `id`: anything for another item stops, or goes back to its bubble.
     pub fn keep_only(&self, id: &str) {
-        let mut state = self.0.borrow_mut();
-        if state.id != id {
-            state.reset(id);
+        {
+            let mut state = self.state();
+            if state.viewer.id != id {
+                state.reset_viewer(id);
+            }
+            state.viewer_on(self.token, id);
         }
+        self.slot.ensure_tick();
     }
 
-    /// The viewer is closing.
+    /// The viewer is closing: its player goes back to the bubble it came from while that is
+    /// still there, otherwise it stops. A video it paused in a bubble stays paused.
     pub fn clear(&self) {
-        self.0.borrow_mut().reset("");
+        {
+            let mut state = self.slot.0.borrow_mut();
+            if state.viewer.token != self.token {
+                return;
+            }
+            state.reset_viewer("");
+            state.viewer.root = None;
+        }
+        self.slot.ensure_tick();
+    }
+
+    /// Show `id` as `offer` does, without a download.
+    #[cfg(test)]
+    fn show(&self, id: &str, root: &gtk::Overlay, picture: &gtk::Picture, status: &gtk::Label) {
+        let mut state = self.state();
+        if state.viewer.id != id {
+            state.reset_viewer(id);
+        }
+        state.viewer.root = Some(root.downgrade());
+        state.viewer_on(self.token, id);
+        state.adopt_from_bubble(id, root, picture, status);
     }
 }
 
@@ -1222,24 +2089,20 @@ fn download_feed(ui: &Weak<Ui>, account: &str, file: &Attachment) -> Feed {
     }
 }
 
-/// "Play while downloading" was pressed: start the download if needed and ask for the tail.
-fn press(slot: &Weak<RefCell<SlotState>>, ui: &Weak<Ui>, account: &str, id: &str, file: &Attachment) {
+/// "Play while downloading" was pressed: stop whatever played, start the download if needed and
+/// ask for the tail.
+fn press(slot: &Weak<RefCell<SlotState>>, token: u64, ui: &Weak<Ui>, account: &str, id: &str, file: &Attachment) {
     let (Some(slot), Some(ui)) = (slot.upgrade(), ui.upgrade()) else { return };
-    if slot.borrow().id != id || ui.state.borrow().account != account {
+    if slot.borrow().viewer.id != id || slot.borrow().viewer.token != token || ui.state.borrow().account != account {
         return;
     }
-    let running = matches!(ui.downloads.borrow().status(account, file), Some(Status::Running { .. }));
-    if !running {
-        let started = ui.downloads.borrow_mut().start(account, file.clone());
-        if let Err(reason) = started {
-            ui.notice(reason);
-            return;
-        }
+    if !start_download(&ui, account, file) {
+        return;
     }
-    ui.downloads.borrow().want_tail(account, file);
     let mut state = slot.borrow_mut();
-    state.remove_offer();
-    state.starting = true;
+    state.stop_all();
+    state.viewer.remove_offer();
+    state.viewer.starting = true;
 }
 
 #[cfg(test)]
@@ -1454,6 +2317,212 @@ mod tests {
             assert!(wait(Duration::from_secs(10), || player.header().is_some() && player.position_ms() + 300 >= target.min(player.playable_ms())));
             assert_eq!(player.fallback(), None);
             assert!(player.position_ms() <= player.playable_ms().max(target));
+        });
+    }
+
+    fn attachment(name: &str) -> Attachment {
+        Attachment {
+            wire_url: format!("https://upload.example.invalid/{name}.mp4"),
+            name: format!("{name}.mp4"),
+            mime: "video/mp4".into(),
+            size: None,
+            width: None,
+            height: None,
+            hashes: Default::default(),
+            manual: false,
+            sticker: false,
+            voice: false,
+        }
+    }
+
+    /// A bubble's image and stage, and a player over the fixture already playing in it.
+    fn playing_inline(slot: &Slot, id: &str, part: &Part) -> (AspectImage, gtk::Overlay, Rc<ProgressivePlayer>) {
+        let image = AspectImage::thumbnail(320, false);
+        let overlay = gtk::Overlay::new();
+        let player = ProgressivePlayer::new_in(part.0.clone(), Container::Mp4, || Feed::Complete, Target::Image(image.clone()), "fakesink");
+        slot.adopt_inline(id, "me@example.org", &attachment(id).key(), player.clone(), &image, &overlay, false);
+        assert!(wait(Duration::from_secs(20), || player.position_ms() >= 300 || player.fallback().is_some()), "inline playback advances");
+        assert_eq!(player.fallback(), None);
+        (image, overlay, player)
+    }
+
+    #[test]
+    #[ignore = "needs a display"]
+    fn progressive_ui_starting_a_second_player_stops_the_first() {
+        on_gtk_thread(|| {
+            let part = Part::new(&fixture("video-with-aac.mp4"));
+            let slot = Slot::default();
+            let (image, overlay, first) = playing_inline(&slot, "first", &part);
+            assert!(first.session_id().is_some());
+            assert!(slot.is_inline("first"));
+            assert!(overlay.observe_children().n_items() > 0, "the inline controls are shown");
+            let (_image, _overlay, second) = playing_inline(&slot, "second", &part);
+            assert!(first.session_id().is_none(), "the first helper was aborted");
+            assert!(first.fallback().is_some());
+            assert!(!slot.is_inline("first") && slot.is_inline("second"));
+            assert!(Rc::ptr_eq(&slot.player().unwrap(), &second));
+            assert_eq!(overlay.observe_children().n_items(), 0, "the first bubble's controls are gone");
+            assert!(image.paintable().is_none(), "the first bubble shows what it showed before");
+            drop(slot);
+        });
+    }
+
+    #[test]
+    #[ignore = "needs a display"]
+    fn progressive_ui_inline_moves_to_the_viewer_and_back() {
+        on_gtk_thread(|| {
+            let part = Part::new(&fixture("video-with-aac.mp4"));
+            let slot = Slot::default();
+            let (image, _overlay, player) = playing_inline(&slot, "clip", &part);
+            let session = player.session_id();
+            let before = player.position_ms();
+            let viewer = slot.viewer();
+            let (root, picture, status) = (gtk::Overlay::new(), gtk::Picture::new(), gtk::Label::new(None));
+            viewer.show("clip", &root, &picture, &status);
+            assert_eq!(slot.place(), Some(Place::Viewer));
+            assert!(Rc::ptr_eq(&slot.player().unwrap(), &player), "the same player");
+            assert_eq!(player.session_id(), session, "the helper was not restarted");
+            assert!(player.position_ms().abs_diff(before) <= 500, "{} ms, was {before} ms", player.position_ms());
+            assert!(player.controls().parent().is_some_and(|parent| parent == root), "the viewer's controls are shown");
+            assert!(!slot.is_inline("clip"));
+            wait(Duration::from_millis(300), || false);
+            assert_eq!(player.session_id(), session);
+            assert!(picture.paintable().is_some(), "frames go to the viewer");
+            // Closing the viewer: back to the bubble, still the same player.
+            viewer.clear();
+            assert_eq!(slot.place(), Some(Place::Bubble));
+            assert!(Rc::ptr_eq(&slot.player().unwrap(), &player));
+            assert_eq!(player.session_id(), session);
+            assert!(player.controls().parent().is_none());
+            assert!(slot.is_inline("clip"));
+            // Again, but the bubble is gone when the viewer closes: it stops.
+            let viewer = slot.viewer();
+            viewer.show("clip", &root, &picture, &status);
+            assert_eq!(slot.place(), Some(Place::Viewer));
+            drop(image);
+            viewer.clear();
+            assert!(slot.player().is_none(), "stopped");
+            assert!(player.session_id().is_none(), "the helper was aborted");
+        });
+    }
+
+    #[test]
+    #[ignore = "needs a display"]
+    fn progressive_ui_cancel_stops_inline_playback() {
+        on_gtk_thread(|| {
+            let part = Part::new(&fixture("video-with-aac.mp4"));
+            let slot = Slot::default();
+            let (_image, overlay, player) = playing_inline(&slot, "clip", &part);
+            // Another file, or another account, is left alone.
+            slot.stop_for("me@example.org", &attachment("other"));
+            slot.stop_for("someone@example.org", &attachment("clip"));
+            assert!(slot.is_inline("clip"));
+            slot.stop_for("me@example.org", &attachment("clip"));
+            assert!(!slot.is_inline("clip") && slot.player().is_none());
+            assert!(player.session_id().is_none(), "the helper was aborted");
+            assert_eq!(overlay.observe_children().n_items(), 0);
+        });
+    }
+
+    #[test]
+    #[ignore = "needs a display"]
+    fn progressive_ui_inline_handover_keeps_position_and_sound() {
+        on_gtk_thread(|| {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/video-with-aac.mp4");
+            let ready = std::thread::spawn(crate::video_ui::initialize).join().unwrap();
+            assert!(ready, "playback initializes");
+            let target = crate::video_ui::Playback::new(crate::downloads::VerifiedFile(std::fs::File::open(&path).unwrap())).expect("the verified player");
+            assert!(wait(Duration::from_secs(15), || target.media.is_prepared()), "the verified player is prepared");
+            let part = Part::new(&std::fs::read(&path).unwrap());
+            let slot = Slot::default();
+            let (image, overlay, player) = playing_inline(&slot, "clip", &part);
+            assert!(wait(Duration::from_secs(20), || player.position_ms() >= 800), "playback advances");
+            assert!(!player.carry().muted, "inline playback has sound");
+            let done = Rc::new(Cell::new(false));
+            let flag = done.clone();
+            assert!(slot.take_inline_handover("clip", &target.media, move || flag.set(true)));
+            // Held still from here while the verified player seeks.
+            let at = player.position_ms();
+            assert!(wait(Duration::from_secs(15), || !slot.is_inline("clip")), "the handover finishes");
+            let now = (target.media.timestamp() / 1000) as u64;
+            assert!(now.abs_diff(at) <= 500, "verified player at {now} ms, progressive at {at} ms");
+            assert!(!target.media.is_muted(), "the sound stays on");
+            assert!(!target.media.is_loop(), "plays to the end");
+            assert!(target.media.is_playing());
+            assert_eq!(image.paintable(), Some(target.media.clone().upcast()), "the bubble shows the verified player");
+            assert!(player.session_id().is_none(), "the helper was stopped");
+            assert_eq!(overlay.observe_children().n_items(), 0, "the inline controls are gone");
+            assert!(!slot.take_inline_handover("clip", &target.media, || {}), "only once");
+            // After the end: the usual muted, looping preview.
+            target.media.seek(target.media.duration().saturating_sub(300_000).max(0));
+            assert!(wait(Duration::from_secs(10), || done.get()), "the end is noticed");
+            assert!(target.media.is_muted() && target.media.is_loop());
+            target.media.pause();
+        });
+    }
+
+    #[test]
+    #[ignore = "needs a display"]
+    fn progressive_ui_out_of_view_pauses_and_stays_paused() {
+        on_gtk_thread(|| {
+            let part = Part::new(&fixture("video-with-aac.mp4"));
+            let slot = Slot::default();
+            let (_image, _overlay, player) = playing_inline(&slot, "clip", &part);
+            slot.visible("other", false);
+            assert!(player.wants_play(), "another bubble does not matter");
+            slot.visible("clip", false);
+            assert!(!player.wants_play(), "paused");
+            let at = player.position_ms();
+            slot.visible("clip", true);
+            wait(Duration::from_millis(600), || false);
+            assert!(!player.wants_play(), "coming back into view does not resume");
+            assert!(player.position_ms().abs_diff(at) <= 150, "stays at {at} ms: {}", player.position_ms());
+            // A tap resumes it.
+            let slot_state = Rc::downgrade(&slot.0);
+            inline_toggle(&slot_state, "clip");
+            assert!(player.wants_play());
+        });
+    }
+
+    #[test]
+    #[ignore = "needs a display"]
+    fn progressive_ui_viewer_on_another_item_pauses_inline() {
+        on_gtk_thread(|| {
+            let part = Part::new(&fixture("video-with-aac.mp4"));
+            let slot = Slot::default();
+            let (_image, _overlay, player) = playing_inline(&slot, "clip", &part);
+            let play_shown = |slot: &Slot| slot.0.borrow().current.as_ref().and_then(|current| current.bubble.as_ref()).is_some_and(|bubble| bubble.controls.play.is_visible());
+            // Creating a viewer pauses it at once.
+            let viewer = slot.viewer();
+            assert!(!player.wants_play(), "paused when the viewer is created");
+            viewer.keep_only("other");
+            assert!(!player.wants_play() && slot.place() == Some(Place::Bubble));
+            let (root, picture, status) = (gtk::Overlay::new(), gtk::Picture::new(), gtk::Label::new(None));
+            viewer.show("other", &root, &picture, &status);
+            wait(Duration::from_millis(300), || false);
+            assert!(!player.wants_play(), "stays paused while the viewer shows another item");
+            // Closing the viewer does not resume it; the centre Play button shows.
+            viewer.clear();
+            wait(Duration::from_millis(300), || false);
+            assert!(!player.wants_play());
+            assert_eq!(slot.place(), Some(Place::Bubble));
+            assert!(play_shown(&slot), "the Play button is shown");
+            // A viewer opening on the same video: it goes on, in the viewer.
+            inline_toggle(&Rc::downgrade(&slot.0), "clip");
+            assert!(player.wants_play());
+            let viewer = slot.viewer();
+            assert!(!player.wants_play());
+            viewer.keep_only("clip");
+            viewer.show("clip", &root, &picture, &status);
+            assert!(player.wants_play(), "resumed");
+            assert_eq!(slot.place(), Some(Place::Viewer));
+            // Swiping to another item: back to the bubble, paused.
+            viewer.keep_only("other");
+            assert_eq!(slot.place(), Some(Place::Bubble));
+            assert!(!player.wants_play(), "paused behind a viewer on another item");
+            assert!(play_shown(&slot));
+            viewer.clear();
+            assert!(!player.wants_play());
         });
     }
 }
