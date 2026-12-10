@@ -739,6 +739,9 @@ mod image_imp {
         pub max_height: Cell<i32>,
         pub borderless: Cell<bool>,
         pub circular: Cell<bool>,
+        /// `invalidate-contents` and `invalidate-size` of `paintable`, so an animated paintable
+        /// (a video sink, a media stream) is redrawn on every frame.
+        pub signals: RefCell<Vec<glib::SignalHandlerId>>,
     }
     #[glib::object_subclass]
     impl ObjectSubclass for AspectImage {
@@ -746,7 +749,11 @@ mod image_imp {
         type Type = super::AspectImage;
         type ParentType = gtk::Widget;
     }
-    impl ObjectImpl for AspectImage {}
+    impl ObjectImpl for AspectImage {
+        fn dispose(&self) {
+            self.obj().watch(None);
+        }
+    }
     impl WidgetImpl for AspectImage {
         fn request_mode(&self) -> gtk::SizeRequestMode {
             gtk::SizeRequestMode::HeightForWidth
@@ -902,8 +909,39 @@ impl AspectImage {
                 self.queue_resize();
             }
         }
+        self.watch(paintable.as_ref());
         self.imp().paintable.replace(paintable);
         self.queue_draw();
+    }
+    /// Follows `paintable`'s changes instead of the old paintable's.
+    fn watch(&self, paintable: Option<&gdk::Paintable>) {
+        let old = self.imp().paintable.borrow().clone();
+        if old.as_ref() == paintable {
+            return;
+        }
+        let signals = self.imp().signals.take();
+        if let Some(old) = old {
+            for signal in signals {
+                old.disconnect(signal);
+            }
+        }
+        let Some(paintable) = paintable else { return };
+        let image = self.downgrade();
+        let contents = paintable.connect_invalidate_contents(move |_| {
+            if let Some(image) = image.upgrade() {
+                image.queue_draw();
+            }
+        });
+        let image = self.downgrade();
+        let size = paintable.connect_invalidate_size(move |paintable| {
+            let Some(image) = image.upgrade() else { return };
+            let ratio = paintable.intrinsic_aspect_ratio();
+            if !image.imp().cover.get() && !image.imp().circular.get() && ratio > 0. && (image.imp().ratio.replace(ratio) - ratio).abs() > 0.001 {
+                image.queue_resize();
+            }
+            image.queue_draw();
+        });
+        self.imp().signals.replace(vec![contents, size]);
     }
     pub fn thumbnail(width: i32, borderless: bool) -> Self {
         let obj: Self = glib::Object::new();
@@ -1489,5 +1527,50 @@ mod submenu_tests {
         assert_eq!(model.n_items(),2);
         for index in 0..2 {assert!(model.item_link(index,"submenu").is_none());}
         window.destroy();
+    }
+}
+
+#[cfg(test)]
+mod aspect_image_tests {
+    use super::*;
+
+    mod growing {
+        use super::*;
+        /// A paintable that changes, as a video sink's does when its first frame arrives.
+        #[derive(Default)]
+        pub struct Growing(pub Cell<f64>);
+        #[glib::object_subclass]
+        impl ObjectSubclass for Growing {
+            const NAME: &'static str = "MonogramTestGrowingPaintable";
+            type Type = super::Growing;
+            type Interfaces = (gdk::Paintable,);
+        }
+        impl ObjectImpl for Growing {}
+        impl PaintableImpl for Growing {
+            fn snapshot(&self, _: &gdk::Snapshot, _: f64, _: f64) {}
+            fn intrinsic_aspect_ratio(&self) -> f64 {
+                self.0.get()
+            }
+        }
+    }
+    glib::wrapper! {pub struct Growing(ObjectSubclass<growing::Growing>) @implements gdk::Paintable;}
+
+    #[gtk::test]
+    fn aspect_image_follows_an_animated_paintable_and_lets_go_of_it() {
+        gtk::init().expect("GTK initializes");
+        let image = AspectImage::thumbnail(320, false);
+        let video: Growing = glib::Object::new();
+        image.set_paintable(Some(video.clone().upcast()));
+        assert_eq!(image.imp().signals.borrow().len(), 2, "watches contents and size");
+
+        video.imp().0.set(16. / 9.);
+        video.invalidate_size();
+        assert!((image.imp().ratio.get() - 16. / 9.).abs() < 0.001, "takes the new aspect ratio");
+
+        image.set_paintable(None);
+        assert!(image.imp().signals.borrow().is_empty(), "stops watching a replaced paintable");
+        video.imp().0.set(1.);
+        video.invalidate_size();
+        assert!((image.imp().ratio.get() - 16. / 9.).abs() < 0.001, "ignores a paintable it no longer shows");
     }
 }
