@@ -11,11 +11,23 @@
 //! identified from magic bytes and its size is read from the header and bounded *before* any
 //! decoder runs. Exit codes: 2 hardening failed, 3 bad request, 4 unsupported or oversize source,
 //! 5 pipeline failure, 6 source mismatch, 7 output problem.
+//!
+//! `send-probe` and `send` prepare a picture, video or audio file for sending (metadata removal
+//! or compression); see `media_author_send.rs`. Their output may be as large as
+//! `send_prep::MAX_OUTPUT_BYTES`, and `send` re-arms the alarm from the source duration.
 #[path = "../helper_hardening.rs"]
 mod helper_hardening;
 #[path = "../media_authoring.rs"]
 #[allow(dead_code)]
 mod media_authoring;
+#[path = "../send_prep.rs"]
+mod send_prep;
+#[path = "../strip_image.rs"]
+mod strip_image;
+#[path = "../strip_audio.rs"]
+mod strip_audio;
+#[path = "../media_author_send.rs"]
+mod send;
 
 use gstreamer as gst;
 use gst::prelude::*;
@@ -256,7 +268,14 @@ fn main() {
     // GStreamer maps plugins and large frames, so the address-space cap is generous; it still
     // bounds a decoder that a crafted file drives towards unbounded allocation. FSIZE makes the
     // kernel enforce the output limit.
-    if !helper_hardening::harden(6 * 1024 * MIB, 256, limits.max_output_bytes) {
+    // The send modes write a stripped or compressed copy that may be as large as the source.
+    let mode = std::env::args().nth(1);
+    let max_file = if matches!(mode.as_deref(), Some("send-probe" | "send")) {
+        send_prep::MAX_OUTPUT_BYTES
+    } else {
+        limits.max_output_bytes
+    };
+    if !helper_hardening::harden(6 * 1024 * MIB, 256, max_file) {
         std::process::exit(2);
     }
     unsafe {
@@ -277,9 +296,11 @@ fn main() {
     if gst::init().is_err() {
         std::process::exit(5);
     }
-    let result = match std::env::args().nth(1).as_deref() {
+    let result = match mode.as_deref() {
         Some("probe") => probe(&limits),
         Some("run") => run(&limits),
+        Some("send-probe") => send::probe(),
+        Some("send") => send::send(),
         _ => Err(3),
     };
     if let Err(code) = result {
