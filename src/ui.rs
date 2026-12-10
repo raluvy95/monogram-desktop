@@ -79,7 +79,7 @@ pub struct Ui {
     pub replying: RefCell<Option<String>>,
     pub attachments: RefCell<Vec<gio::File>>,
     pub chips: gtk::Box,
-    /// Send as (Compressed / Original), Remove metadata, and the processing before a send.
+    /// The processing (compressing, removing metadata) a send of attachments waits for.
     pub(crate) send_modes: crate::send_modes_ui::SendModes,
     pub selection: gtk::ActionBar,
     pub selection_count: gtk::Label,
@@ -1602,13 +1602,7 @@ impl Ui {
             .propagate_natural_height(true)
             .child(&self.chips)
             .build();
-        attachments.set_hexpand(true);
-        // The Send as button sits at the start of the strip, outside the scrolling cards.
-        let strip = bx(false, 4);
-        strip.add_css_class("attachment-preview-strip");
-        self.install_send_as(&strip);
-        strip.append(&attachments);
-        let attachments = strip;
+        attachments.add_css_class("attachment-preview-strip");
         self.chips
             .bind_property("visible", &attachments, "visible")
             .sync_create()

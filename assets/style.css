@@ -62,7 +62,8 @@
 .attachment-preview-processing { background: alpha(@window_bg_color,.88); border-radius: 12px; padding: 8px; }
 .attachment-preview-error { background: alpha(@error_bg_color,.92); color: @error_fg_color; border-radius: 0 0 12px 12px; padding: 6px; }
 .attachment-preview-error button { color: @error_fg_color; background: alpha(black,.2); }
-.attachment-send-as { margin-end: 2px; }
+.attachment-preview-remove.attachment-sd { margin-end: 0; padding-left: 6px; padding-right: 6px; font-size: 11px; font-weight: 800; }
+.attachment-preview-remove.attachment-sd:checked { background: @accent_bg_color; color: @accent_fg_color; }
 .poll-answer { background: alpha(@window_fg_color,.05); border-radius: 8px; padding: 6px 8px; min-height: 24px; }
 .poll-answer:checked { background: alpha(@accent_bg_color,.2); }
 .wallet-card { background: linear-gradient(120deg,#ff8a16,#f45100); color: white; border-radius: 22px; padding: 28px; min-height: 180px; box-shadow: 0 8px 20px alpha(#bf3600,.16); }

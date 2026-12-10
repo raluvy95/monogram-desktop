@@ -1577,6 +1577,29 @@ impl Ui {
         enabled.bind_property("active",&size,"sensitive").sync_create().build();
         let weak=Rc::downgrade(self);size.connect_value_notify(move|row|{if let Some(ui)=weak.upgrade(){let mb=row.value() as u64;ui.auto_download_limit.set(mb*1024*1024);ui.downloads.borrow_mut().reset_automatic();let _=ui.store.set_pref("auto_download_limit_mb",&mb.to_string());}});
         downloads.add(&enabled);downloads.add(&size);general.add(&downloads);
+        let compression = adw::PreferencesGroup::builder().title("Compression").build();
+        for (title, subtitle, setting) in [
+            ("Video quality", Some("Size of videos sent compressed"), crate::send_modes_ui::VIDEO_QUALITY),
+            ("Picture size", None, crate::send_modes_ui::PICTURE_SIZE),
+            ("Audio quality", None, crate::send_modes_ui::AUDIO_QUALITY),
+        ] {
+            let (key, _, choices) = setting;
+            let shown: Vec<&str> = choices.iter().map(|(_, shown)| *shown).collect();
+            let row = adw::ComboRow::builder().title(title).model(&gtk::StringList::new(&shown)).build();
+            if let Some(subtitle) = subtitle {
+                row.set_subtitle(subtitle);
+            }
+            let current = self.compression_pref(setting);
+            row.set_selected(choices.iter().position(|(value, _)| *value == current).unwrap_or(0) as u32);
+            let weak = Rc::downgrade(self);
+            row.connect_selected_notify(move |row| {
+                if let (Some(ui), Some((value, _))) = (weak.upgrade(), choices.get(row.selected() as usize)) {
+                    let _ = ui.store.set_pref(key, value);
+                }
+            });
+            compression.add(&row);
+        }
+        general.add(&compression);
         let owner = self.state.borrow().account.clone();
         let privacy = adw::PreferencesGroup::builder()
             .title("Privacy and Notifications")
@@ -1697,6 +1720,21 @@ impl Ui {
         });
         clean_links.bind_property("active", &link_rules, "sensitive").sync_create().build();
         privacy.add(&link_rules);
+        let strip_metadata = adw::SwitchRow::builder()
+            .title("Remove metadata from media you send")
+            .subtitle("Location, camera and dates are removed from original pictures, videos and audio. Compressed media never keeps them.")
+            .active(self.store.pref(crate::send_modes_ui::STRIP_PREF, "true") == "true")
+            .build();
+        let weak = Rc::downgrade(self);
+        strip_metadata.connect_active_notify(move |row| {
+            if let Some(ui) = weak.upgrade() {
+                let _ = ui.store.set_pref(
+                    crate::send_modes_ui::STRIP_PREF,
+                    if row.is_active() { "true" } else { "false" },
+                );
+            }
+        });
+        privacy.add(&strip_metadata);
         if !owner.is_empty() {
             let read = adw::SwitchRow::builder()
                 .title("Send read receipts")

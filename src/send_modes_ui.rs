@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Send as (Compressed / Original), Remove metadata and Hide as spoiler for the attachments of the
-//! message being written; editable attachment names; and the processing a send waits for.
+//! The SD (compressed) toggle and the click-to-rename name of each attachment card, and the
+//! processing a send waits for: compressing media, or removing its metadata as Preferences say.
 //!
 //! Processing runs in the confined helper through `media_author_run::prepare_for_send`, one file
 //! at a time, off the main loop. A failure stops the whole send and is shown on the file's card;
 //! nothing ever falls back to the untouched original unless the user picks it for that file.
 
 use crate::{
-    media_author_run::{prepare_for_send, SendMode},
-    send_prep::MediaKind,
+    media_author_run::{prepare_for_send_with, SendMode},
+    send_prep::{Container, MediaKind},
     ui::Ui,
     widgets::*,
 };
@@ -26,22 +26,28 @@ use std::{
 };
 
 const MODE_PREF: &str = "media_send_mode";
+/// Preferences → Privacy: remove metadata from media sent in original quality.
+pub(crate) const STRIP_PREF: &str = "strip_media_metadata";
+/// Preferences → General → Compression: (preference, default, [(stored value, shown)]).
+pub(crate) const VIDEO_QUALITY: (&str, &str, &[(&str, &str)]) =
+    ("compress_video_quality", "720", &[("480", "480p"), ("720", "720p"), ("1080", "1080p")]);
+pub(crate) const PICTURE_SIZE: (&str, &str, &[(&str, &str)]) =
+    ("compress_picture_size", "high", &[("standard", "Standard (1280 px)"), ("high", "High (2560 px)")]);
+pub(crate) const AUDIO_QUALITY: (&str, &str, &[(&str, &str)]) = (
+    "compress_audio_kbps",
+    "128",
+    &[("64", "64 kbit/s"), ("96", "96 kbit/s"), ("128", "128 kbit/s"), ("192", "192 kbit/s")],
+);
 const KIND_KEY: &str = "monogram-media-kind";
 const NAME_KEY: &str = "monogram-upload-name";
 const ORIGINAL_KEY: &str = "monogram-send-original";
+const COMPRESS_KEY: &str = "monogram-compress";
 pub(crate) const SEND_ORIGINAL_LABEL: &str = "Send original with metadata";
+const SD_ON: &str = "Compressed. Click to send in original quality";
+const SD_OFF: &str = "Original quality. Click to compress";
 
-/// The Send as control and the state of a send that is being prepared.
+/// The state of a send that is being prepared.
 pub(crate) struct SendModes {
-    pub(crate) button: gtk::MenuButton,
-    mode_label: gtk::Label,
-    pub(crate) compressed: gtk::CheckButton,
-    pub(crate) original: gtk::CheckButton,
-    pub(crate) strip: gtk::Switch,
-    pub(crate) spoiler: gtk::CheckButton,
-    only_media: gtk::Label,
-    /// Remove metadata as the user left it for Original; Compressed always removes it.
-    strip_choice: Cell<bool>,
     busy: Cell<bool>,
     generation: Cell<u64>,
     cancel: RefCell<Arc<AtomicBool>>,
@@ -49,70 +55,48 @@ pub(crate) struct SendModes {
 
 impl SendModes {
     pub(crate) fn new() -> Self {
-        let compressed = gtk::CheckButton::with_label("Compressed");
-        let original = gtk::CheckButton::with_label("Original");
-        original.set_group(Some(&compressed));
-        compressed.set_active(true);
-        let only_media = wrap("Metadata can only be removed from pictures, videos and audio", "caption dimmed");
-        only_media.set_max_width_chars(32);
-        Self {
-            button: gtk::MenuButton::new(),
-            mode_label: label("Compressed", "heading"),
-            compressed,
-            original,
-            strip: gtk::Switch::new(),
-            spoiler: gtk::CheckButton::with_label("Hide as spoiler"),
-            only_media,
-            strip_choice: Cell::new(true),
-            busy: Cell::new(false),
-            generation: Cell::new(0),
-            cancel: RefCell::new(Arc::new(AtomicBool::new(false))),
-        }
+        Self { busy: Cell::new(false), generation: Cell::new(0), cancel: RefCell::new(Arc::new(AtomicBool::new(false))) }
     }
 
     pub(crate) fn busy(&self) -> bool {
         self.busy.get()
     }
-
-    /// What a send has to do to the media files, if anything.
-    pub(crate) fn processing(&self) -> Option<SendMode> {
-        if self.compressed.is_active() {
-            Some(SendMode::Compress)
-        } else if self.strip_choice.get() {
-            Some(SendMode::Strip)
-        } else {
-            None
-        }
-    }
-
-    fn mode_name(&self) -> &'static str {
-        if self.compressed.is_active() { "compressed" } else { "original" }
-    }
-
-    /// Show the chosen mode on the button and Remove metadata as it applies to it.
-    fn apply(&self) {
-        let compressed = self.compressed.is_active();
-        let shown = if compressed { "Compressed" } else { "Original" };
-        self.mode_label.set_label(shown);
-        self.button.update_property(&[gtk::accessible::Property::Label(&format!("Send as {shown}"))]);
-        self.strip.set_sensitive(!compressed);
-        self.strip.set_active(compressed || self.strip_choice.get());
-    }
 }
 
-/// The kind of media `file` is, from its first bytes, or `None` for anything else and for voice
-/// messages (which are never processed). Cached on the file.
-pub(crate) fn media_kind(file: &gio::File) -> Option<MediaKind> {
+/// What `file` is from its first bytes: its kind and whether it can be sent compressed (a still
+/// JPEG, PNG or WebP, a video, or audio). `None` for anything else and for voice messages, which
+/// are never processed. Cached on the file.
+fn probe(file: &gio::File) -> Option<(MediaKind, bool)> {
     // SAFETY: these keys are only ever set with the types read here.
     if unsafe { file.data::<bool>("monogram-voice-message").is_some_and(|value| *value.as_ref()) } {
         return None;
     }
-    if let Some(cached) = unsafe { file.data::<Option<MediaKind>>(KIND_KEY) } {
+    if let Some(cached) = unsafe { file.data::<Option<(MediaKind, bool)>>(KIND_KEY) } {
         return unsafe { *cached.as_ref() };
     }
-    let kind = file.path().and_then(|path| head(&path)).and_then(|head| crate::send_prep::classify(&head)).map(|(kind, _)| kind);
-    unsafe { file.set_data(KIND_KEY, kind) };
-    kind
+    let found = file.path().and_then(|path| head(&path)).and_then(|head| {
+        let (kind, container) = crate::send_prep::classify(&head)?;
+        let compressible = match (kind, container) {
+            (MediaKind::Image, Container::Jpeg | Container::Png | Container::Webp) => !crate::send_prep::animated(&head),
+            (MediaKind::Image, _) => false,
+            (MediaKind::Video, Container::Mp4 | Container::Matroska) => true,
+            (MediaKind::Video, _) => false,
+            (MediaKind::Audio, _) => true,
+        };
+        Some((kind, compressible))
+    });
+    unsafe { file.set_data(KIND_KEY, found) };
+    found
+}
+
+/// The kind of media `file` is, or `None` for anything else and for voice messages.
+pub(crate) fn media_kind(file: &gio::File) -> Option<MediaKind> {
+    probe(file).map(|(kind, _)| kind)
+}
+
+/// Whether `file` can be sent compressed, so its card offers SD.
+pub(crate) fn compressible(file: &gio::File) -> bool {
+    probe(file).is_some_and(|(_, compressible)| compressible)
 }
 
 fn head(path: &std::path::Path) -> Option<Vec<u8>> {
@@ -127,6 +111,10 @@ fn head(path: &std::path::Path) -> Option<Vec<u8>> {
 
 fn send_original(file: &gio::File) -> bool {
     unsafe { file.data::<bool>(ORIGINAL_KEY).is_some_and(|value| *value.as_ref()) }
+}
+
+fn compress(file: &gio::File) -> bool {
+    unsafe { file.data::<bool>(COMPRESS_KEY).is_some_and(|value| *value.as_ref()) }
 }
 
 /// The first descendant of `root` (or `root` itself) whose widget name is `name`.
@@ -144,32 +132,120 @@ pub(crate) fn named(root: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
     None
 }
 
-/// The click-to-edit name of an attachment card. A committed name is cleaned, keeps the original
-/// extension, and is what the file is sent as.
-pub(crate) fn editable_name(card: &gtk::Overlay, file: &gio::File, name: &str) -> gtk::EditableLabel {
-    let editable = gtk::EditableLabel::new(name);
-    editable.add_css_class("attachment-preview-name");
-    editable.set_widget_name("attachment-name");
-    editable.set_max_width_chars(20);
-    editable.set_tooltip_text(Some("Rename"));
-    editable.update_property(&[gtk::accessible::Property::Label(&format!("Rename {name}"))]);
+/// The name of an attachment card, ellipsized to fit, inside a button: a click, Enter or Space
+/// opens a small popover to rename the file as it will be sent. The full name is its tooltip.
+pub(crate) fn name_label(card: &gtk::Overlay, file: &gio::File, name: &str) -> gtk::Button {
+    let shown = label(name, "attachment-preview-name");
+    shown.set_widget_name("attachment-name");
+    shown.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+    shown.set_max_width_chars(20);
+    shown.set_single_line_mode(true);
+    shown.set_halign(gtk::Align::Start);
+    let button = gtk::Button::new();
+    button.add_css_class("flat");
+    button.add_css_class("attachment-preview-name-button");
+    button.set_widget_name("attachment-name-button");
+    button.set_child(Some(&shown));
+    button.set_halign(gtk::Align::Start);
+    button.set_valign(gtk::Align::End);
+    button.set_tooltip_text(Some(name));
+    button.set_cursor_from_name(Some("pointer"));
+    button.update_property(&[gtk::accessible::Property::Label(&format!("Rename {name}"))]);
     let (original, card_weak, staged) = (name.to_string(), card.downgrade(), file.clone());
-    editable.connect_editing_notify(move |editable| {
-        if editable.is_editing() {
-            return;
+    button.connect_clicked(move |button| {
+        open_rename(button, &original, card_weak.upgrade(), &staged);
+    });
+    button
+}
+
+/// The rename popover of `button`: the name without its extension is selected; Enter keeps the
+/// cleaned name (with the original extension), Escape or closing keeps the old one.
+fn open_rename(button: &gtk::Button, original: &str, card: Option<gtk::Overlay>, staged: &gio::File) {
+    let Some(shown) = button.child().and_downcast::<gtk::Label>() else {
+        return;
+    };
+    let entry = gtk::Entry::new();
+    entry.set_widget_name("attachment-rename-entry");
+    entry.set_text(&shown.label());
+    entry.set_width_chars(24);
+    entry.update_property(&[gtk::accessible::Property::Label("File name")]);
+    let popover = gtk::Popover::new();
+    popover.set_child(Some(&entry));
+    popover.set_parent(button);
+    popover.connect_closed(|popover| {
+        let popover = popover.clone();
+        glib::idle_add_local_once(move || popover.unparent());
+    });
+    let (original, card_weak, staged, popover_weak) = (original.to_string(), card.map(|card| card.downgrade()), staged.clone(), popover.downgrade());
+    let label_weak = shown.downgrade();
+    let button_weak = button.downgrade();
+    entry.connect_activate(move |entry| {
+        let name = crate::attachment_names::edited(&original, &entry.text());
+        if let Some(shown) = label_weak.upgrade() {
+            shown.set_label(&name);
         }
-        let name = crate::attachment_names::edited(&original, &editable.text());
-        if editable.text() != name {
-            editable.set_text(&name);
+        if let Some(button) = button_weak.upgrade() {
+            button.set_tooltip_text(Some(&name));
+            button.update_property(&[gtk::accessible::Property::Label(&format!("Rename {name}"))]);
         }
-        editable.update_property(&[gtk::accessible::Property::Label(&format!("Rename {name}"))]);
-        if let Some(card) = card_weak.upgrade() {
+        if let Some(card) = card_weak.as_ref().and_then(|card| card.upgrade()) {
             card.update_property(&[gtk::accessible::Property::Label(&name)]);
         }
         // SAFETY: read back as a `String` by `send_queue::upload_name`.
         unsafe { staged.set_data(NAME_KEY, name) };
+        if let Some(popover) = popover_weak.upgrade() {
+            popover.popdown();
+        }
     });
-    editable
+    popover.popup();
+    let select = move |entry: &gtk::Entry| {
+        let text = entry.text();
+        let stem = text.rsplit_once('.').filter(|(stem, _)| !stem.is_empty()).map_or(text.as_str(), |(stem, _)| stem);
+        entry.select_region(0, stem.chars().count() as i32);
+    };
+    entry.grab_focus();
+    select(&entry);
+    let entry_weak = entry.downgrade();
+    glib::idle_add_local_once(move || {
+        if let Some(entry) = entry_weak.upgrade() {
+            select(&entry);
+        }
+    });
+}
+
+/// SD on the card of a file that can be compressed: on, the file is sent compressed; off, in
+/// original quality. It starts from the last choice, and a change becomes the next default.
+pub(crate) fn compress_toggle(ui: &Rc<Ui>, file: &gio::File) -> Option<gtk::ToggleButton> {
+    if !compressible(file) {
+        return None;
+    }
+    let on = ui.store.pref(MODE_PREF, "compressed") != "original";
+    // SAFETY: read back as a `bool` by `compress`.
+    unsafe { file.set_data(COMPRESS_KEY, on) };
+    let toggle = gtk::ToggleButton::with_label("SD");
+    toggle.set_widget_name("attachment-sd");
+    toggle.add_css_class("flat");
+    toggle.add_css_class("attachment-preview-remove");
+    toggle.add_css_class("attachment-sd");
+    toggle.set_valign(gtk::Align::Start);
+    toggle.set_active(on);
+    let describe = |toggle: &gtk::ToggleButton| {
+        let text = if toggle.is_active() { SD_ON } else { SD_OFF };
+        toggle.set_tooltip_text(Some(text));
+        toggle.update_property(&[gtk::accessible::Property::Label(text)]);
+    };
+    describe(&toggle);
+    let (weak, staged) = (Rc::downgrade(ui), file.clone());
+    toggle.connect_toggled(move |toggle| {
+        describe(toggle);
+        let on = toggle.is_active();
+        // SAFETY: read back as a `bool` by `compress`.
+        unsafe { staged.set_data(COMPRESS_KEY, on) };
+        if let Some(ui) = weak.upgrade() {
+            let _ = ui.store.set_pref(MODE_PREF, if on { "compressed" } else { "original" });
+        }
+    });
+    Some(toggle)
 }
 
 /// The overlays a card needs while its message is prepared, or after preparing it failed.
@@ -253,95 +329,23 @@ fn discard(paths: impl IntoIterator<Item = PathBuf>) {
 }
 
 impl Ui {
-    /// Build the Send as button and its popover, and put it at the start of `strip`.
-    pub(crate) fn install_send_as(self: &Rc<Self>, strip: &gtk::Box) {
-        let modes = &self.send_modes;
-        let content = bx(true, 6);
-        content.append(&modes.compressed);
-        content.append(&modes.original);
-        content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-        let row = bx(false, 12);
-        let strip_label = text("Remove metadata", "");
-        strip_label.set_hexpand(true);
-        row.append(&strip_label);
-        modes.strip.set_valign(gtk::Align::Center);
-        modes.strip.update_property(&[gtk::accessible::Property::Label("Remove metadata")]);
-        modes.strip.set_tooltip_text(Some("Remove location, camera and other details from the original files"));
-        row.append(&modes.strip);
-        content.append(&row);
-        content.append(&modes.only_media);
-        content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-        content.append(&modes.spoiler);
-        let popover = gtk::Popover::new();
-        popover.set_child(Some(&content));
-        let face = bx(false, 6);
-        face.append(&label("Send as", "dimmed"));
-        face.append(&modes.mode_label);
-        modes.button.set_child(Some(&face));
-        modes.button.set_always_show_arrow(true);
-        modes.button.set_popover(Some(&popover));
-        modes.button.set_tooltip_text(Some("Send As"));
-        modes.button.set_valign(gtk::Align::Center);
-        modes.button.set_visible(false);
-        modes.button.add_css_class("attachment-send-as");
-        let weak = Rc::downgrade(self);
-        modes.compressed.connect_toggled(move |_| {
-            if let Some(ui) = weak.upgrade() {
-                ui.send_modes.apply();
-            }
-        });
-        let weak = Rc::downgrade(self);
-        modes.strip.connect_active_notify(move |switch| {
-            if let Some(ui) = weak.upgrade() {
-                if !ui.send_modes.compressed.is_active() {
-                    ui.send_modes.strip_choice.set(switch.is_active());
-                }
-            }
-        });
-        let action = self.composer_spoiler.clone();
-        modes.spoiler.connect_toggled(move |check| {
-            let now = action.state().and_then(|v| v.get::<bool>()).unwrap_or(false);
-            if now != check.is_active() {
-                action.change_state(&check.is_active().to_variant());
-            }
-        });
-        let check = modes.spoiler.downgrade();
-        self.composer_spoiler.connect_state_notify(move |action| {
-            let on = action.state().and_then(|v| v.get::<bool>()).unwrap_or(false);
-            if let Some(check) = check.upgrade().filter(|check| check.is_active() != on) {
-                check.set_active(on);
-            }
-        });
-        strip.append(&modes.button);
-        self.reset_send_modes();
-    }
-
-    /// Show Send as only when the message has media, and the note about other files.
-    pub(crate) fn refresh_send_as(&self) {
-        let attachments = self.attachments.borrow();
-        let media = attachments.iter().filter(|file| media_kind(file).is_some()).count();
-        self.send_modes.button.set_visible(media > 0);
-        self.send_modes.only_media.set_visible(media < attachments.len());
-    }
-
-    /// A new message: stop any preparation, take the mode from the preference and turn Remove
-    /// metadata back on.
+    /// A new message or conversation: stop any preparation in flight.
     pub(crate) fn reset_send_modes(&self) {
-        let modes = &self.send_modes;
-        if modes.busy.get() {
+        if self.send_modes.busy.get() {
             self.stop_processing();
         }
-        modes.strip_choice.set(true);
-        let original = self.store.pref(MODE_PREF, "compressed") == "original";
-        if original {
-            modes.original.set_active(true);
-        } else {
-            modes.compressed.set_active(true);
-        }
-        modes.apply();
-        let spoiler = self.composer_spoiler.state().and_then(|v| v.get::<bool>()).unwrap_or(false);
-        modes.spoiler.set_active(spoiler);
-        self.refresh_send_as();
+    }
+
+    /// A compression preference as stored, or its default when the stored value is unknown.
+    pub(crate) fn compression_pref(&self, (key, default, choices): (&str, &str, &[(&str, &str)])) -> String {
+        let stored = self.store.pref(key, default);
+        if choices.iter().any(|(value, _)| *value == stored) { stored } else { default.to_string() }
+    }
+
+    /// Video quality, picture size and audio quality for compressing, as Preferences say: the
+    /// values `send_prep::Quality::from_prefs` takes.
+    pub(crate) fn compression_prefs(&self) -> (String, String, String) {
+        (self.compression_pref(VIDEO_QUALITY), self.compression_pref(PICTURE_SIZE), self.compression_pref(AUDIO_QUALITY))
     }
 
     /// Cancel from a card: nothing is sent, the attachments stay, prepared files are deleted.
@@ -373,7 +377,6 @@ impl Ui {
         self.send_modes.busy.set(true);
         self.composer.set_sensitive(false);
         self.send_button.set_sensitive(false);
-        self.send_modes.button.set_sensitive(false);
         for card in self.cards() {
             let Some(overlay) = card.downcast_ref::<gtk::Overlay>() else { continue };
             let mut child = overlay.first_child();
@@ -396,7 +399,6 @@ impl Ui {
     fn unfreeze_composer(&self) {
         self.send_modes.busy.set(false);
         self.composer.set_sensitive(true);
-        self.send_modes.button.set_sensitive(true);
         for card in self.cards() {
             let Some(overlay) = card.downcast_ref::<gtk::Overlay>() else { continue };
             let mut child = overlay.first_child();
@@ -450,43 +452,42 @@ impl Ui {
         }
     }
 
-    fn remember_send_mode(&self) {
-        let _ = self.store.set_pref(MODE_PREF, self.send_modes.mode_name());
-    }
-
-    /// Send the staged `files` with `caption`, compressing them or removing their metadata first
-    /// as Send as says. Without media, or with Original and metadata kept, they go as they are.
+    /// Send the staged `files` with `caption`. A file with SD on is compressed first; other media
+    /// lose their metadata when Preferences → Privacy says so; everything else goes as it is.
     pub(crate) fn send_attachments(self: &Rc<Self>, files: Vec<gio::File>, caption: &str) {
         if self.send_modes.busy.get() {
             return;
         }
-        let has_media = files.iter().any(|file| media_kind(file).is_some());
-        let mode = self.send_modes.processing();
-        let jobs: Vec<usize> = match mode {
-            Some(_) => files
-                .iter()
-                .enumerate()
-                .filter(|(_, file)| media_kind(file).is_some() && !send_original(file))
-                .map(|(index, _)| index)
-                .collect(),
-            None => Vec::new(),
+        let strip = self.store.pref(STRIP_PREF, "true") == "true";
+        let quality = {
+            let (v, p, a) = self.compression_prefs();
+            crate::send_prep::Quality::from_prefs(&v, &p, &a)
         };
-        let Some(mode) = mode.filter(|_| !jobs.is_empty()) else {
-            if self.queue_local_files(files, caption, false, true) {
-                if has_media {
-                    self.remember_send_mode();
+        let jobs: Vec<(usize, SendMode)> = files
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| media_kind(file).is_some() && !send_original(file))
+            .filter_map(|(index, file)| {
+                if compressible(file) && compress(file) {
+                    Some((index, SendMode::Compress))
+                } else {
+                    strip.then_some((index, SendMode::Strip))
                 }
+            })
+            .collect();
+        if jobs.is_empty() {
+            if self.queue_local_files(files, caption, false, true) {
                 self.reset_send_modes();
             }
             return;
-        };
+        }
         let generation = self.send_modes.generation.get() + 1;
         self.send_modes.generation.set(generation);
         let cancel = Arc::new(AtomicBool::new(false));
         self.send_modes.cancel.replace(cancel.clone());
         self.freeze_composer();
         for index in 0..files.len() {
-            if jobs.contains(&index) {
+            if jobs.iter().any(|(job, _)| *job == index) {
                 self.card_status(index, "Waiting…", None);
             } else {
                 self.card_status(index, "Sent as is", None);
@@ -501,15 +502,15 @@ impl Ui {
         glib::spawn_future_local(async move {
             let current = move |weak: &std::rc::Weak<Ui>| weak.upgrade().filter(|ui| ui.send_modes.generation.get() == generation);
             let dir = crate::picture_editor_ui::temporary_copies_dir();
-            let mut prepared: Vec<(usize, PathBuf, &'static str)> = Vec::new();
-            for &index in &jobs {
+            let mut prepared: Vec<(usize, SendMode, PathBuf, &'static str)> = Vec::new();
+            for &(index, mode) in &jobs {
                 let Some(ui) = current(&weak) else {
-                    discard(prepared.into_iter().map(|(_, path, _)| path));
+                    discard(prepared.into_iter().map(|(_, _, path, _)| path));
                     return;
                 };
                 let source = files[index].path();
                 let (Some(source), Some(dir)) = (source, dir.clone()) else {
-                    discard(prepared.into_iter().map(|(_, path, _)| path));
+                    discard(prepared.into_iter().map(|(_, _, path, _)| path));
                     ui.unfreeze_composer();
                     ui.card_error(index, "This file could not be prepared for sending");
                     return;
@@ -528,22 +529,22 @@ impl Ui {
                 };
                 let worker_cancel = cancel.clone();
                 let result = gio::spawn_blocking(move || {
-                    prepare_for_send(&source, mode, &dir, &|| worker_cancel.load(Ordering::Relaxed), &|permille| {
+                    prepare_for_send_with(&source, mode, &dir, &|| worker_cancel.load(Ordering::Relaxed), &|permille| {
                         progress.store(permille, Ordering::Relaxed)
-                    })
+                    }, quality)
                     .map(|prepared| (prepared.path, prepared.extension))
                 })
                 .await
                 .unwrap_or(Err("This file could not be prepared for sending"));
                 ticker.remove();
                 let Some(ui) = current(&weak) else {
-                    discard(prepared.into_iter().map(|(_, path, _)| path).chain(result.ok().map(|(path, _)| path)));
+                    discard(prepared.into_iter().map(|(_, _, path, _)| path).chain(result.ok().map(|(path, _)| path)));
                     return;
                 };
                 match result {
-                    Ok((path, extension)) => prepared.push((index, path, extension)),
+                    Ok((path, extension)) => prepared.push((index, mode, path, extension)),
                     Err(reason) => {
-                        discard(prepared.into_iter().map(|(_, path, _)| path));
+                        discard(prepared.into_iter().map(|(_, _, path, _)| path));
                         ui.unfreeze_composer();
                         ui.card_error(index, reason);
                         return;
@@ -551,7 +552,7 @@ impl Ui {
                 }
             }
             let Some(ui) = current(&weak) else {
-                discard(prepared.into_iter().map(|(_, path, _)| path));
+                discard(prepared.into_iter().map(|(_, _, path, _)| path));
                 return;
             };
             ui.unfreeze_composer();
@@ -560,11 +561,11 @@ impl Ui {
                 state.account == account && state.current().jid == peer
             };
             if !still_here {
-                discard(prepared.into_iter().map(|(_, path, _)| path));
+                discard(prepared.into_iter().map(|(_, _, path, _)| path));
                 return;
             }
             let mut outgoing = files.clone();
-            for (index, path, extension) in &prepared {
+            for (index, mode, path, extension) in &prepared {
                 let name = crate::send_queue::upload_name(&files[*index]);
                 let name = match mode {
                     SendMode::Compress => crate::attachment_names::with_extension(&name, extension),
@@ -577,11 +578,10 @@ impl Ui {
             }
             if ui.queue_local_files(outgoing, &caption, false, true) {
                 // Edited copies that were replaced by their processed version are not needed.
-                discard(prepared.iter().filter_map(|(index, _, _)| files[*index].path()));
-                ui.remember_send_mode();
+                discard(prepared.iter().filter_map(|(index, _, _, _)| files[*index].path()));
                 ui.reset_send_modes();
             } else {
-                discard(prepared.into_iter().map(|(_, path, _)| path));
+                discard(prepared.into_iter().map(|(_, _, path, _)| path));
             }
         });
     }
@@ -593,6 +593,8 @@ mod tests {
     use crate::model::{Account, State};
 
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\x0aIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01\x0d\x0a\x2d\xb4\x00\x00\x00\x00IEND\xaeB\x60\x82";
+    const MP4: &[u8] = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2";
+    const GIF: &[u8] = b"GIF89a\x01\x00\x01\x00\x00\x00\x00;";
 
     #[test]
     fn a_file_is_media_by_its_header_and_voice_messages_never_are() {
@@ -602,12 +604,22 @@ mod tests {
         std::fs::write(&png, PNG).unwrap();
         let text = dir.join("picture.png");
         std::fs::write(&text, b"just words").unwrap();
+        let gif = dir.join("loop.gif");
+        std::fs::write(&gif, GIF).unwrap();
+        let video = dir.join("clip.bin");
+        std::fs::write(&video, MP4).unwrap();
         assert_eq!(media_kind(&gio::File::for_path(&png)), Some(MediaKind::Image));
+        assert!(compressible(&gio::File::for_path(&png)));
+        assert_eq!(media_kind(&gio::File::for_path(&gif)), Some(MediaKind::Image));
+        assert!(!compressible(&gio::File::for_path(&gif)), "a GIF is never compressed");
+        assert!(compressible(&gio::File::for_path(&video)));
         assert_eq!(media_kind(&gio::File::for_path(&text)), None);
+        assert!(!compressible(&gio::File::for_path(&text)));
         assert_eq!(media_kind(&gio::File::for_path(dir.join("missing.png"))), None);
         let voice = gio::File::for_path(&png);
         unsafe { voice.set_data("monogram-voice-message", true) };
         assert_eq!(media_kind(&voice), None);
+        assert!(!compressible(&voice));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -664,80 +676,159 @@ mod tests {
         ui.state.borrow().current().messages.iter().filter_map(|m| m.upload.as_ref().map(|u| u.name.clone())).collect()
     }
 
+    fn sd(ui: &Ui, index: usize) -> Option<gtk::ToggleButton> {
+        named(&card(ui, index), "attachment-sd").and_downcast::<gtk::ToggleButton>()
+    }
+
     #[gtk::test]
     #[ignore = "requires a native display"]
-    fn send_as_appears_only_for_media() {
+    fn sd_appears_only_on_files_that_can_be_compressed() {
         let ui = open_ui("com.negzero.SendModesVisible");
-        assert!(ui.stage_attachment_files(vec![file("notes.txt", b"plain text")]));
+        let voice = file("voice.ogg", b"OggS\x00\x02");
+        unsafe { voice.set_data("monogram-voice-message", true) };
+        assert!(ui.stage_attachment_files(vec![
+            file("dot.png", PNG),
+            file("clip.mp4", MP4),
+            file("notes.txt", b"plain text"),
+            file("loop.gif", GIF),
+            voice,
+        ]));
         settle();
-        assert!(!ui.send_modes.button.is_visible(), "nothing to compress in a text file");
-        assert!(ui.stage_attachment_files(vec![file("dot.png", PNG)]));
-        settle();
-        assert!(ui.send_modes.button.is_visible(), "a real picture can be sent compressed");
-        assert!(ui.send_modes.only_media.property::<bool>("visible"), "the text file is explained in the popover");
+        assert!(sd(&ui, 0).is_some(), "a still picture can be compressed");
+        assert!(sd(&ui, 1).is_some(), "a video can be compressed");
+        assert!(sd(&ui, 2).is_none(), "nothing to compress in a text file");
+        assert!(sd(&ui, 3).is_none(), "GIFs are sent as they are");
+        assert!(sd(&ui, 4).is_none(), "voice messages are never processed");
         ui.window.close();
     }
 
     #[gtk::test]
     #[ignore = "requires a native display"]
-    fn the_mode_comes_from_the_preference_and_remove_metadata_starts_on() {
+    fn sd_starts_from_the_last_choice_and_remembers_a_change() {
         let ui = open_ui("com.negzero.SendModesPreference");
         ui.store.set_pref(MODE_PREF, "original").unwrap();
-        ui.reset_send_modes();
-        assert!(ui.send_modes.original.is_active());
-        assert_eq!(ui.send_modes.mode_label.label(), "Original");
-        assert!(ui.send_modes.strip.is_active() && ui.send_modes.strip.is_sensitive());
-        ui.send_modes.strip.set_active(false);
-        assert_eq!(ui.send_modes.processing(), None);
-        ui.send_modes.compressed.set_active(true);
-        assert!(ui.send_modes.strip.is_active(), "compressing always removes metadata");
-        assert!(!ui.send_modes.strip.is_sensitive());
-        assert_eq!(ui.send_modes.processing(), Some(SendMode::Compress));
-        ui.send_modes.original.set_active(true);
-        assert!(!ui.send_modes.strip.is_active(), "the choice for Original is kept within a message");
-        ui.reset_send_modes();
-        assert!(ui.send_modes.strip.is_active(), "a new message starts with metadata removed");
-        assert_eq!(ui.store.pref(MODE_PREF, ""), "original", "Remove metadata is never saved, the mode only on send");
+        assert!(ui.stage_attachment_files(vec![file("dot.png", PNG)]));
+        settle();
+        let toggle = sd(&ui, 0).expect("SD");
+        assert!(!toggle.is_active());
+        assert_eq!(toggle.tooltip_text().as_deref(), Some(SD_OFF));
+        toggle.set_active(true);
+        assert_eq!(toggle.tooltip_text().as_deref(), Some(SD_ON));
+        assert_eq!(ui.store.pref(MODE_PREF, ""), "compressed");
+        assert!(compress(&ui.attachments.borrow()[0]));
+        assert!(ui.stage_attachment_files(vec![file("other.png", PNG)]));
+        settle();
+        assert!(sd(&ui, 1).expect("SD").is_active(), "a new card starts compressed again");
         ui.window.close();
     }
 
     #[gtk::test]
     #[ignore = "requires a native display"]
-    fn the_spoiler_check_follows_the_composer_action() {
-        let ui = open_ui("com.negzero.SendModesSpoiler");
-        ui.send_modes.spoiler.set_active(true);
-        assert_eq!(ui.composer_spoiler.state().and_then(|v| v.get::<bool>()), Some(true));
-        ui.composer_spoiler.set_state(&false.to_variant());
-        assert!(!ui.send_modes.spoiler.is_active());
-        ui.window.close();
-    }
-
-    #[gtk::test]
-    #[ignore = "requires a native display"]
-    fn a_renamed_attachment_is_sent_under_its_new_name_and_the_mode_is_remembered() {
+    fn a_renamed_attachment_is_sent_under_its_new_name() {
         let ui = open_ui("com.negzero.SendModesRename");
         live(&ui);
-        ui.store.set_pref(MODE_PREF, "compressed").unwrap();
-        ui.reset_send_modes();
+        ui.store.set_pref(MODE_PREF, "original").unwrap();
+        ui.store.set_pref(STRIP_PREF, "false").unwrap();
         let staged = file("IMG_0001.png", PNG);
         assert!(ui.stage_attachment_files(vec![staged.clone(), file("notes.txt", b"words")]));
-        let name = named(&card(&ui, 0), "attachment-name").and_downcast::<gtk::EditableLabel>().expect("an editable name");
-        name.start_editing();
-        name.set_text("  Beach day/2 ");
-        name.stop_editing(true);
+        settle();
+        let button = named(&card(&ui, 0), "attachment-name-button").and_downcast::<gtk::Button>().expect("a name button");
+        assert!(button.can_focus() && button.is_focusable(), "the name is reachable by keyboard");
+        let name = named(button.upcast_ref(), "attachment-name").and_downcast::<gtk::Label>().expect("a name label");
+        assert_eq!(name.ellipsize(), gtk::pango::EllipsizeMode::Middle);
+        button.emit_clicked();
+        settle();
+        let entry = named(button.upcast_ref(), "attachment-rename-entry").and_downcast::<gtk::Entry>().expect("a rename entry");
+        assert_eq!(entry.text(), "IMG_0001.png");
+        assert_eq!(entry.selection_bounds(), Some((0, 8)), "the name without its extension is selected");
+        entry.set_text("  Beach day/2 ");
+        entry.emit_activate();
         settle();
         let expected = crate::attachment_names::edited("IMG_0001.png", "  Beach day/2 ");
-        assert_eq!(name.text(), expected);
         assert!(expected.ends_with(".png"), "{expected}");
+        assert_eq!(name.label(), expected);
+        assert_eq!(button.tooltip_text().as_deref(), Some(expected.as_str()));
+        assert_eq!(name.ellipsize(), gtk::pango::EllipsizeMode::Middle);
         assert_eq!(crate::send_queue::upload_name(&staged), expected);
-        ui.send_modes.original.set_active(true);
-        ui.send_modes.strip.set_active(false);
+        assert!(named(button.upcast_ref(), "attachment-rename-entry").is_none(), "the popover is gone");
         ui.send();
+        assert!(!ui.send_modes.busy(), "nothing to process");
         settle();
         assert_eq!(uploads(&ui), [expected, "notes.txt".to_string()]);
-        assert_eq!(ui.store.pref(MODE_PREF, ""), "original");
         assert!(ui.attachments.borrow().is_empty());
-        assert!(ui.send_modes.strip.is_active(), "the next message removes metadata again");
+        ui.window.close();
+    }
+
+    #[gtk::test]
+    #[ignore = "requires a native display"]
+    fn a_long_name_stays_inside_its_card() {
+        let ui = open_ui("com.negzero.SendModesLongName");
+        let long = format!("{}.png", "a-very-long-holiday-picture-name".repeat(6));
+        assert!(ui.stage_attachment_files(vec![file(&long, PNG)]));
+        settle();
+        let card = card(&ui, 0);
+        let (_, natural, _, _) = card.measure(gtk::Orientation::Horizontal, -1);
+        assert!(natural <= 180, "the card is {natural} px wide");
+        let name = named(&card, "attachment-name").and_downcast::<gtk::Label>().unwrap();
+        let button = named(&card, "attachment-name-button").and_downcast::<gtk::Button>().unwrap();
+        assert_eq!(button.tooltip_text().as_deref(), Some(long.as_str()));
+        assert!(name.width() <= card.width(), "the name is {} px in a {} px card", name.width(), card.width());
+        assert!(card.width() <= 180, "the card is {} px wide", card.width());
+        ui.window.close();
+    }
+
+    #[gtk::test]
+    #[ignore = "requires a native display"]
+    fn without_sd_or_metadata_removal_a_file_is_sent_unprocessed() {
+        let ui = open_ui("com.negzero.SendModesUnprocessed");
+        live(&ui);
+        ui.store.set_pref(STRIP_PREF, "false").unwrap();
+        assert!(ui.stage_attachment_files(vec![file("dot.png", PNG)]));
+        settle();
+        sd(&ui, 0).expect("SD").set_active(false);
+        ui.send();
+        assert!(!ui.send_modes.busy(), "nothing to process");
+        settle();
+        assert_eq!(uploads(&ui), ["dot.png"]);
+        ui.window.close();
+    }
+
+    fn combo(root: &gtk::Widget, title: &str) -> Option<adw::ComboRow> {
+        if let Some(row) = root.downcast_ref::<adw::ComboRow>().filter(|row| row.title() == title) {
+            return Some(row.clone());
+        }
+        let mut child = root.first_child();
+        while let Some(current) = child {
+            if let Some(found) = combo(&current, title) {
+                return Some(found);
+            }
+            child = current.next_sibling();
+        }
+        None
+    }
+
+    #[gtk::test]
+    #[ignore = "requires a native display"]
+    fn compression_settings_sit_in_general_preferences_and_are_saved() {
+        let ui = open_ui("com.negzero.SendModesCompressionPrefs");
+        ui.store.set_pref(VIDEO_QUALITY.0, "nonsense").unwrap();
+        assert_eq!(ui.compression_prefs(), ("720".to_string(), "high".to_string(), "128".to_string()));
+        ui.preferences();
+        settle();
+        let dialog = ui.window.visible_dialog().and_downcast::<adw::PreferencesDialog>().expect("preferences");
+        let page = dialog.visible_page().expect("a page");
+        assert_eq!(page.downcast_ref::<adw::PreferencesPage>().unwrap().title(), "General");
+        let video = combo(page.upcast_ref(), "Video quality").expect("Video quality");
+        let picture = combo(page.upcast_ref(), "Picture size").expect("Picture size");
+        let audio = combo(page.upcast_ref(), "Audio quality").expect("Audio quality");
+        assert_eq!(video.selected(), 1, "an unknown value shows the default");
+        assert_eq!(picture.selected(), 1);
+        assert_eq!(audio.selected(), 2);
+        video.set_selected(2);
+        picture.set_selected(0);
+        audio.set_selected(3);
+        assert_eq!(ui.compression_prefs(), ("1080".to_string(), "standard".to_string(), "192".to_string()));
+        dialog.close();
         ui.window.close();
     }
 
@@ -747,7 +838,6 @@ mod tests {
         let ui = open_ui("com.negzero.SendModesFailure");
         live(&ui);
         ui.store.set_pref(MODE_PREF, "compressed").unwrap();
-        ui.reset_send_modes();
         let broken = file("broken.png", b"\x89PNG\r\n\x1a\nthis is not a picture at all");
         assert!(ui.stage_attachment_files(vec![file("notes.txt", b"words"), broken]));
         ui.send();

@@ -39,7 +39,6 @@ impl Ui {
             }
             index += 1;
         }
-        self.refresh_send_as();
     }
 
     /// Send `file` earlier (`delta` -1) or later (+1) than its neighbour. The cards follow, and the
@@ -197,10 +196,7 @@ impl Ui {
             }
             card.set_child(Some(&preview));
             // Click the name to rename the file as it will be sent.
-            let name_label = crate::send_modes_ui::editable_name(&card, &file, &name);
-            name_label.set_halign(gtk::Align::Start);
-            name_label.set_valign(gtk::Align::End);
-            card.add_overlay(&name_label);
+            card.add_overlay(&crate::send_modes_ui::name_label(&card, &file, &name));
             if crate::picture_editor_ui::editable(&name) {
                 if let Some(path) = file.path() {
                     let edit = icon_button("document-edit-symbolic", "Edit picture");
@@ -222,7 +218,6 @@ impl Ui {
             }
             let remove = icon_button("window-close-symbolic", "Remove attachment");
             remove.add_css_class("attachment-preview-remove");
-            remove.set_halign(gtk::Align::End);
             remove.set_valign(gtk::Align::Start);
             let weak = Rc::downgrade(self);
             let card_weak = card.downgrade();
@@ -239,7 +234,15 @@ impl Ui {
                 ui.refresh_attachment_order();
                 ui.compose_changed();
             });
-            card.add_overlay(&remove);
+            // Top right: SD (compressed or original quality) where it applies, then remove.
+            let corner = bx(false, 0);
+            corner.set_halign(gtk::Align::End);
+            corner.set_valign(gtk::Align::Start);
+            if let Some(sd) = crate::send_modes_ui::compress_toggle(self, &file) {
+                corner.append(&sd);
+            }
+            corner.append(&remove);
+            card.add_overlay(&corner);
             // Where this file goes in the send order, and the buttons to change it.
             let position = label("", "attachment-preview-position");
             position.set_widget_name("attachment-position");
@@ -371,9 +374,6 @@ mod tests {
     }
     fn card_name(card: &gtk::Widget) -> String {
         fn find(widget: &gtk::Widget) -> Option<String> {
-            if let Some(label) = widget.downcast_ref::<gtk::EditableLabel>().filter(|l| l.has_css_class("attachment-preview-name")) {
-                return Some(label.text().to_string());
-            }
             if let Some(label) = widget.downcast_ref::<gtk::Label>().filter(|l| l.has_css_class("attachment-preview-name")) {
                 return Some(label.label().to_string());
             }
