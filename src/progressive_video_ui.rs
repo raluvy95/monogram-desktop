@@ -2346,6 +2346,100 @@ mod tests {
         (image, overlay, player)
     }
 
+    /// Not a check: plays `MONOGRAM_SAMPLE_VIDEO` (container from its extension) inline in a real
+    /// window while the file grows, then writes what the window shows and the sink's own frame as
+    /// PNGs to `MONOGRAM_SAMPLE_OUT`.
+    #[test]
+    #[ignore = "needs a display and a sample video"]
+    fn progressive_ui_sample_screenshot() {
+        on_gtk_thread(|| {
+            let Ok(source) = std::env::var("MONOGRAM_SAMPLE_VIDEO") else {
+                eprintln!("skipped: set MONOGRAM_SAMPLE_VIDEO and MONOGRAM_SAMPLE_OUT");
+                return;
+            };
+            let source = PathBuf::from(source);
+            let out = PathBuf::from(std::env::var("MONOGRAM_SAMPLE_OUT").unwrap());
+            let container = if source.extension().is_some_and(|e| e == "webm" || e == "mkv") { Container::Matroska } else { Container::Mp4 };
+            let bytes = std::fs::read(&source).unwrap();
+            let part = Part::new(&[]);
+            let ranges = Rc::new(RefCell::new(Vec::<(u64, u64)>::new()));
+            let complete = Rc::new(Cell::new(false));
+            let image = AspectImage::thumbnail(320, false);
+            let overlay = gtk::Overlay::new();
+            overlay.set_child(Some(&image));
+            let window = gtk::Window::new();
+            window.set_default_size(400, 400);
+            window.set_child(Some(&overlay));
+            window.present();
+            let player = {
+                let (ranges, complete) = (ranges.clone(), complete.clone());
+                ProgressivePlayer::new_in(
+                    part.0.clone(),
+                    container,
+                    move || if complete.get() { Feed::Complete } else { Feed::Ranges(ranges.borrow().clone()) },
+                    Target::Image(image.clone()),
+                    "fakesink",
+                )
+            };
+            let slot = Slot::default();
+            slot.adopt_inline("clip", "me@example.org", &attachment("clip").key(), player.clone(), &image, &overlay, false);
+            // The file grows by a twentieth every 300 ms.
+            let step = bytes.len().div_ceil(20);
+            let written = Rc::new(Cell::new(0usize));
+            {
+                let (path, bytes, ranges, written, complete) = (part.0.clone(), bytes.clone(), ranges.clone(), written.clone(), complete.clone());
+                glib::timeout_add_local(Duration::from_millis(300), move || {
+                    let from = written.get();
+                    if from >= bytes.len() {
+                        complete.set(true);
+                        return glib::ControlFlow::Break;
+                    }
+                    let to = (from + step).min(bytes.len());
+                    let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(&path) else { return glib::ControlFlow::Break };
+                    if file.write_all(&bytes[from..to]).and_then(|()| file.flush()).is_err() {
+                        return glib::ControlFlow::Break;
+                    }
+                    written.set(to);
+                    *ranges.borrow_mut() = vec![(0, to as u64)];
+                    glib::ControlFlow::Continue
+                });
+            }
+            let played = wait(Duration::from_secs(60), || player.position_ms() >= 2500 || player.fallback().is_some());
+            eprintln!(
+                "sample: played={played} position={} ms fallback={:?} header={:?} written={} of {}",
+                player.position_ms(),
+                player.fallback(),
+                player.header().map(|h| (h.width, h.height, h.has_audio)),
+                written.get(),
+                bytes.len()
+            );
+            wait(Duration::from_millis(300), || false);
+            let renderer = window.native().unwrap().renderer().unwrap();
+            let save = |paintable: &gdk::Paintable, width: f64, height: f64, name: &str| {
+                let snapshot = gtk::Snapshot::new();
+                paintable.snapshot(&snapshot, width, height);
+                match snapshot.to_node() {
+                    Some(node) => {
+                        renderer.render_texture(&node, None).save_to_png(out.join(name)).unwrap();
+                        eprintln!("sample: wrote {name}");
+                    }
+                    None => eprintln!("sample: {name} is empty"),
+                }
+            };
+            let shown = gtk::WidgetPaintable::new(Some(&window));
+            save(shown.upcast_ref(), f64::from(window.width()), f64::from(window.height()), "window.png");
+            match image.paintable() {
+                Some(frame) => {
+                    eprintln!("sample: image paintable {} {}x{}", frame.type_().name(), frame.intrinsic_width(), frame.intrinsic_height());
+                    save(&frame.current_image(), f64::from(frame.intrinsic_width().max(1)), f64::from(frame.intrinsic_height().max(1)), "frame.png");
+                }
+                None => eprintln!("sample: the image has no paintable"),
+            }
+            drop(slot);
+            window.close();
+        });
+    }
+
     #[test]
     #[ignore = "needs a display"]
     fn progressive_ui_starting_a_second_player_stops_the_first() {

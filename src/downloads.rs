@@ -299,8 +299,17 @@ fn client() -> Result<reqwest::Client, &'static str> {
     client_builder().build().map_err(|_| "HTTPS unavailable")
 }
 pub(crate) fn client_builder() -> reqwest::ClientBuilder {
-    https_client_builder().read_timeout(Duration::from_secs(30))
+    let builder = https_client_builder().read_timeout(Duration::from_secs(30));
+    #[cfg(test)]
+    let builder = match TEST_ROOT.lock().unwrap().as_deref() {
+        Some(pem) => builder.no_proxy().add_root_certificate(reqwest::Certificate::from_pem(pem).unwrap()),
+        None => builder,
+    };
+    builder
 }
+/// Tests only: one more trusted root (PEM) for downloads, for a local HTTPS server.
+#[cfg(test)]
+pub(crate) static TEST_ROOT: Mutex<Option<Vec<u8>>> = Mutex::new(None);
 pub(crate) fn https_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .https_only(true)

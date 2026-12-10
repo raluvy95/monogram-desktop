@@ -834,4 +834,125 @@ pub(crate) mod bubble_progressive_tests {
             drop(server);
         });
     }
+
+    /// A local HTTPS server sending `bytes` at `rate` bytes a second. Returns its port.
+    fn throttled_server(bytes: Vec<u8>, rate: usize) -> (u16, Vec<u8>) {
+        use openssl::{asn1::Asn1Time, bn::BigNum, hash::MessageDigest, pkey::PKey, rsa::Rsa, ssl::{SslAcceptor, SslMethod}, x509::{X509, X509NameBuilder, extension::{BasicConstraints, SubjectAlternativeName}}};
+        use std::io::{Read, Write};
+        let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+        let mut name = X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("CN", "localhost").unwrap();
+        let name = name.build();
+        let mut cert = X509::builder().unwrap();
+        cert.set_version(2).unwrap();
+        cert.set_serial_number(&BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap()).unwrap();
+        cert.set_subject_name(&name).unwrap();
+        cert.set_issuer_name(&name).unwrap();
+        cert.set_pubkey(&key).unwrap();
+        cert.set_not_before(&Asn1Time::days_from_now(0).unwrap()).unwrap();
+        cert.set_not_after(&Asn1Time::days_from_now(1).unwrap()).unwrap();
+        cert.append_extension(BasicConstraints::new().critical().ca().build().unwrap()).unwrap();
+        let san = SubjectAlternativeName::new().dns("localhost").build(&cert.x509v3_context(None, None)).unwrap();
+        cert.append_extension(san).unwrap();
+        cert.sign(&key, MessageDigest::sha256()).unwrap();
+        let cert = cert.build();
+        let mut acceptor = SslAcceptor::mozilla_intermediate(SslMethod::tls()).unwrap();
+        acceptor.set_certificate(&cert).unwrap();
+        acceptor.set_private_key(&key).unwrap();
+        let acceptor = acceptor.build();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for socket in listener.incoming().flatten() {
+                let (acceptor, bytes) = (acceptor.clone(), bytes.clone());
+                std::thread::spawn(move || {
+                    let Ok(mut socket) = acceptor.accept(socket) else { return };
+                    let mut header = Vec::new();
+                    let mut byte = [0];
+                    while !header.ends_with(b"\r\n\r\n") {
+                        if socket.read(&mut byte).ok() != Some(1) {
+                            return;
+                        }
+                        header.push(byte[0]);
+                    }
+                    let header = String::from_utf8_lossy(&header).to_ascii_lowercase();
+                    eprintln!("sample server: {}", header.lines().filter(|l| l.starts_with("get ") || l.starts_with("range")).collect::<Vec<_>>().join(" | "));
+                    let start = header.lines().find_map(|l| l.strip_prefix("range: bytes=")).and_then(|r| r.trim().trim_end_matches('-').parse::<usize>().ok());
+                    let body = match start {
+                        Some(start) => {
+                            let _ = write!(socket, "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{}/{}\r\nConnection: close\r\n\r\n", bytes.len() - start, bytes.len() - 1, bytes.len());
+                            &bytes[start..]
+                        }
+                        None => {
+                            let _ = write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len());
+                            &bytes[..]
+                        }
+                    };
+                    let chunk = (rate / 20).max(1);
+                    for part in body.chunks(chunk) {
+                        if socket.write_all(part).is_err() {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                });
+            }
+        });
+        (port, cert.to_pem().unwrap())
+    }
+
+    /// Not a check: a real bubble for `MONOGRAM_SAMPLE_VIDEO`, downloaded from a local server at
+    /// `MONOGRAM_SAMPLE_RATE` bytes a second; presses its ▶ and writes the window to
+    /// `MONOGRAM_SAMPLE_OUT/bubble-<seconds>.png` every 2 s while it downloads.
+    #[test]
+    #[ignore = "needs a display and a sample video"]
+    fn bubble_progressive_sample_screenshots() {
+        on_gtk_thread(|| {
+            let Ok(source) = std::env::var("MONOGRAM_SAMPLE_VIDEO") else {
+                eprintln!("skipped: set MONOGRAM_SAMPLE_VIDEO and MONOGRAM_SAMPLE_OUT");
+                return;
+            };
+            let source = std::path::PathBuf::from(source);
+            let out = std::path::PathBuf::from(std::env::var("MONOGRAM_SAMPLE_OUT").unwrap());
+            let rate: usize = std::env::var("MONOGRAM_SAMPLE_RATE").ok().and_then(|r| r.parse().ok()).unwrap_or(200_000);
+            let webm = source.extension().is_some_and(|e| e == "webm");
+            let bytes = std::fs::read(&source).unwrap();
+            let (port, pem) = throttled_server(bytes.clone(), rate);
+            *crate::downloads::TEST_ROOT.lock().unwrap() = Some(pem);
+            let ui = fixture("BubbleProgressiveSample");
+            let mut file = video(&format!("https://localhost:{port}/sample.{}", if webm { "webm" } else { "mp4" }), &bytes);
+            if webm {
+                file.mime = "video/webm".into();
+            }
+            let (message, content) = bubble(&ui, file.clone());
+            // In the app's own chat timeline, so the bubble is in the chat's viewport.
+            ui.scroll.set_child(Some(&content));
+            let window = ui.window.clone();
+            window.set_default_size(900, 640);
+            window.present();
+            wait(Duration::from_millis(500), || false);
+            let (play, _) = buttons(&content);
+            assert!(play.is_visible(), "▶ is offered");
+            play.emit_clicked();
+            let renderer = window.native().unwrap().renderer().unwrap();
+            for second in (2..=16).step_by(2) {
+                wait(Duration::from_secs(2), || false);
+                let status = match ui.downloads.borrow().status(OWNER, &file) {
+                    Some(Status::Running { bytes, total, .. }) => format!("running {bytes} of {total:?}"),
+                    Some(Status::Ready(_)) => "ready".into(),
+                    other => format!("{:?}", other.map(|s| std::mem::discriminant(&s))),
+                };
+                eprintln!("sample {second} s: inline={} download={status}", ui.progressive.is_inline(&message.id));
+                let shown = gtk::WidgetPaintable::new(Some(&window));
+                let snapshot = gtk::Snapshot::new();
+                shown.snapshot(&snapshot, f64::from(window.width()), f64::from(window.height()));
+                if let Some(node) = snapshot.to_node() {
+                    renderer.render_texture(&node, None).save_to_png(out.join(format!("bubble-{second:02}.png"))).unwrap();
+                }
+            }
+            window.close();
+            *crate::downloads::TEST_ROOT.lock().unwrap() = None;
+        });
+    }
+
 }
