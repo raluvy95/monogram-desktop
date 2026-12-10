@@ -316,7 +316,7 @@ pub struct Prepared {
     pub size: u64,
     pub hash: Vec<u8>,
 }
-fn name(value: &str) -> String {
+pub(crate) fn name(value: &str) -> String {
     let mut units = 0;
     let text: String = value
         .chars()

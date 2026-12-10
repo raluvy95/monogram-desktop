@@ -119,10 +119,7 @@ impl Ui {
                 unsupported_attachment: true,
                 upload: Some(UploadDraft {
                     uri: file.uri().into(),
-                    name: file
-                        .basename()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "attachment".into()),
+                    name: upload_name(&file),
                     error: None,
                     sticker,
                     voice: voice || unsafe { file.data::<bool>("monogram-voice-message").is_some_and(|value| *value.as_ref()) },
@@ -635,9 +632,30 @@ impl Ui {
     }
 }
 
+/// The name an attachment is sent under: the one the user gave it in the composer
+/// (`monogram-upload-name`), else the file's own name.
+pub(crate) fn upload_name(file: &gtk::gio::File) -> String {
+    // SAFETY: only `send_modes_ui` and the attachment cards set this key, always to a `String`.
+    if let Some(name) = unsafe { file.data::<String>("monogram-upload-name") } {
+        return unsafe { name.as_ref() }.clone();
+    }
+    file.basename()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "attachment".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_upload_name_prefers_the_name_given_in_the_composer() {
+        let file = gtk::gio::File::for_path("/tmp/IMG_0001.JPG");
+        assert_eq!(upload_name(&file), "IMG_0001.JPG");
+        unsafe { file.set_data("monogram-upload-name", String::from("Holiday.JPG")) };
+        assert_eq!(upload_name(&file), "Holiday.JPG");
+        let other = gtk::gio::File::for_path("/tmp/IMG_0001.JPG");
+        assert_eq!(upload_name(&other), "IMG_0001.JPG", "the name belongs to that attachment only");
+    }
     #[test]
     #[ignore = "requires a private GTK display and D-Bus"]
     fn blocked_sends_keep_drafts_and_require_explicit_retry() {

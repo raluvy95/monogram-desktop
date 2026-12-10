@@ -79,6 +79,8 @@ pub struct Ui {
     pub replying: RefCell<Option<String>>,
     pub attachments: RefCell<Vec<gio::File>>,
     pub chips: gtk::Box,
+    /// Send as (Compressed / Original), Remove metadata, and the processing before a send.
+    pub(crate) send_modes: crate::send_modes_ui::SendModes,
     pub selection: gtk::ActionBar,
     pub selection_count: gtk::Label,
     pub selected: RefCell<HashSet<String>>,
@@ -423,6 +425,7 @@ impl Ui {
             replying: RefCell::new(None),
             attachments: RefCell::new(vec![]),
             chips: bx(false, 6),
+            send_modes: crate::send_modes_ui::SendModes::new(),
             selection: gtk::ActionBar::builder().revealed(false).build(),
             selection_count: label("", "heading"),
             selected: RefCell::new(HashSet::new()),
@@ -1599,7 +1602,13 @@ impl Ui {
             .propagate_natural_height(true)
             .child(&self.chips)
             .build();
-        attachments.add_css_class("attachment-preview-strip");
+        attachments.set_hexpand(true);
+        // The Send as button sits at the start of the strip, outside the scrolling cards.
+        let strip = bx(false, 4);
+        strip.add_css_class("attachment-preview-strip");
+        self.install_send_as(&strip);
+        strip.append(&attachments);
+        let attachments = strip;
         self.chips
             .bind_property("visible", &attachments, "visible")
             .sync_create()
@@ -1808,6 +1817,7 @@ impl Ui {
         self.attachments.borrow_mut().clear();
         clear(&self.chips);
         self.chips.set_visible(false);
+        self.reset_send_modes();
         self.load_current();
         let local_avatar=self.local_contacts.borrow().get(&self.state.borrow().current().jid).is_some_and(|contact|contact.avatar.is_some());
         if local_avatar && !self.local_contact_avatars.borrow().contains_key(&self.state.borrow().current().jid) { self.reload_contact_details(); }
@@ -2281,7 +2291,8 @@ impl Ui {
             if files.is_empty() {
                 self.queue_text(&value);
             } else {
-                self.queue_local_files(files, &value, false, true);
+                // Compressing or removing metadata first, when the message has media.
+                self.send_attachments(files, &value);
             }
             return;
         }
@@ -2392,6 +2403,7 @@ impl Ui {
         self.attachments.borrow_mut().clear();
         clear(&self.chips);
         self.chips.set_visible(false);
+        self.reset_send_modes();
         self.cancel_reply();
         self.update_send_button();
         self.save_draft();
