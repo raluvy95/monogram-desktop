@@ -34,6 +34,11 @@ fn offers_play(file: &crate::file_share::Attachment, status: Option<&Status>, in
         && !inline
         && matches!(status, None | Some(Status::Running { .. } | Status::Deferred { .. }))
 }
+/// While the video downloads, tapping the bubble plays it there; the separate ▶ is only for a video
+/// whose download has not started.
+fn plays_on_tap(file: &crate::file_share::Attachment, status: Option<&Status>, inline: bool) -> bool {
+    offers_play(file, status, inline) && matches!(status, Some(Status::Running { .. }))
+}
 impl Ui {
     pub fn attachment_content(self: &Rc<Self>, message: &Message) -> gtk::Box {
         let file = message.attachment.as_ref().unwrap().clone();
@@ -262,11 +267,12 @@ impl Ui {
         play.set_tooltip_text(Some("Play while downloading"));
         play.update_property(&[gtk::accessible::Property::Label("Play while downloading")]);
         play.set_valign(gtk::Align::Center);
-        play.set_visible(offers_play(
-            &file,
-            self.downloads.borrow().status(&owner, &file).as_ref(),
-            self.progressive.is_inline(&id),
-        ));
+        {
+            let status = self.downloads.borrow().status(&owner, &file);
+            let inline = self.progressive.is_inline(&id);
+            play.set_visible(offers_play(&file, status.as_ref(), inline) && !plays_on_tap(&file, status.as_ref(), inline));
+            overlay.set_cursor_from_name(plays_on_tap(&file, status.as_ref(), inline).then_some("pointer"));
+        }
         let row = bx(false, 8);
         row.set_halign(gtk::Align::Center);
         row.append(&action);
@@ -278,6 +284,20 @@ impl Ui {
         status.set_justify(gtk::Justification::Center);
         controls.append(&status);
         overlay.add_overlay(&controls);
+        // A click the download button or the player's own controls did not take.
+        let tap = gtk::GestureClick::new();
+        {
+            let (weak, play, file, owner, id) = (Rc::downgrade(self), play.downgrade(), file.clone(), owner.clone(), id.clone());
+            tap.connect_released(move |gesture, _, _, _| {
+                let (Some(ui), Some(play)) = (weak.upgrade(), play.upgrade()) else { return };
+                let status = ui.downloads.borrow().status(&owner, &file);
+                if plays_on_tap(&file, status.as_ref(), ui.progressive.is_inline(&id)) {
+                    gesture.set_state(gtk::EventSequenceState::Claimed);
+                    play.emit_clicked();
+                }
+            });
+        }
+        overlay.add_controller(tap);
         if file.video_candidate() {
             self.attach_video(message, &actual, &controls, Some(&play));
         } else {
@@ -357,6 +377,7 @@ impl Ui {
         let ring = disk.downgrade();
         let feedback = status.downgrade();
         let offer = play.downgrade();
+        let stage = overlay.downgrade();
         let animating = Rc::new(Cell::new(false));
         let tick_running = Rc::new(Cell::new(false));
         let last_frame = Rc::new(Cell::new(None::<i64>));
@@ -408,7 +429,10 @@ impl Ui {
             // player's own controls stay reachable.
             let inline = ui.progressive.is_inline(&id);
             if let Some(play) = offer.upgrade() {
-                play.set_visible(!preview_error && offers_play(&file, state.as_ref(), inline));
+                play.set_visible(!preview_error && offers_play(&file, state.as_ref(), inline) && !plays_on_tap(&file, state.as_ref(), inline));
+            }
+            if let Some(stage) = stage.upgrade() {
+                stage.set_cursor_from_name((!preview_error && plays_on_tap(&file, state.as_ref(), inline)).then_some("pointer"));
             }
             controls.set_halign(if inline { gtk::Align::End } else { gtk::Align::Center });
             controls.set_valign(if inline { gtk::Align::Start } else { gtk::Align::Center });
@@ -810,6 +834,10 @@ pub(crate) mod bubble_progressive_tests {
             assert!(!offers_play(&video("https://127.0.0.1:9/a.mp4", &bytes), Some(&Status::Ready(root.clone())), false));
             assert!(!offers_play(&video("https://127.0.0.1:9/a.mp4", &bytes), None, true), "hidden while it plays inline");
             assert!(offers_play(&video("https://127.0.0.1:9/a.mp4", &bytes), Some(&Status::Running { bytes: 1, total: None, reconnecting: false }), false));
+            let running = Status::Running { bytes: 1, total: None, reconnecting: false };
+            assert!(plays_on_tap(&video("https://127.0.0.1:9/a.mp4", &bytes), Some(&running), false), "a tap plays a downloading video");
+            assert!(!plays_on_tap(&video("https://127.0.0.1:9/a.mp4", &bytes), None, false), "▶ before the download starts");
+            assert!(!plays_on_tap(&video("https://127.0.0.1:9/a.mp4", &bytes), Some(&running), true), "not while it plays inline");
         });
     }
 
@@ -831,6 +859,37 @@ pub(crate) mod bubble_progressive_tests {
             cancel.emit_clicked();
             assert!(!ui.progressive.is_inline(&message.id), "✕ stops inline playback");
             assert!(matches!(ui.downloads.borrow().status(OWNER, &file), Some(Status::Cancelled)), "✕ still cancels the download");
+            drop(server);
+        });
+    }
+
+    #[test]
+    #[ignore = "needs a display"]
+    fn bubble_progressive_tap_plays_a_downloading_video() {
+        on_gtk_thread(|| {
+            let ui = fixture("BubbleProgressiveTap");
+            // A local server that never answers keeps the download running.
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = server.local_addr().unwrap().port();
+            let file = video(&format!("https://127.0.0.1:{port}/auto.mp4"), b"not downloaded");
+            ui.downloads.borrow_mut().start(OWNER, file.clone()).unwrap();
+            let (message, content) = bubble(&ui, file.clone());
+            // In the chat's own scroller, so the bubble is in the chat's viewport.
+            ui.scroll.set_child(Some(&content));
+            let window = ui.window.clone();
+            window.present();
+            wait(Duration::from_millis(300), || false);
+            let (play, _) = buttons(&content);
+            assert!(!play.is_visible(), "no separate ▶ while it downloads");
+            let stage = find(content.upcast_ref(), &|widget| widget.has_css_class("media-download")).expect("the bubble's stage");
+            assert_eq!(stage.cursor().and_then(|cursor| cursor.name()).as_deref(), Some("pointer"));
+            let tap = stage.observe_controllers().into_iter().flatten().find_map(|controller| controller.downcast::<gtk::GestureClick>().ok()).expect("the tap gesture");
+            tap.emit_by_name::<()>("released", &[&1i32, &10f64, &10f64]);
+            assert!(ui.progressive.is_inline(&message.id), "the tap starts inline playback");
+            assert!(matches!(ui.downloads.borrow().status(OWNER, &file), Some(Status::Running { .. })), "the download goes on");
+            wait(Duration::from_millis(300), || false);
+            assert!(stage.cursor().is_none(), "no pointer while it plays inline");
+            window.close();
             drop(server);
         });
     }

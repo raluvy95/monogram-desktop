@@ -39,8 +39,9 @@ Only after the user presses play on a video whose download is running or not yet
 (a `Deferred` automatic download is started as a manual one):
 
 - in the media viewer, with the full controls and seek bar;
-- in a chat bubble, normal or round, through a Play while downloading button next to the
-  cancel button. It plays in the bubble with sound, with tap to pause, a spinner, a progress
+- in a chat bubble, normal or round. While the video downloads (an automatic download under
+  the size limit, or one the user started), tapping the bubble starts it; before a download
+  has started, a Play while downloading button next to the download button does. It plays in the bubble with sound, with tap to pause, a spinner, a progress
   line (a ring for round videos); there is no seek bar in a bubble.
 
 One progressive video plays at a time across the app (`Ui::progressive`). Starting another
