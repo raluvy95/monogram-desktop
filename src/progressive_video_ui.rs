@@ -457,10 +457,6 @@ impl Controls {
         row.append(&time);
         row.append(&spinner);
         row.append(&mute);
-        let subtitle = gtk::Label::new(Some("Not verified yet"));
-        subtitle.add_css_class("caption");
-        subtitle.add_css_class("dimmed");
-        subtitle.set_tooltip_text(Some("The download is checked when it finishes"));
         let root = gtk::Box::new(gtk::Orientation::Vertical, 2);
         root.add_css_class("osd");
         root.add_css_class("toolbar");
@@ -469,11 +465,7 @@ impl Controls {
         root.set_margin_end(12);
         root.set_margin_bottom(12);
         root.append(&row);
-        root.append(&subtitle);
-        root.update_property(&[
-            gtk::accessible::Property::Label("Video playback"),
-            gtk::accessible::Property::Description("Not verified yet"),
-        ]);
+        root.update_property(&[gtk::accessible::Property::Label("Video playback")]);
         Self { root, play, scale, time, spinner, mute }
     }
 }
@@ -1081,7 +1073,7 @@ pub enum Place {
 }
 
 /// The few controls drawn over a bubble that plays inline: tap to pause or resume, a spinner
-/// while buffering, a thin progress line (played and playable) and "Not verified yet".
+/// while buffering, and a thin progress line (played and playable).
 struct InlineControls {
     root: gtk::Overlay,
     tap: gtk::Box,
@@ -1158,30 +1150,11 @@ impl InlineControls {
             line.set_margin_end(8);
             line.set_margin_bottom(6);
         }
-        let caption = gtk::Label::new(Some("Not verified yet"));
-        caption.add_css_class("caption");
-        caption.add_css_class("osd");
-        caption.set_tooltip_text(Some("The download is checked when it finishes"));
-        caption.set_can_target(true);
-        if round {
-            caption.set_halign(gtk::Align::Center);
-            caption.set_valign(gtk::Align::End);
-            caption.set_margin_bottom(20);
-        } else {
-            caption.set_halign(gtk::Align::Start);
-            caption.set_valign(gtk::Align::Start);
-            caption.set_margin_start(6);
-            caption.set_margin_top(6);
-        }
         let root = gtk::Overlay::builder().child(&tap).build();
         root.add_overlay(&line);
         root.add_overlay(&spinner);
         root.add_overlay(&play);
-        root.add_overlay(&caption);
-        root.update_property(&[
-            gtk::accessible::Property::Label("Video playback"),
-            gtk::accessible::Property::Description("Not verified yet"),
-        ]);
+        root.update_property(&[gtk::accessible::Property::Label("Video playback")]);
         let controls = Self { root, tap, play, spinner, line, progress };
         controls.starting();
         controls
@@ -1758,7 +1731,7 @@ impl Slot {
 
     /// The ▶ in a chat bubble was pressed. Stops whatever played, starts the download if needed,
     /// asks for the tail, and starts playing once it can (the viewer's rules), with sound, the
-    /// frames drawn in `image`. Pause, a spinner, a progress line and "Not verified yet" are added
+    /// frames drawn in `image`. Pause, a spinner and a progress line are added
     /// over `overlay` (the bubble's stage) and removed when playback stops. `round`: a round video;
     /// the image keeps its own round mask. Nothing happens when `id` already plays inline.
     #[allow(clippy::too_many_arguments)]

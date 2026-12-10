@@ -41,7 +41,7 @@ Only after the user presses play on a video whose download is running or not yet
 - in the media viewer, with the full controls and seek bar;
 - in a chat bubble, normal or round, through a Play while downloading button next to the
   cancel button. It plays in the bubble with sound, with tap to pause, a spinner, a progress
-  line (a ring for round videos) and "Not verified yet"; there is no seek bar in a bubble.
+  line (a ring for round videos); there is no seek bar in a bubble.
 
 One progressive video plays at a time across the app (`Ui::progressive`). Starting another
 stops the first. A viewer open on a different item pauses an inline video, and closing the
@@ -185,8 +185,8 @@ seeked accurately (not to a key frame) to the current position, and given the sa
 mute and paused state. When its first frame arrives the viewer swaps paintables and the
 helper is killed.
 
-**Not verified yet.** Until the handover, the viewer's subtitle reads "Not verified yet".
-The spinner and the subtitle are exposed to screen readers. Play, pause and the seek keys
+**No verification label.** Nothing on screen says the file is unverified; the verified player
+takes over at the same position when the download is checked. The spinner is exposed to screen readers. Play, pause and the seek keys
 behave the same before and after the handover.
 
 ## Failures
@@ -224,7 +224,7 @@ path applies.
   in the background, and nothing about upload hosts is stored.
 - The `.part` stays 0600 in a 0700 directory and is removed on any failure, as today.
 - The user can see tampered frames before the tag is checked; this is unavoidable for
-  progressive playback, which is why the viewer says "Not verified yet".
+  progressive playback.
 
 ## Tests
 
