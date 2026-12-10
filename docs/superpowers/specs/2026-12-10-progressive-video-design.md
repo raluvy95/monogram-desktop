@@ -7,8 +7,7 @@ finished. The video is decoded in a sandboxed helper process; the main process o
 hands raw frames and raw samples to GStreamer. Once the download has been authenticated,
 the viewer switches to the existing verified player at the same position.
 
-Out of scope: inline previews in chat bubbles and round videos (they keep waiting for the
-verified file), HTTP Range requests anywhere except the one tail request described below,
+Out of scope: automatic (muted, looping) inline previews of unverified files, HTTP Range requests anywhere except the one tail request described below,
 seeking into bytes that have not been downloaded, and any change on the wire. Sending is
 unchanged; `media_author_send.rs` already writes faststart MP4.
 
@@ -36,8 +35,24 @@ lost at any time, so it is checked on every request and never stored.
 
 ## When it applies
 
-Only in the media viewer, only after the user presses play on a video whose download is
-running or not yet started (a `Deferred` automatic download is started as a manual one).
+Only after the user presses play on a video whose download is running or not yet started
+(a `Deferred` automatic download is started as a manual one):
+
+- in the media viewer, with the full controls and seek bar;
+- in a chat bubble, normal or round, through a Play while downloading button next to the
+  cancel button. It plays in the bubble with sound, with tap to pause, a spinner, a progress
+  line (a ring for round videos) and "Not verified yet"; there is no seek bar in a bubble.
+
+One progressive video plays at a time across the app (`Ui::progressive`). Starting another
+stops the first. A viewer open on a different item pauses an inline video, and closing the
+viewer does not resume it. Opening the viewer on the video that plays inline moves the same
+player into the viewer, keeping the helper and the position; closing the viewer moves it
+back to its bubble if the bubble still exists. Cancelling the download stops playback, and
+scrolling a bubble out of view pauses it.
+
+In a bubble, the verified player takes over at the same position with sound until the end,
+then returns to the usual muted looping preview.
+
 A file that is already cached and verified plays as it does today.
 
 ## Data flow
