@@ -35,7 +35,11 @@ The controls follow `docs/GNOME_UI_GUIDELINES.md`.
   Automatic Downloads: **Video quality** 480p / 720p / 1080p (854 / 1280 / 1920 px long
   edge at 1.2 / 2.5 / 4.5 Mbit/s, default 720p), **Picture size** Standard 1280 px / High
   2560 px (default High), **Audio quality** 64 / 96 / 128 / 192 kbit/s AAC (default 128).
-  The helper receives these as enum values (`send_prep::Quality`), never as free numbers.
+  **Video bitrate reduction** is a slider from 10 % to 90 % in 5 % steps (default 50 %):
+  the compressed video bitrate is the source bitrate (file size × 8 / duration) minus
+  that share, capped at the chosen resolution's bitrate above and never below
+  250 kbit/s. The helper receives these as `send_prep::Quality`: enum values plus the
+  reduction percentage, which it refuses unless it is a multiple of 5 within 10–90.
 - Spoilers use the existing **Hide whole message / media as spoiler** formatting action.
 - Every attachment card (media or not) has an editable name: a click on the name opens a
   small popover with an entry. The label stays ellipsized inside the card, with the full
