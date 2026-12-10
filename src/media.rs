@@ -797,6 +797,8 @@ pub struct MediaViewer {
     motions: RefCell<HashMap<String,Rc<crate::motion_photo_ui::MotionPhoto>>>,
     active_video: RefCell<Option<Rc<crate::video_ui::Playback>>>,
     playbacks: RefCell<HashMap<String, Rc<crate::video_ui::Playback>>>,
+    /// Playing the current video while it downloads, until the verified player takes over.
+    progressive: crate::progressive_video_ui::Slot,
     progress: Cell<f64>,
     closing: Cell<bool>,
     was_fullscreen: bool,
@@ -1039,6 +1041,7 @@ impl MediaViewer {
             motions: RefCell::new(HashMap::new()),
             active_video: RefCell::new(None),
             playbacks: RefCell::new(HashMap::new()),
+            progressive: Default::default(),
             progress: Cell::new(0.),
             closing: Cell::new(false),
             was_fullscreen: ui.window.is_fullscreen(),
@@ -1624,6 +1627,7 @@ impl MediaViewer {
         self.next.set_visible(items.len() > 1);
         self.previous.set_sensitive(i > 0);
         self.next.set_sensitive(i + 1 < items.len());
+        self.progressive.keep_only(&items[i].id);
     }
     fn watch_image(self: &Rc<Self>, id: String, picture: &gtk::Picture) {
         let weak = Rc::downgrade(self);
@@ -1698,9 +1702,13 @@ impl MediaViewer {
                         let status = ui.downloads.borrow().status(&viewer.owner, &file);
                         viewer.preview_status.set_text(&crate::attachment_ui::download_status(status.as_ref()));
                         viewer.preview_status.set_visible(true);
+                        viewer.progressive.offer(&ui, &viewer.owner, &id, &file, &viewer.root, &picture, &viewer.preview_status);
                     }
                     return glib::ControlFlow::Continue;
                 };
+                if viewer.progressive.hand_over(&ui, &id, &file, &path) {
+                    return glib::ControlFlow::Continue;
+                }
                 let player = viewer
                     .playbacks
                     .borrow()
@@ -1730,6 +1738,7 @@ impl MediaViewer {
                 if current {
                     // Clapper must be mapped before it can preroll its real controls and sink.
                     viewer.set_active_video(Some(player.clone()));
+                    viewer.progressive.settle(&id, &player.media);
                 }
                 if !player.media.is_prepared() || !player.media.has_video() {
                     if current {
@@ -1960,6 +1969,7 @@ impl MediaViewer {
     pub fn close_immediate(self: &Rc<Self>) {
         self.closing.set(true);
         self.set_active_video(None);
+        self.progressive.clear();
         if let Some(source) = self
             .source
             .borrow()
@@ -2000,6 +2010,7 @@ impl MediaViewer {
         }
         self.reset_zoom();
         self.set_active_video(None);
+        self.progressive.clear();
         let Some(ui) = self.ui.upgrade() else { return };
         if let Some(a) = self.animation.borrow().as_ref() {
             a.pause()

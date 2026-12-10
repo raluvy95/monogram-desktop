@@ -192,7 +192,30 @@ pub struct VideoPreview {
     reader: Reader<ChildStdout>,
 }
 
+/// The control half of a [`VideoPreview`], so one thread can announce ranges while another is
+/// blocked in [`VideoPreview::next`]. Dropping it closes stdin, which ends the helper.
+pub struct Control(ChildStdin);
+
+impl Control {
+    pub fn have(&mut self, start: u64, end: u64) -> std::io::Result<()> {
+        writeln!(self.0, "have {start} {end}")?;
+        self.0.flush()
+    }
+    pub fn done(&mut self) -> std::io::Result<()> {
+        self.0.write_all(b"done\n")?;
+        self.0.flush()
+    }
+    pub fn abort(&mut self) {
+        let _ = self.0.write_all(b"abort\n");
+        let _ = self.0.flush();
+    }
+}
+
 impl VideoPreview {
+    /// Takes the control half. Afterwards `have` and `done` on the preview fail with BrokenPipe.
+    pub fn control(&mut self) -> Option<Control> {
+        self.stdin.take().map(Control)
+    }
     /// Starts the helper on the spawner thread with `part` bind-mounted read-only.
     pub fn start(part: &Path, container: Container, start_ms: u64) -> Result<Self, Error> {
         if start_ms > MAX_START_MS {

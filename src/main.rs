@@ -34,6 +34,7 @@ mod gcm_offset;
 mod mp4_tail;
 mod video_records;
 mod video_preview_run;
+mod progressive_video_ui;
 mod emoji_completion;
 mod emoji_picker_ui;
 mod emoji_preferences;
