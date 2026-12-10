@@ -174,6 +174,9 @@ pub fn send() -> Result<(), i32> {
         return Err(3);
     }
     let request: Request = serde_json::from_slice(&json).map_err(|_| 3)?;
+    if !request.quality.check() {
+        return Err(3);
+    }
     let alarm = send_prep::deadline(request.duration_ms).as_secs() + 10;
     unsafe { libc::alarm(u32::try_from(alarm).unwrap_or(u32::MAX)) };
 
@@ -613,7 +616,7 @@ fn aac_branch(pipeline: &gst::Pipeline, quality: Quality) -> Result<(gst::Elemen
 /// h264parse, tags dropped. The size is computed from the caps that reach videoscale, so the
 /// result keeps the displayed aspect ratio, has even sides and fits `quality.video_max_edge()` without
 /// ever being enlarged. Returns the head, the tail and the output size once known.
-fn h264_branch(pipeline: &gst::Pipeline, fps: Option<gst::Fraction>, quality: Quality) -> Result<(gst::Element, gst::Element, Arc<Mutex<Option<(u32, u32)>>>), i32> {
+fn h264_branch(pipeline: &gst::Pipeline, fps: Option<gst::Fraction>, quality: Quality, kbps: u32) -> Result<(gst::Element, gst::Element, Arc<Mutex<Option<(u32, u32)>>>), i32> {
     let flip = crate::make("videoflip")?;
     flip.set_property_from_str("method", "automatic");
     let scale = crate::make("videoscale")?;
@@ -623,7 +626,7 @@ fn h264_branch(pipeline: &gst::Pipeline, fps: Option<gst::Fraction>, quality: Qu
     let key_frames = fps.map_or(60, |rate| (2 * rate.numer() as u64 / rate.denom() as u64).clamp(1, 600) as u32);
     let encoder = if exists("x264enc") {
         let encoder = crate::make("x264enc")?;
-        encoder.set_property("bitrate", quality.video_kbps());
+        encoder.set_property("bitrate", kbps);
         encoder.set_property_from_str("speed-preset", "veryfast");
         encoder.set_property("key-int-max", key_frames);
         encoder.set_property("threads", 2u32);
@@ -631,7 +634,7 @@ fn h264_branch(pipeline: &gst::Pipeline, fps: Option<gst::Fraction>, quality: Qu
     } else {
         let encoder = crate::make("openh264enc")?;
         encoder.set_property_from_str("rate-control", "bitrate");
-        encoder.set_property("bitrate", quality.video_kbps() * 1000);
+        encoder.set_property("bitrate", kbps * 1000);
         encoder.set_property("gop-size", key_frames);
         encoder
     };
@@ -726,9 +729,12 @@ fn streams() -> Result<(bool, Option<(u32, u32)>, Option<gst::Fraction>), i32> {
 }
 
 /// H.264 + AAC in MP4 (`moov` first), long edge at most `quality.video_max_edge()`, rotation applied to
-/// the pixels, no tags. A source without audio gives a video-only MP4.
+/// the pixels, no tags. A source without audio gives a video-only MP4. The video bitrate is the
+/// source's average less the requested reduction (`Quality::target_video_kbps`).
 fn compress_video(output: &str, duration_ms: Option<u64>, quality: Quality, progress: &dyn Fn(u32)) -> Result<(Option<(u32, u32)>, Option<u64>), i32> {
     let duration_ms = duration_ms.ok_or(4)?;
+    let source_bytes = std::fs::metadata(SOURCE).map_err(|_| 4)?.len();
+    let kbps = quality.target_video_kbps(source_bytes, duration_ms);
     let (has_audio, video, fps) = streams()?;
     let pipeline = gst::Pipeline::new();
     let mux = crate::make("mp4mux")?;
@@ -739,7 +745,7 @@ fn compress_video(output: &str, duration_ms: Option<u64>, quality: Quality, prog
     mux.link(&sink).map_err(|_| 5)?;
     let mut size = None;
     let video_head = if video.is_some() {
-        let (head, tail, fitted) = h264_branch(&pipeline, fps, quality)?;
+        let (head, tail, fitted) = h264_branch(&pipeline, fps, quality, kbps)?;
         tail.link_pads(Some("src"), &mux, Some("video_%u")).map_err(|_| 5)?;
         size = Some(fitted);
         Some(head)

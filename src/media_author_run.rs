@@ -611,6 +611,9 @@ pub fn prepare_for_send_with(
     quality: send_prep::Quality,
 ) -> Result<Prepared, &'static str> {
     let failed = mode.failure();
+    if !quality.check() {
+        return Err(NOT_COMPRESSED);
+    }
     let source = source.canonicalize().map_err(|_| failed)?;
     let metadata = std::fs::metadata(&source).map_err(|_| failed)?;
     if !metadata.is_file() || metadata.len() == 0 {
@@ -1656,6 +1659,30 @@ mod tests {
             let found = demux(&compressed.path, "qtdemux");
             assert_eq!(found.video, [("video/x-h264".to_owned(), size.0, size.1)], "{video:?}");
             std::fs::remove_file(&compressed.path).unwrap();
+        }
+
+        // The bitrate follows the source: dropping 90 % gives a smaller file than dropping 10 %.
+        let mut sizes = Vec::new();
+        for video_reduction in [90, 10] {
+            let quality = Quality { video: VideoQuality::P1080, video_reduction, ..Quality::default() };
+            let compressed =
+                prepare_for_send_with(&source, SendMode::Compress, &out_dir.0, NEVER, &|_| {}, quality).unwrap();
+            assert_private_send_file(&compressed, &out_dir.0, "mp4");
+            let found = demux(&compressed.path, "qtdemux");
+            assert_eq!(found.video, [("video/x-h264".to_owned(), 1920, 1080)], "{video_reduction} %");
+            sizes.push(std::fs::metadata(&compressed.path).unwrap().len());
+            std::fs::remove_file(&compressed.path).unwrap();
+        }
+        assert!(sizes[0] < sizes[1], "90 % reduction {} bytes, 10 % reduction {} bytes", sizes[0], sizes[1]);
+
+        // A reduction outside 10..=90 or off the 5 % steps is refused before the helper starts.
+        for video_reduction in [0, 5, 12, 95] {
+            let quality = Quality { video_reduction, ..Quality::default() };
+            assert_eq!(
+                prepare_for_send_with(&source, SendMode::Compress, &out_dir.0, NEVER, &|_| {}, quality).unwrap_err(),
+                "This file couldn't be compressed",
+                "{video_reduction} %"
+            );
         }
     }
 

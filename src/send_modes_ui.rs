@@ -38,6 +38,8 @@ pub(crate) const AUDIO_QUALITY: (&str, &str, &[(&str, &str)]) = (
     "128",
     &[("64", "64 kbit/s"), ("96", "96 kbit/s"), ("128", "128 kbit/s"), ("192", "192 kbit/s")],
 );
+/// Preferences → General → Compression: percent of the source video bitrate dropped (10–90).
+pub(crate) const VIDEO_REDUCTION: (&str, &str) = ("compress_video_reduction", "50");
 const KIND_KEY: &str = "monogram-media-kind";
 const NAME_KEY: &str = "monogram-upload-name";
 const ORIGINAL_KEY: &str = "monogram-send-original";
@@ -342,10 +344,15 @@ impl Ui {
         if choices.iter().any(|(value, _)| *value == stored) { stored } else { default.to_string() }
     }
 
-    /// Video quality, picture size and audio quality for compressing, as Preferences say: the
-    /// values `send_prep::Quality::from_prefs` takes.
-    pub(crate) fn compression_prefs(&self) -> (String, String, String) {
-        (self.compression_pref(VIDEO_QUALITY), self.compression_pref(PICTURE_SIZE), self.compression_pref(AUDIO_QUALITY))
+    /// Video quality, picture size, audio quality and video bitrate reduction for compressing, as
+    /// Preferences say: the values `send_prep::Quality::from_prefs` takes (it normalizes the last).
+    pub(crate) fn compression_prefs(&self) -> (String, String, String, String) {
+        (
+            self.compression_pref(VIDEO_QUALITY),
+            self.compression_pref(PICTURE_SIZE),
+            self.compression_pref(AUDIO_QUALITY),
+            self.store.pref(VIDEO_REDUCTION.0, VIDEO_REDUCTION.1),
+        )
     }
 
     /// Cancel from a card: nothing is sent, the attachments stay, prepared files are deleted.
@@ -460,8 +467,8 @@ impl Ui {
         }
         let strip = self.store.pref(STRIP_PREF, "true") == "true";
         let quality = {
-            let (v, p, a) = self.compression_prefs();
-            crate::send_prep::Quality::from_prefs(&v, &p, &a)
+            let (v, p, a, r) = self.compression_prefs();
+            crate::send_prep::Quality::from_prefs(&v, &p, &a, &r)
         };
         let jobs: Vec<(usize, SendMode)> = files
             .iter()
@@ -807,12 +814,42 @@ mod tests {
         None
     }
 
+    fn action_row(root: &gtk::Widget, title: &str) -> Option<adw::ActionRow> {
+        if let Some(row) = root.downcast_ref::<adw::ActionRow>().filter(|row| row.title() == title) {
+            return Some(row.clone());
+        }
+        let mut child = root.first_child();
+        while let Some(current) = child {
+            if let Some(found) = action_row(&current, title) {
+                return Some(found);
+            }
+            child = current.next_sibling();
+        }
+        None
+    }
+
+    fn scale_in(root: &gtk::Widget) -> Option<gtk::Scale> {
+        if let Some(scale) = root.downcast_ref::<gtk::Scale>() {
+            return Some(scale.clone());
+        }
+        let mut child = root.first_child();
+        while let Some(current) = child {
+            if let Some(found) = scale_in(&current) {
+                return Some(found);
+            }
+            child = current.next_sibling();
+        }
+        None
+    }
+
     #[gtk::test]
     #[ignore = "requires a native display"]
     fn compression_settings_sit_in_general_preferences_and_are_saved() {
         let ui = open_ui("com.negzero.SendModesCompressionPrefs");
         ui.store.set_pref(VIDEO_QUALITY.0, "nonsense").unwrap();
-        assert_eq!(ui.compression_prefs(), ("720".to_string(), "high".to_string(), "128".to_string()));
+        ui.store.set_pref(VIDEO_REDUCTION.0, "nonsense").unwrap();
+        let strings = |[v, p, a, r]: [&str; 4]| (v.to_string(), p.to_string(), a.to_string(), r.to_string());
+        assert_eq!(ui.compression_prefs(), strings(["720", "high", "128", "nonsense"]));
         ui.preferences();
         settle();
         let dialog = ui.window.visible_dialog().and_downcast::<adw::PreferencesDialog>().expect("preferences");
@@ -827,7 +864,21 @@ mod tests {
         video.set_selected(2);
         picture.set_selected(0);
         audio.set_selected(3);
-        assert_eq!(ui.compression_prefs(), ("1080".to_string(), "standard".to_string(), "192".to_string()));
+        assert_eq!(ui.compression_prefs(), strings(["1080", "standard", "192", "nonsense"]));
+        let reduction = action_row(page.upcast_ref(), "Video bitrate reduction").expect("Video bitrate reduction");
+        assert_eq!(
+            reduction.subtitle().as_deref(),
+            Some("How much of the original video bitrate is dropped when compressing")
+        );
+        let scale = scale_in(reduction.upcast_ref()).expect("a slider");
+        assert_eq!((scale.adjustment().lower(), scale.adjustment().upper()), (10.0, 90.0));
+        assert_eq!(scale.value(), 50.0, "an unknown value shows the default");
+        scale.set_value(73.0);
+        assert_eq!(scale.value(), 75.0, "snapped to 5 %");
+        assert_eq!(ui.compression_prefs().3, "75");
+        scale.set_value(10.0);
+        assert_eq!(ui.compression_prefs().3, "10");
+        assert_eq!(crate::send_prep::Quality::from_prefs("720", "high", "128", &ui.compression_prefs().3).video_reduction, 10);
         dialog.close();
         ui.window.close();
     }

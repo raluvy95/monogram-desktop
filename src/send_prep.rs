@@ -83,16 +83,62 @@ pub enum AudioQuality {
 }
 
 /// How hard compression is. Only these enum values cross to the helper, never a raw number.
-/// The default (720p, high-resolution pictures, 128 kbit/s) is the original fixed behaviour.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// The default (720p, high-resolution pictures, 128 kbit/s, half the source video bitrate) is the
+/// original fixed behaviour plus the default bitrate reduction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Quality {
     pub video: VideoQuality,
     pub picture: PictureSize,
     pub audio: AudioQuality,
+    /// Percent of the source video bitrate dropped when compressing: a multiple of 5 in 10..=90.
+    /// Missing in a request from an older caller: `DEFAULT_REDUCTION`.
+    #[serde(default = "default_reduction")]
+    pub video_reduction: u8,
+}
+
+/// Default `Quality::video_reduction`, in percent.
+pub const DEFAULT_REDUCTION: u8 = 50;
+/// Lowest bitrate a compressed video is given, in kbit/s.
+pub const MIN_VIDEO_KBPS: u32 = 250;
+
+fn default_reduction() -> u8 {
+    DEFAULT_REDUCTION
+}
+
+impl Default for Quality {
+    fn default() -> Self {
+        Quality {
+            video: VideoQuality::default(),
+            picture: PictureSize::default(),
+            audio: AudioQuality::default(),
+            video_reduction: DEFAULT_REDUCTION,
+        }
+    }
 }
 
 impl Quality {
+    /// Whether every field is one the helper accepts (the enums are checked by serde).
+    pub fn check(&self) -> bool {
+        (10..=90).contains(&self.video_reduction) && self.video_reduction % 5 == 0
+    }
+
+    /// H.264 bitrate in kbit/s for a source of `source_bytes` lasting `duration_ms`: the source's
+    /// average bitrate less `video_reduction` percent, at least `MIN_VIDEO_KBPS` and at most
+    /// `video_kbps()` (the ceiling wins when it is lower). Without a duration, the ceiling.
+    pub fn target_video_kbps(self, source_bytes: u64, duration_ms: u64) -> u32 {
+        let ceiling = self.video_kbps();
+        if duration_ms == 0 {
+            return ceiling;
+        }
+        // Bits per millisecond is kbit/s.
+        let source_kbps = source_bytes.saturating_mul(8) / duration_ms;
+        let kept = 100 - u64::from(self.video_reduction.min(100));
+        let target = source_kbps.saturating_mul(kept) / 100;
+        let floor = u64::from(MIN_VIDEO_KBPS.min(ceiling));
+        target.clamp(floor, u64::from(ceiling)) as u32
+    }
+
     pub fn video_max_edge(self) -> u32 {
         match self.video {
             VideoQuality::P480 => 854,
@@ -126,8 +172,9 @@ impl Quality {
     }
 
     /// From stored preference strings ("480"/"720"/"1080", "standard"/"high",
-    /// "64"/"96"/"128"/"192"). An unknown value gives that field's default.
-    pub fn from_prefs(video: &str, picture: &str, audio: &str) -> Quality {
+    /// "64"/"96"/"128"/"192", a reduction percent). An unknown value gives that field's default;
+    /// the reduction is rounded to a multiple of 5 and clamped to 10..=90.
+    pub fn from_prefs(video: &str, picture: &str, audio: &str, reduction: &str) -> Quality {
         Quality {
             video: match video {
                 "480" => VideoQuality::P480,
@@ -143,6 +190,10 @@ impl Quality {
                 "96" => AudioQuality::K96,
                 "192" => AudioQuality::K192,
                 _ => AudioQuality::default(),
+            },
+            video_reduction: match reduction.trim().parse::<u8>() {
+                Ok(percent) => ((u16::from(percent) + 2) / 5 * 5).clamp(10, 90) as u8,
+                Err(_) => DEFAULT_REDUCTION,
             },
         }
     }
@@ -569,7 +620,11 @@ mod tests {
     #[test]
     fn quality_defaults_to_the_original_limits() {
         let quality = Quality::default();
-        assert_eq!(quality, Quality { video: VideoQuality::P720, picture: PictureSize::High, audio: AudioQuality::K128 });
+        assert_eq!(
+            quality,
+            Quality { video: VideoQuality::P720, picture: PictureSize::High, audio: AudioQuality::K128, video_reduction: 50 }
+        );
+        assert!(quality.check());
         assert_eq!(
             (quality.video_max_edge(), quality.video_kbps(), quality.picture_max_edge(), quality.audio_kbps()),
             (1280, 2500, 2560, 128)
@@ -594,18 +649,62 @@ mod tests {
     #[test]
     fn quality_is_read_from_preferences() {
         assert_eq!(
-            Quality::from_prefs("480", "standard", "64"),
-            Quality { video: VideoQuality::P480, picture: PictureSize::Standard, audio: AudioQuality::K64 }
+            Quality::from_prefs("480", "standard", "64", "20"),
+            Quality { video: VideoQuality::P480, picture: PictureSize::Standard, audio: AudioQuality::K64, video_reduction: 20 }
         );
         assert_eq!(
-            Quality::from_prefs("1080", "high", "192"),
-            Quality { video: VideoQuality::P1080, picture: PictureSize::High, audio: AudioQuality::K192 }
+            Quality::from_prefs("1080", "high", "192", "90"),
+            Quality { video: VideoQuality::P1080, picture: PictureSize::High, audio: AudioQuality::K192, video_reduction: 90 }
         );
-        assert_eq!(Quality::from_prefs("720", "high", "128"), Quality::default());
-        assert_eq!(Quality::from_prefs("96", "x", "96").audio, AudioQuality::K96);
-        assert_eq!(Quality::from_prefs("", "", ""), Quality::default());
-        assert_eq!(Quality::from_prefs("4320", "HIGH", "320"), Quality::default(), "unknown values fall back");
-        assert_eq!(Quality::from_prefs("480", "bogus", "999"), Quality { video: VideoQuality::P480, ..Quality::default() });
+        assert_eq!(Quality::from_prefs("720", "high", "128", "50"), Quality::default());
+        assert_eq!(Quality::from_prefs("96", "x", "96", "50").audio, AudioQuality::K96);
+        assert_eq!(Quality::from_prefs("", "", "", ""), Quality::default());
+        assert_eq!(Quality::from_prefs("4320", "HIGH", "320", "x"), Quality::default(), "unknown values fall back");
+        assert_eq!(
+            Quality::from_prefs("480", "bogus", "999", "50"),
+            Quality { video: VideoQuality::P480, ..Quality::default() }
+        );
+    }
+
+    #[test]
+    fn reduction_preference_is_rounded_and_clamped() {
+        let reduction = |text| Quality::from_prefs("720", "high", "128", text).video_reduction;
+        assert_eq!(["10", "25", "50", "90", " 35 "].map(reduction), [10, 25, 50, 90, 35]);
+        assert_eq!(["12", "13", "47", "48", "88"].map(reduction), [10, 15, 45, 50, 90], "nearest multiple of 5");
+        assert_eq!(["0", "5", "7", "92", "100", "255"].map(reduction), [10, 10, 10, 90, 90, 90], "clamped");
+        assert_eq!(["", "abc", "-5", "256", "50.5", "1e2"].map(reduction), [50; 6], "unparsable");
+        for text in ["0", "3", "12", "47", "99", "255", "x"] {
+            assert!(Quality::from_prefs("720", "high", "128", text).check(), "{text}");
+        }
+    }
+
+    #[test]
+    fn check_bounds_the_reduction() {
+        let with = |video_reduction| Quality { video_reduction, ..Quality::default() };
+        for ok in [10, 15, 50, 85, 90] {
+            assert!(with(ok).check(), "{ok}");
+        }
+        for bad in [0, 5, 9, 11, 49, 91, 95, 100, 255] {
+            assert!(!with(bad).check(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn target_bitrate_follows_the_source() {
+        let at = |video, video_reduction| Quality { video, video_reduction, ..Quality::default() };
+        // 16 Mbit/s for 10 s: 20 MB. Half is 8000 kbit/s, above the 720p ceiling.
+        assert_eq!(at(VideoQuality::P720, 50).target_video_kbps(20_000_000, 10_000), 2500);
+        // 2 Mbit/s for 10 s: 2.5 MB. Half is 1000 kbit/s.
+        assert_eq!(at(VideoQuality::P720, 50).target_video_kbps(2_500_000, 10_000), 1000);
+        // 0.3 Mbit/s for 10 s, 90 % dropped: 30 kbit/s, raised to the floor.
+        assert_eq!(at(VideoQuality::P720, 90).target_video_kbps(375_000, 10_000), 250);
+        assert_eq!(at(VideoQuality::P1080, 10).target_video_kbps(2_500_000, 10_000), 1800);
+        assert_eq!(at(VideoQuality::P480, 50).target_video_kbps(20_000_000, 10_000), 1200);
+        // Without a duration, or with an absurd size, the ceiling.
+        assert_eq!(at(VideoQuality::P1080, 50).target_video_kbps(2_500_000, 0), 4500);
+        assert_eq!(at(VideoQuality::P720, 50).target_video_kbps(0, 0), 2500);
+        assert_eq!(at(VideoQuality::P720, 10).target_video_kbps(u64::MAX, 1), 2500);
+        assert_eq!(at(VideoQuality::P720, 10).target_video_kbps(0, u64::MAX), 250);
     }
 
     #[test]
@@ -614,9 +713,15 @@ mod tests {
         let json = serde_json::to_string(&request).unwrap();
         assert_eq!(
             json,
-            r#"{"mode":"strip","kind":"audio","container":"mp3","duration_ms":5,"quality":{"video":"p720","picture":"high","audio":"k128"}}"#
+            r#"{"mode":"strip","kind":"audio","container":"mp3","duration_ms":5,"quality":{"video":"p720","picture":"high","audio":"k128","video_reduction":50}}"#
         );
         assert_eq!(serde_json::from_str::<Request>(&json).unwrap(), request);
+        let without_reduction: Request = serde_json::from_str(
+            r#"{"mode":"strip","kind":"audio","container":"mp3","duration_ms":5,"quality":{"video":"p1080","picture":"high","audio":"k128"}}"#,
+        )
+        .unwrap();
+        assert_eq!(without_reduction.quality, Quality { video: VideoQuality::P1080, ..Quality::default() });
+        assert_eq!(without_reduction.quality.video_reduction, 50);
         let older: Request = serde_json::from_str(r#"{"mode":"strip","kind":"audio","container":"mp3","duration_ms":5}"#).unwrap();
         assert_eq!(older, request, "a request without quality gets the default");
         assert!(serde_json::from_str::<Request>(

@@ -1599,6 +1599,37 @@ impl Ui {
             });
             compression.add(&row);
         }
+        let reduction = adw::ActionRow::builder()
+            .title("Video bitrate reduction")
+            .subtitle("How much of the original video bitrate is dropped when compressing")
+            .build();
+        let (key, default) = crate::send_modes_ui::VIDEO_REDUCTION;
+        let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 10.0, 90.0, 5.0);
+        scale.set_width_request(200);
+        scale.set_valign(gtk::Align::Center);
+        scale.set_round_digits(0);
+        scale.set_draw_value(true);
+        scale.set_format_value_func(|_, value| format!("{value:.0} %"));
+        for mark in [10.0, 50.0, 90.0] {
+            scale.add_mark(mark, gtk::PositionType::Bottom, None);
+        }
+        let stored = self.store.pref(key, default);
+        let current = crate::send_prep::Quality::from_prefs("", "", "", &stored).video_reduction;
+        scale.set_value(f64::from(current));
+        let weak = Rc::downgrade(self);
+        scale.connect_value_changed(move |scale| {
+            let snapped = ((scale.value() / 5.0).round() * 5.0).clamp(10.0, 90.0);
+            if snapped != scale.value() {
+                // Snapping changes the value again; that call saves it.
+                scale.set_value(snapped);
+                return;
+            }
+            if let Some(ui) = weak.upgrade() {
+                let _ = ui.store.set_pref(key, &(snapped as u8).to_string());
+            }
+        });
+        reduction.add_suffix(&scale);
+        compression.add(&reduction);
         general.add(&compression);
         let owner = self.state.borrow().account.clone();
         let privacy = adw::PreferencesGroup::builder()
