@@ -14,7 +14,8 @@ When sending media, the user chooses how it is sent, as in Telegram:
 Each attachment's file name can be edited before sending. Non-media files are always
 sent as they are: no compression, no metadata removal, only the editable name.
 
-Out of scope: streaming or progressive playback of received files, video trimming,
+Out of scope: streaming or progressive playback of received files (since designed in
+`2026-12-10-progressive-video-design.md`), video trimming,
 HEIC/AVIF input.
 
 ## User interface (composer)
