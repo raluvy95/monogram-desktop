@@ -1,6 +1,6 @@
 # Media send modes: Compressed / Original, metadata removal, editable names
 
-Status: design, awaiting review. Fills step 4 of `docs/MEDIA_AUTHORING.md` (video
+Status: implemented. Fills step 4 of `docs/MEDIA_AUTHORING.md` (video
 compression) and extends it to images and audio.
 
 ## Goal
@@ -49,7 +49,7 @@ process. Inputs are identified by their header (`sniff`), not by name or MIME ty
 
 | Kind | Compressed | Original + Remove metadata |
 |---|---|---|
-| Video (MP4/MOV, Matroska/WebM) | H.264 (`x264enc`, else `openh264enc`) + AAC (`fdkaacenc`, else `avenc_aac`) in MP4, long edge ≤ 1280 px (never upscaled), about 2.5 Mbit/s video, 128 kbit/s audio, `moov` at the front. Rotation metadata is applied to the pixels. A source that is already H.264/AAC MP4 within those limits is remuxed instead of re-encoded. | Remux without re-encoding into the same container family; tag events, `udta`/`meta`/XMP boxes and Matroska tags are dropped. Rotation is kept, because it is needed to show the video upright. |
+| Video (MP4/MOV, Matroska/WebM) | H.264 (`x264enc`, else `openh264enc`) + AAC (`fdkaacenc`, else `avenc_aac`) in MP4, long edge ≤ 1280 px (never upscaled), about 2.5 Mbit/s video, 128 kbit/s audio, `moov` at the front. Rotation metadata is applied to the pixels. | Remux without re-encoding into the same container family; tag events, `udta`/`meta`/XMP boxes and Matroska tags are dropped. Rotation is kept, because it is needed to show the video upright. Only the first video and first audio track are kept, so timed-metadata tracks (GPS telemetry such as Apple `mebx`, GoPro `gpmd`) and subtitles are dropped. |
 | Image: JPEG, PNG, WebP (still) | JPEG quality 87, long edge ≤ 2560 px. Images with transparency become PNG at the same limit. EXIF orientation is applied to the pixels. | Lossless: JPEG drops APP1 (EXIF/XMP), APP13 (IPTC), APPn other than JFIF/ICC/Adobe, and COM segments, then writes a minimal EXIF holding only the orientation if it was not 1. PNG drops `tEXt`/`zTXt`/`iTXt`/`eXIf`/`tIME`. WebP drops `EXIF`/`XMP ` chunks and clears their VP8X flags. The ICC colour profile is kept. |
 | Image: GIF, animated WebP/PNG, stickers | Sent as Original. | GIF drops comment and application extensions except NETSCAPE looping; animated WebP/PNG are handled as above. |
 | Audio (MP3, M4A/AAC, Ogg Vorbis/Opus, FLAC, WAV) | AAC in M4A, 128 kbit/s. Voice messages (`urn:monogram:voice-message:0`) are never re-encoded. | Remux with tags and embedded cover art dropped: ID3v1/v2, APE, Vorbis comments (vendor string kept, as the format requires), FLAC metadata blocks other than STREAMINFO/SEEKTABLE, WAV `LIST`/`id3 ` chunks. |

@@ -148,7 +148,7 @@ geometry is rounded to even values. Trims apply to the source timeline and must 
    cannot be drawn fails the edit instead of saving an unmarked picture. Tested without a display
    (geometry, limits, JSON, pixel painting of every shape), in the real sandbox (pixels for every
    shape, and with crop plus rotation) and in the dialog (drags, undo, saved file).
-4. Video trim and compression with progress and cancel off the main thread.
+4. Compression and metadata removal for sending run off the main thread in the `send-probe` and `send` helper modes (see [media send modes spec](superpowers/specs/2026-12-10-media-send-modes-design.md)). Video trim with progress and cancel remains to do.
 5. Albums. **Composer done:** several files can be chosen at once, each card shows its number in
    the send order with "Send earlier" and "Send later" buttons (hidden for a single file, disabled
    at either end, so the order can be changed from the keyboard), and one caption covers the set.
