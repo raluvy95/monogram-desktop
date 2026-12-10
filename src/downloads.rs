@@ -12,7 +12,7 @@ use std::{
     collections::HashMap,
     fs::{self, File, OpenOptions},
     io::{Read, Seek, Write},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -44,11 +44,67 @@ enum Policy {
     Manual,
     Automatic(u64),
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TailState {
+    Unknown,
+    NotNeeded,
+    Pending,
+    Fetched,
+    Refused,
+}
+#[derive(Clone, Debug)]
+#[allow(dead_code)] // Read by the progressive video viewer.
+pub struct Progressive {
+    /// The `.part` file being written (plaintext).
+    pub part: PathBuf,
+    /// Available plaintext `[start, end)`, sorted and merged.
+    pub ranges: Vec<(u64, u64)>,
+    /// Plaintext size when known.
+    pub total: Option<u64>,
+    pub tail: TailState,
+}
+#[derive(Default)]
+struct Live {
+    view: Option<Progressive>,
+    committed: u64,
+    tail: Option<(u64, u64)>,
+}
+impl Live {
+    fn refresh(&mut self) {
+        let committed = self.committed;
+        let tail = self.tail;
+        if let Some(view) = self.view.as_mut() {
+            view.ranges.clear();
+            if committed > 0 {
+                view.ranges.push((0, committed));
+            }
+            if let Some((start, end)) = tail.filter(|(start, end)| start < end) {
+                match view.ranges.last_mut() {
+                    Some(head) if head.1 >= start => head.1 = head.1.max(end),
+                    _ => view.ranges.push((start, end)),
+                }
+            }
+        }
+    }
+    fn set_tail(&mut self, state: TailState) {
+        if let Some(view) = self.view.as_mut() {
+            view.tail = state;
+        }
+    }
+}
+/// State shared between a running download and the UI for progressive playback.
+#[derive(Default)]
+struct Shared {
+    live: Mutex<Live>,
+    want: AtomicBool,
+    wake: tokio::sync::Notify,
+}
 struct Task {
     policy: Policy,
     state: Arc<Mutex<Status>>,
     cancel: Arc<AtomicBool>,
     signal: Option<tokio::sync::oneshot::Sender<()>>,
+    shared: Arc<Shared>,
 }
 impl Drop for Task {
     fn drop(&mut self) {
@@ -84,6 +140,27 @@ impl Downloads {
                     Some(status)
                 }
             })
+    }
+    /// Snapshot for a running download, None otherwise.
+    #[allow(dead_code)] // Used by the progressive video viewer.
+    pub fn progressive(&self, account: &str, file: &Attachment) -> Option<Progressive> {
+        let task = self.tasks.get(&(account.into(), file.key()))?;
+        if task.policy == Policy::Cache
+            || !matches!(*task.state.lock().unwrap(), Status::Running { .. })
+        {
+            return None;
+        }
+        task.shared.live.lock().unwrap().view.clone()
+    }
+    /// Ask the running download to fetch the tail if its layout needs one. Idempotent.
+    #[allow(dead_code)] // Used by the progressive video viewer.
+    pub fn want_tail(&self, account: &str, file: &Attachment) {
+        if let Some(task) = self.tasks.get(&(account.into(), file.key()))
+            && task.policy != Policy::Cache
+            && !task.shared.want.swap(true, Ordering::AcqRel)
+        {
+            task.shared.wake.notify_one();
+        }
     }
     pub fn cancel(&mut self, account: &str, file: &Attachment) {
         if let Some(task) = self.tasks.get_mut(&(account.into(), file.key())) {
@@ -148,6 +225,7 @@ impl Downloads {
         }));
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = tokio::sync::oneshot::channel();
+        let shared = Arc::new(Shared::default());
         self.tasks.insert(
             key,
             Task {
@@ -155,6 +233,7 @@ impl Downloads {
                 state: state.clone(),
                 cancel: cancel.clone(),
                 signal: Some(tx),
+                shared: shared.clone(),
             },
         );
         std::thread::spawn(move || {
@@ -170,12 +249,13 @@ impl Downloads {
                             Ok(path)
                         } else {
                             let client = client()?;
-                            download(&client, &file, &root, &cancel, &state, policy).await
+                            download_shared(&client, &file, &root, &cancel, &state, policy, &shared).await
                         }
                     }=>result}
                 }),
                 Err(_) => Err("Download runtime unavailable"),
             };
+            *shared.live.lock().unwrap() = Live::default();
             let mut current = state.lock().unwrap();
             if cancel.load(Ordering::Acquire) {
                 *current = Status::Cancelled;
@@ -331,49 +411,39 @@ pub fn verified_input(
     input.rewind().map_err(|_| "Attachment cache unavailable")?;
     Ok(VerifiedFile(input))
 }
-async fn download(
+/// GET with `Accept-Encoding: identity`, following up to five redirects, each checked by
+/// `Link::parse`. While `recoveries` remain, a response stalled for 3 s is retried after
+/// `stalled` runs.
+async fn fetch(
     client: &reqwest::Client,
-    file: &Attachment,
-    root: &Path,
+    mut url: reqwest::Url,
+    range: Option<u64>,
     cancel: &AtomicBool,
-    state: &Mutex<Status>,
-    policy: Policy,
-) -> Result<PathBuf, &'static str> {
-    checked(cancel)?;
-    if file.size.is_some_and(|size| size > MAX) {
-        return Err("Attachment exceeds size limit");
-    }
-    let destination = root.join(file.key());
-    if destination.exists() && verify(&destination, file, cancel).is_ok() {
-        return Ok(destination);
-    }
-    let link = file.link().ok_or("Invalid attachment")?;
-    let mut url = link.url.clone();
-    let mut response = None;
-    let mut recoveries_remaining = 2;
+    mut recoveries: u32,
+    mut stalled: impl FnMut(),
+) -> Result<reqwest::Response, &'static str> {
     for _ in 0..=5 {
         checked(cancel)?;
         let request = || {
-            client
+            let request = client
                 .get(url.clone())
-                .header(reqwest::header::ACCEPT_ENCODING, "identity")
-                .send()
+                .header(reqwest::header::ACCEPT_ENCODING, "identity");
+            match range {
+                Some(start) => request.header(reqwest::header::RANGE, format!("bytes={start}-")),
+                None => request,
+            }
+            .send()
         };
         let reply = loop {
-            if recoveries_remaining == 0 {
+            if recoveries == 0 {
                 break request().await;
             }
             match tokio::time::timeout(Duration::from_secs(3), request()).await {
                 Ok(result) => break result,
                 Err(_) => {
                     // GET is safe to repeat; dropping the stalled future releases its connection.
-                    recoveries_remaining -= 1;
-                    *state.lock().unwrap() = Status::Running {
-                        bytes: 0,
-                        total: file.size,
-                        reconnecting: true,
-                    };
-                    eprintln!("Monogram attachment response stalled; reconnecting");
+                    recoveries -= 1;
+                    stalled();
                     checked(cancel)?;
                 }
             }
@@ -391,11 +461,219 @@ async fn download(
                 .url
                 .clone();
         } else {
-            response = Some(reply);
-            break;
+            return Ok(reply);
         }
     }
-    let mut response = response.ok_or("Too many download redirects")?;
+    Err("Too many download redirects")
+}
+/// Streams ciphertext into the `.part`, holding back the last 16 bytes as the GCM tag.
+struct Sink {
+    output: File,
+    cipher: Option<Crypter>,
+    held: Vec<u8>,
+    /// Network bytes consumed.
+    count: u64,
+    /// Plaintext bytes written.
+    written: u64,
+    /// The first plaintext bytes, for the MP4 box walk.
+    head: zeroize::Zeroizing<Vec<u8>>,
+    max: u64,
+}
+impl Sink {
+    fn feed(&mut self, data: &[u8]) -> Result<(), &'static str> {
+        self.count += data.len() as u64;
+        if self.count > self.max {
+            return Err("Attachment exceeds size limit");
+        }
+        for chunk in data.chunks(32768) {
+            if let Some(cipher) = self.cipher.as_mut() {
+                self.held.extend_from_slice(chunk);
+                if self.held.len() <= 16 {
+                    continue;
+                }
+                let length = self.held.len() - 16;
+                let mut plain = zeroize::Zeroizing::new(vec![0; length + 16]);
+                let written = cipher
+                    .update(&self.held[..length], &mut plain)
+                    .map_err(|_| "File authentication failed")?;
+                self.write(&plain[..written])?;
+                self.held.drain(..length);
+            } else {
+                self.write(chunk)?;
+            }
+        }
+        Ok(())
+    }
+    fn write(&mut self, plain: &[u8]) -> Result<(), &'static str> {
+        self.output
+            .write_all(plain)
+            .map_err(|_| "Attachment cache unavailable")?;
+        self.written += plain.len() as u64;
+        let room = mp4_tail::WALK_LIMIT.saturating_sub(self.head.len());
+        self.head.extend_from_slice(&plain[..plain.len().min(room)]);
+        Ok(())
+    }
+    fn finish(&mut self) -> Result<(), &'static str> {
+        if let Some(cipher) = self.cipher.as_mut() {
+            if self.held.len() != 16 {
+                return Err("File authentication failed");
+            }
+            cipher
+                .set_tag(&self.held)
+                .map_err(|_| "File authentication failed")?;
+            let mut final_bytes = [0; 16];
+            let written = cipher
+                .finalize(&mut final_bytes)
+                .map_err(|_| "File authentication failed")?;
+            self.output
+                .write_all(&final_bytes[..written])
+                .map_err(|_| "Attachment cache unavailable")?;
+            self.written += written as u64;
+        }
+        Ok(())
+    }
+}
+use crate::mp4_tail;
+/// A running tail request. Dropping it aborts the request and forbids further writes.
+struct TailTask {
+    start: u64,
+    handle: tokio::task::JoinHandle<Option<Vec<u8>>>,
+    cancel: Arc<AtomicBool>,
+    gate: Arc<Mutex<bool>>,
+}
+impl Drop for TailTask {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        self.handle.abort();
+        *self.gate.lock().unwrap() = false;
+    }
+}
+struct TailRequest {
+    client: reqwest::Client,
+    link: crate::file_share::Link,
+    start: u64,
+    /// Expected ciphertext length of the whole file.
+    total: u64,
+    output: File,
+    shared: Arc<Shared>,
+    cancel: Arc<AtomicBool>,
+    gate: Arc<Mutex<bool>>,
+}
+/// Fetches `[start, total)` of the ciphertext, writes its plaintext into the `.part` and
+/// returns the ciphertext (tag included). None when the server does not honour the range.
+async fn fetch_tail(request: TailRequest) -> Option<Vec<u8>> {
+    let TailRequest {
+        client,
+        link,
+        start,
+        total,
+        output,
+        shared,
+        cancel,
+        gate,
+    } = request;
+    let response = tokio::time::timeout(
+        Duration::from_secs(3),
+        fetch(&client, link.url.clone(), Some(start), &cancel, 0, || {}),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let headers = response.headers();
+    let range = format!("bytes {start}-{}/{total}", total - 1);
+    let length = total - start;
+    if response.status() != reqwest::StatusCode::PARTIAL_CONTENT
+        || headers
+            .get(reqwest::header::CONTENT_ENCODING)
+            .is_some_and(|v| v.as_bytes() != b"identity")
+        || headers
+            .get(reqwest::header::CONTENT_RANGE)
+            .is_none_or(|v| v.as_bytes() != range.as_bytes())
+        || headers
+            .get(reqwest::header::CONTENT_LENGTH)
+            .is_some_and(|v| v.as_bytes() != length.to_string().as_bytes())
+        || length > mp4_tail::MAX_TAIL + 16
+    {
+        eprintln!("Monogram attachment tail request refused");
+        return None;
+    }
+    let mut response = response;
+    let mut body = Vec::with_capacity(length as usize);
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if body.len() as u64 + chunk.len() as u64 > length {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    if body.len() as u64 != length {
+        return None;
+    }
+    let overhead = if link.encrypted() { 16 } else { 0 };
+    if body.len() < overhead {
+        return None;
+    }
+    let plain = if link.encrypted() {
+        let ciphertext = body[..body.len() - 16].to_vec();
+        let cancel = cancel.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::gcm_offset::decrypt_at(&link.key, &link.iv, start, &ciphertext, &cancel)
+        })
+        .await
+        .ok()?
+        .ok()?
+    } else {
+        body.clone()
+    };
+    let plain = zeroize::Zeroizing::new(plain);
+    let allowed = gate.lock().unwrap();
+    if !*allowed || cancel.load(Ordering::Acquire) {
+        return None;
+    }
+    output.write_all_at(&plain, start).ok()?;
+    let mut live = shared.live.lock().unwrap();
+    live.tail = Some((start, total - overhead as u64));
+    live.set_tail(TailState::Fetched);
+    live.refresh();
+    Some(body)
+}
+#[cfg(test)]
+async fn download(
+    client: &reqwest::Client,
+    file: &Attachment,
+    root: &Path,
+    cancel: &AtomicBool,
+    state: &Mutex<Status>,
+    policy: Policy,
+) -> Result<PathBuf, &'static str> {
+    download_shared(client, file, root, cancel, state, policy, &Arc::default()).await
+}
+async fn download_shared(
+    client: &reqwest::Client,
+    file: &Attachment,
+    root: &Path,
+    cancel: &AtomicBool,
+    state: &Mutex<Status>,
+    policy: Policy,
+    shared: &Arc<Shared>,
+) -> Result<PathBuf, &'static str> {
+    checked(cancel)?;
+    if file.size.is_some_and(|size| size > MAX) {
+        return Err("Attachment exceeds size limit");
+    }
+    let destination = root.join(file.key());
+    if destination.exists() && verify(&destination, file, cancel).is_ok() {
+        return Ok(destination);
+    }
+    let link = file.link().ok_or("Invalid attachment")?;
+    let mut response = fetch(client, link.url.clone(), None, cancel, 2, || {
+        *state.lock().unwrap() = Status::Running {
+            bytes: 0,
+            total: file.size,
+            reconnecting: true,
+        };
+        eprintln!("Monogram attachment response stalled; reconnecting");
+    })
+    .await?;
     if response.status() != reqwest::StatusCode::OK {
         return Err("Attachment server refused download");
     }
@@ -439,7 +717,7 @@ async fn download(
         return Err("Download size mismatch");
     }
     let partial = Partial(root.join(format!("{}.part", crate::model::new_id())));
-    let mut output = {
+    let output = {
         let _guard = CACHE_IO.lock().unwrap();
         checked(cancel)?;
         fs::create_dir_all(root).map_err(|_| "Attachment cache unavailable")?;
@@ -452,7 +730,7 @@ async fn download(
             .open(&partial.0)
             .map_err(|_| "Attachment cache unavailable")?
     };
-    let mut cipher = if link.encrypted() {
+    let cipher = if link.encrypted() {
         Some(
             Crypter::new(
                 Cipher::aes_256_gcm(),
@@ -465,74 +743,164 @@ async fn download(
     } else {
         None
     };
-    let mut count = 0;
-    let mut tail = Vec::new();
+    *shared.live.lock().unwrap() = Live {
+        view: Some(Progressive {
+            part: partial.0.clone(),
+            ranges: Vec::new(),
+            total,
+            tail: TailState::Unknown,
+        }),
+        ..Live::default()
+    };
+    let publish = |sink: &Sink| {
+        let mut live = shared.live.lock().unwrap();
+        live.committed = sink.written;
+        live.refresh();
+    };
+    let set_tail = |state: TailState| shared.live.lock().unwrap().set_tail(state);
+    let mut sink = Sink {
+        output,
+        cipher,
+        held: Vec::new(),
+        count: 0,
+        written: 0,
+        head: zeroize::Zeroizing::new(Vec::new()),
+        max: limit + overhead,
+    };
+    enum Event<C> {
+        Chunk(Option<C>),
+        Tail(Option<Vec<u8>>),
+        Want,
+    }
+    let mut tail = TailState::Unknown;
+    let mut task: Option<TailTask> = None;
+    let mut fetched: Option<(u64, Vec<u8>)> = None;
+    let mut stitch = false;
     let mut last = Instant::now();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|error| transfer_error(&error, true))?
-    {
+    loop {
         checked(cancel)?;
-        count += chunk.len() as u64;
-        if count > limit + overhead {
-            return Err("Attachment exceeds size limit");
-        }
-        for chunk in chunk.chunks(32768) {
-            if let Some(cipher) = cipher.as_mut() {
-                tail.extend_from_slice(chunk);
-                if tail.len() <= 16 {
-                    continue;
-                }
-                let length = tail.len() - 16;
-                let mut plain = vec![0; length + 16];
-                let written = cipher
-                    .update(&tail[..length], &mut plain)
-                    .map_err(|_| "File authentication failed")?;
-                output
-                    .write_all(&plain[..written])
-                    .map_err(|_| "Attachment cache unavailable")?;
-                use zeroize::Zeroize;
-                plain.zeroize();
-                tail.drain(..length);
-            } else {
-                output
-                    .write_all(chunk)
-                    .map_err(|_| "Attachment cache unavailable")?;
+        if tail == TailState::Unknown
+            && shared.want.load(Ordering::Acquire)
+            && !sink.head.is_empty()
+        {
+            tail = match total.filter(|_| policy != Policy::Cache) {
+                None => TailState::NotNeeded,
+                Some(total) => match mp4_tail::layout(&sink.head, total) {
+                    mp4_tail::Layout::NeedMore => TailState::Unknown,
+                    mp4_tail::Layout::Tail(start)
+                        if start > sink.count
+                            && start < total
+                            && total + overhead - start <= mp4_tail::MAX_TAIL + 16 =>
+                    {
+                        match sink.output.try_clone() {
+                            Ok(output) => {
+                                let cancel = Arc::new(AtomicBool::new(false));
+                                let gate = Arc::new(Mutex::new(true));
+                                let handle = tokio::spawn(fetch_tail(TailRequest {
+                                    client: client.clone(),
+                                    link: link.clone(),
+                                    start,
+                                    total: total + overhead,
+                                    output,
+                                    shared: shared.clone(),
+                                    cancel: cancel.clone(),
+                                    gate: gate.clone(),
+                                }));
+                                task = Some(TailTask {
+                                    start,
+                                    handle,
+                                    cancel,
+                                    gate,
+                                });
+                                TailState::Pending
+                            }
+                            Err(_) => TailState::NotNeeded,
+                        }
+                    }
+                    _ => TailState::NotNeeded,
+                },
+            };
+            if tail != TailState::Unknown {
+                set_tail(tail);
             }
         }
-        if last.elapsed() > Duration::from_millis(80) {
-            *state.lock().unwrap() = Status::Running {
-                bytes: count.saturating_sub(overhead),
-                total,
-                reconnecting: false,
-            };
-            last = Instant::now();
+        let waiting = tail == TailState::Unknown && !shared.want.load(Ordering::Acquire);
+        let event = tokio::select! {
+            biased;
+            result = async { (&mut task.as_mut().unwrap().handle).await }, if task.is_some() => {
+                Event::Tail(result.ok().flatten())
+            }
+            _ = shared.wake.notified(), if waiting => Event::Want,
+            chunk = response.chunk() => Event::Chunk(chunk.map_err(|error| transfer_error(&error, true))?),
+        };
+        match event {
+            Event::Want => continue,
+            Event::Tail(result) => {
+                let start = task.take().map(|task| task.start).unwrap_or_default();
+                match result {
+                    Some(ciphertext) => {
+                        tail = TailState::Fetched;
+                        fetched = Some((start, ciphertext));
+                    }
+                    None => {
+                        tail = TailState::Refused;
+                        set_tail(tail);
+                    }
+                }
+            }
+            Event::Chunk(None) => break,
+            Event::Chunk(Some(chunk)) => {
+                checked(cancel)?;
+                let mut data = &chunk[..];
+                if let Some((start, _)) = &fetched {
+                    let room = start.saturating_sub(sink.count);
+                    if data.len() as u64 >= room {
+                        data = &data[..room as usize];
+                        stitch = true;
+                    }
+                } else if task
+                    .as_ref()
+                    .is_some_and(|task| sink.count + data.len() as u64 >= task.start)
+                {
+                    // The sequential download caught up first; the tail is no longer useful.
+                    drop(task.take());
+                    tail = TailState::NotNeeded;
+                    let mut live = shared.live.lock().unwrap();
+                    live.tail = None;
+                    live.set_tail(tail);
+                }
+                sink.feed(data)?;
+                if stitch {
+                    break;
+                }
+                if last.elapsed() > Duration::from_millis(80) {
+                    *state.lock().unwrap() = Status::Running {
+                        bytes: sink.count.saturating_sub(overhead),
+                        total,
+                        reconnecting: false,
+                    };
+                    publish(&sink);
+                    last = Instant::now();
+                }
+            }
         }
+    }
+    drop(task);
+    drop(response);
+    if stitch && let Some((_, ciphertext)) = fetched.take() {
+        // The stored tail goes through the same decryptor, so the GCM tag covers it.
+        sink.feed(&ciphertext)?;
     }
     checked(cancel)?;
-    if expected.is_some_and(|size| size != count) {
+    if expected.is_some_and(|size| size != sink.count) {
         return Err("Download size mismatch");
     }
-    if let Some(cipher) = cipher.as_mut() {
-        if tail.len() != 16 {
-            return Err("File authentication failed");
-        }
-        cipher
-            .set_tag(&tail)
-            .map_err(|_| "File authentication failed")?;
-        let mut final_bytes = [0; 16];
-        let written = cipher
-            .finalize(&mut final_bytes)
-            .map_err(|_| "File authentication failed")?;
-        output
-            .write_all(&final_bytes[..written])
-            .map_err(|_| "Attachment cache unavailable")?;
-    }
-    output
+    sink.finish()?;
+    sink.output
         .sync_all()
         .map_err(|_| "Attachment cache unavailable")?;
-    drop(output);
+    publish(&sink);
+    drop(sink);
     verify(&partial.0, file, cancel)?;
     {
         let _guard = CACHE_IO.lock().unwrap();
@@ -636,6 +1004,28 @@ mod tests {
                         let path=header.split_whitespace().nth(1).unwrap().to_string();let attempt={let mut requests=seen.lock().unwrap();requests.push(path.clone());requests.iter().filter(|seen|**seen==path).count()};
                         if path=="/redirect"||path=="/downgrade" {let location=if path=="/redirect"{format!("{base}/file")}else{base.replace("https:","http:")+"/file"};let _=write!(socket,"HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");return;}
                         if path=="/headers-slow" || path=="/recover" && attempt<=2 {while !stopped.load(Ordering::Acquire){thread::sleep(Duration::from_millis(5));}return;}
+                        let range=header.to_ascii_lowercase().lines().find_map(|line|line.strip_prefix("range: bytes=").map(|v|v.trim().to_string()));
+                        if let Some(range)=range {
+                            seen.lock().unwrap().push(format!("{path} bytes={range}"));
+                            let start:usize=range.trim_end_matches('-').parse().unwrap();let total=bytes.len();
+                            let (status,content_range)=match path.as_str(){
+                                "/movie-200"=>("200 OK".to_string(),None),
+                                "/movie-start"=>("206 Partial Content".into(),Some(format!("bytes {}-{}/{total}",start+1,total-1))),
+                                "/movie-total"=>("206 Partial Content".into(),Some(format!("bytes {start}-{}/{}",total-1,total+1))),
+                                "/movie-star"=>("206 Partial Content".into(),Some(format!("bytes {start}-{}/*",total-1))),
+                                _=>("206 Partial Content".into(),Some(format!("bytes {start}-{}/{total}",total-1))),
+                            };
+                            let mut body=if content_range.is_some(){bytes[start..].to_vec()}else{bytes.clone()};
+                            if path=="/movie-tamper"{body[10]^=1;}
+                            let content_range=content_range.map(|v|format!("Content-Range: {v}\r\n")).unwrap_or_default();
+                            let _=write!(socket,"HTTP/1.1 {status}\r\nContent-Length: {}\r\n{content_range}Connection: close\r\n\r\n",body.len());
+                            let _=socket.write_all(&body);return;
+                        }
+                        if path.starts_with("/movie")||path=="/faststart"{
+                            let _=write!(socket,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",bytes.len());
+                            for part in bytes.chunks(8192){if socket.write_all(part).is_err(){break;}thread::sleep(Duration::from_millis(10));}
+                            return;
+                        }
                         let mut body=bytes;if path=="/bad"{if let Some(b)=body.last_mut(){*b^=1;}}
                         let length=if path=="/huge"{MAX+17}else{body.len() as u64+if path=="/short"{1}else{0}};
                         let encoding=if path=="/encoding"{"Content-Encoding: gzip\r\n"}else{""};
@@ -936,5 +1326,225 @@ mod tests {
             );
             fs::remove_dir_all(root).unwrap();
         }
+    }
+
+    fn mp4_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = ((8 + body.len()) as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(body);
+        out
+    }
+    fn media(size: usize) -> Vec<u8> {
+        (0..size).map(|i| (i * 31 % 251) as u8).collect()
+    }
+    /// ftyp, a large mdat, then a small moov: returns the file and the tail offset.
+    fn moov_at_end() -> (Vec<u8>, u64) {
+        let mut out = mp4_box(b"ftyp", b"isom\0\0\0\0isom");
+        out.extend(mp4_box(b"mdat", &media(400 * 1024)));
+        let start = out.len() as u64;
+        out.extend(mp4_box(b"moov", &[7; 3000]));
+        (out, start)
+    }
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+    /// Serves `plain` (encrypted with an IV of `iv` bytes when given) at `route`.
+    fn progressive_fixture(plain: &[u8], iv: Option<usize>, route: &str) -> (Server, Attachment) {
+        let (served, wire) = match iv {
+            None => (plain.to_vec(), None),
+            Some(length) => {
+                let iv: Vec<u8> = (0..length as u8).map(|b| b ^ 0x5a).collect();
+                let key = [9u8; 32];
+                let mut tag = [0; 16];
+                let mut out = openssl::symm::encrypt_aead(
+                    Cipher::aes_256_gcm(),
+                    &key,
+                    Some(&iv),
+                    &[],
+                    plain,
+                    &mut tag,
+                )
+                .unwrap();
+                out.extend_from_slice(&tag);
+                (out, Some([iv, key.to_vec()].concat()))
+            }
+        };
+        let server = Server::new(served);
+        let url = format!("{}{route}", server.url);
+        let mut file = match wire {
+            None => Attachment::bare(&url).unwrap(),
+            Some(secret) => {
+                Attachment::bare(&format!("aesgcm{}#{}", &url[5..], hex(&secret))).unwrap()
+            }
+        };
+        file.size = Some(plain.len() as u64);
+        file.hashes
+            .insert("sha-256".into(), openssl::sha::sha256(plain).to_vec());
+        (server, file)
+    }
+    struct Run {
+        result: Result<PathBuf, &'static str>,
+        samples: Vec<Progressive>,
+        last: Progressive,
+        root: PathBuf,
+    }
+    fn progressive_run(server: &Server, file: &Attachment, want: bool) -> Run {
+        let client = server.client();
+        let root = std::env::temp_dir().join(crate::model::new_id());
+        let state = Mutex::new(Status::Running {
+            bytes: 0,
+            total: None,
+            reconnecting: false,
+        });
+        let shared = Arc::new(Shared::default());
+        shared.want.store(want, Ordering::Release);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut samples = Vec::new();
+        let cancel = AtomicBool::new(false);
+        let result = rt.block_on(async {
+            let download = download_shared(
+                &client,
+                file,
+                &root,
+                &cancel,
+                &state,
+                Policy::Manual,
+                &shared,
+            );
+            tokio::pin!(download);
+            loop {
+                tokio::select! {
+                    result = &mut download => break result,
+                    _ = tokio::time::sleep(Duration::from_millis(5)) => {
+                        if let Some(view) = shared.live.lock().unwrap().view.clone() {
+                            samples.push(view);
+                        }
+                    }
+                }
+            }
+        });
+        let last = shared.live.lock().unwrap().view.clone().unwrap();
+        Run {
+            result,
+            samples,
+            last,
+            root,
+        }
+    }
+    fn no_part_left(root: &Path) -> bool {
+        fs::read_dir(root).map_or(true, |entries| {
+            entries
+                .into_iter()
+                .all(|e| !e.unwrap().path().extension().is_some_and(|s| s == "part"))
+        })
+    }
+    fn range_requests(server: &Server) -> Vec<String> {
+        server
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.contains(" bytes="))
+            .cloned()
+            .collect()
+    }
+    #[test]
+    fn progressive_faststart_ranges_grow_and_need_no_tail() {
+        let mut plain = mp4_box(b"ftyp", b"isom\0\0\0\0isom");
+        plain.extend(mp4_box(b"moov", &[7; 3000]));
+        plain.extend(mp4_box(b"mdat", &media(200 * 1024)));
+        let total = plain.len() as u64;
+        let (server, file) = progressive_fixture(&plain, Some(12), "/faststart");
+        let run = progressive_run(&server, &file, true);
+        assert_eq!(fs::read(run.result.unwrap()).unwrap(), plain);
+        assert_eq!(run.last.tail, TailState::NotNeeded);
+        assert_eq!(run.last.ranges, vec![(0, total)]);
+        assert_eq!(run.last.total, Some(total));
+        assert!(range_requests(&server).is_empty());
+        let mut previous = 0;
+        for sample in &run.samples {
+            assert!(sample.ranges.len() <= 1);
+            if let Some(&(start, end)) = sample.ranges.first() {
+                assert_eq!(start, 0);
+                assert!(end >= previous && end <= total);
+                previous = end;
+            }
+        }
+        assert!(
+            run.samples
+                .iter()
+                .any(|s| s.ranges.first().is_some_and(|r| r.1 > 0 && r.1 < total)),
+            "partial ranges are reported while the download runs"
+        );
+        fs::remove_dir_all(run.root).unwrap();
+    }
+    #[test]
+    fn progressive_moov_at_end_fetches_and_stitches_the_tail() {
+        let (plain, start) = moov_at_end();
+        let total = plain.len() as u64;
+        for iv in [None, Some(12), Some(16)] {
+            let (server, file) = progressive_fixture(&plain, iv, "/movie");
+            let run = progressive_run(&server, &file, true);
+            let path = run.result.unwrap_or_else(|e| panic!("{iv:?}: {e}"));
+            assert_eq!(fs::read(&path).unwrap(), plain, "{iv:?}");
+            assert_eq!(
+                range_requests(&server),
+                vec![format!("/movie bytes={start}-")],
+                "{iv:?}"
+            );
+            assert_eq!(run.last.tail, TailState::Fetched);
+            assert_eq!(run.last.ranges, vec![(0, total)]);
+            assert!(
+                run.samples.iter().any(|s| s.ranges.len() == 2
+                    && s.ranges[1] == (start, total)
+                    && s.ranges[0].1 < start),
+                "{iv:?}: the tail is available before the head reaches it"
+            );
+            assert!(no_part_left(&run.root));
+            fs::remove_dir_all(run.root).unwrap();
+        }
+    }
+    #[test]
+    fn progressive_refused_tail_responses_keep_the_download() {
+        let (plain, start) = moov_at_end();
+        for route in ["/movie-200", "/movie-start", "/movie-total", "/movie-star"] {
+            let (server, file) = progressive_fixture(&plain, Some(12), route);
+            let run = progressive_run(&server, &file, true);
+            let path = run.result.unwrap_or_else(|e| panic!("{route}: {e}"));
+            assert_eq!(fs::read(&path).unwrap(), plain, "{route}");
+            assert_eq!(run.last.tail, TailState::Refused, "{route}");
+            assert_eq!(
+                range_requests(&server),
+                vec![format!("{route} bytes={start}-")],
+                "{route}"
+            );
+            fs::remove_dir_all(run.root).unwrap();
+        }
+    }
+    #[test]
+    fn progressive_tampered_tail_fails_authentication() {
+        let (plain, _) = moov_at_end();
+        let (server, mut file) = progressive_fixture(&plain, Some(12), "/movie-tamper");
+        // Without hashes only the GCM tag protects the file.
+        file.hashes.clear();
+        let run = progressive_run(&server, &file, true);
+        assert_eq!(run.result, Err("File authentication failed"));
+        assert_eq!(range_requests(&server).len(), 1);
+        assert!(!run.root.join(file.key()).exists());
+        assert!(no_part_left(&run.root));
+        let _ = fs::remove_dir_all(run.root);
+    }
+    #[test]
+    fn progressive_without_want_tail_makes_no_range_request() {
+        let (plain, _) = moov_at_end();
+        let (server, file) = progressive_fixture(&plain, Some(16), "/movie");
+        let run = progressive_run(&server, &file, false);
+        assert_eq!(fs::read(run.result.unwrap()).unwrap(), plain);
+        assert_eq!(run.last.tail, TailState::Unknown);
+        assert!(range_requests(&server).is_empty());
+        fs::remove_dir_all(run.root).unwrap();
     }
 }
