@@ -1786,6 +1786,18 @@ impl Slot {
         state.inline(id).is_some() || state.starting.as_ref().is_some_and(|starting| starting.id == id) || state.handing.as_ref().is_some_and(|handing| handing.id == id)
     }
 
+    /// The downloads of `account` are being deleted: any playback of them stops, wherever it is.
+    pub fn stop_account(&self, account: &str) {
+        let mut state = self.0.borrow_mut();
+        if state.current.as_ref().is_some_and(|current| current.account == account) {
+            state.stop_current();
+        }
+        if state.starting.as_ref().is_some_and(|starting| starting.account == account) {
+            state.cancel_starting();
+        }
+        state.abort_handing();
+    }
+
     /// The download of `file` is being cancelled (the bubble's ✕): its playback stops, wherever
     /// it is.
     pub fn stop_for(&self, account: &str, file: &Attachment) {

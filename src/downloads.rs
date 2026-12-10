@@ -177,6 +177,10 @@ impl Downloads {
     pub fn clear(&mut self) {
         self.tasks.clear();
     }
+    /// Stops and forgets every download of `account` (a dropped task is cancelled).
+    pub fn cancel_account(&mut self, account: &str) {
+        self.tasks.retain(|(owner, _), _| owner != account);
+    }
     pub fn start(&mut self, account: &str, file: Attachment) -> Result<(), &'static str> {
         self.start_with_policy(account, file, Policy::Manual)
     }
@@ -294,6 +298,60 @@ pub fn forget(account: &str) -> Result<(), &'static str> {
         fs::remove_dir_all(root).map_err(|_| "Attachment cache could not be removed")?;
     }
     Ok(())
+}
+/// A downloaded original (named by `Attachment::key`) or a download's leftover `.part`. Everything
+/// else under the account root (queued upload snapshots, pasted images, pending contact pictures,
+/// avatars, the sticker upload list) is not downloaded media.
+fn is_downloaded_media(name: &str) -> bool {
+    let hex = |text: &str, length: usize| text.len() == length && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    hex(name, 64) || name.strip_suffix(".part").is_some_and(|id| hex(id, 32))
+}
+/// The downloaded media under `root` and the thumbnails made from them: bytes and their paths.
+fn downloaded_media_in(root: &Path) -> (u64, Vec<PathBuf>) {
+    let mut paths = Vec::new();
+    let mut bytes = 0;
+    let Ok(entries) = fs::read_dir(root) else { return (0, paths) };
+    for entry in entries.flatten() {
+        let (path, name) = (entry.path(), entry.file_name());
+        let Ok(metadata) = fs::symlink_metadata(&path) else { continue };
+        let thumbnails = name == "thumbnails" && metadata.is_dir();
+        if thumbnails {
+            for thumbnail in fs::read_dir(&path).into_iter().flatten().flatten() {
+                if let Some(metadata) = fs::symlink_metadata(thumbnail.path()).ok().filter(|m| m.is_file()) {
+                    bytes += metadata.len();
+                    paths.push(thumbnail.path());
+                }
+            }
+        } else if metadata.is_file() && name.to_str().is_some_and(is_downloaded_media) {
+            bytes += metadata.len();
+            paths.push(path);
+        }
+    }
+    (bytes, paths)
+}
+/// How many bytes the downloaded media of `account` take on this device.
+pub fn media_usage(account: &str) -> Result<u64, &'static str> {
+    Ok(downloaded_media_in(&account_root(account)?).0)
+}
+/// Deletes the downloaded media of `account` and their thumbnails, nothing else. Stop its downloads
+/// first (`Downloads::cancel_account`). Returns the bytes freed.
+pub fn forget_media(account: &str) -> Result<u64, &'static str> {
+    let _guard = CACHE_IO.lock().unwrap();
+    forget_media_in(&account_root(account)?)
+}
+fn forget_media_in(root: &Path) -> Result<u64, &'static str> {
+    let (_, paths) = downloaded_media_in(root);
+    let mut freed = 0;
+    let mut failed = false;
+    for path in paths {
+        let length = fs::symlink_metadata(&path).map(|m| m.len()).unwrap_or(0);
+        match fs::remove_file(&path) {
+            Ok(()) => freed += length,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => failed = true,
+        }
+    }
+    if failed { Err("Some downloaded media could not be deleted") } else { Ok(freed) }
 }
 fn client() -> Result<reqwest::Client, &'static str> {
     client_builder().build().map_err(|_| "HTTPS unavailable")
@@ -922,6 +980,43 @@ async fn download_shared(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forget_media_deletes_downloads_and_thumbnails_only() {
+        let root = std::env::temp_dir().join(format!("forget-media-{}", crate::model::new_id()));
+        let key = "a".repeat(64);
+        let part = format!("{}.part", crate::model::new_id());
+        for (path, bytes) in [
+            (key.clone(), 10),
+            (part.clone(), 5),
+            (format!("thumbnails/{key}-512.preview"), 3),
+            ("uploads/0123.input".into(), 7),
+            ("clipboard/x/pasted.png".into(), 7),
+            ("avatars/b.avatar".into(), 7),
+            ("contact-pending-1.png".into(), 7),
+            ("sticker-uploads.json".into(), 7),
+            ("A".repeat(64), 7),
+            (format!("{key}.json"), 7),
+        ] {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, vec![0; bytes]).unwrap();
+        }
+        // A directory named like a download is not one.
+        fs::create_dir_all(root.join("b".repeat(64))).unwrap();
+        std::os::unix::fs::symlink(root.join("uploads/0123.input"), root.join("c".repeat(64))).unwrap();
+        assert_eq!(downloaded_media_in(&root).0, 18);
+        assert_eq!(forget_media_in(&root), Ok(18));
+        for gone in [key.clone(), part, format!("thumbnails/{key}-512.preview")] {
+            assert!(!root.join(gone).exists());
+        }
+        for kept in ["uploads/0123.input", "clipboard/x/pasted.png", "avatars/b.avatar", "contact-pending-1.png", "sticker-uploads.json", &"A".repeat(64), &format!("{key}.json"), &"b".repeat(64)] {
+            assert!(root.join(kept).exists(), "{kept} is kept");
+        }
+        assert!(fs::symlink_metadata(root.join("c".repeat(64))).is_ok(), "a symlink is left alone");
+        assert_eq!(forget_media_in(&root.join("missing")), Ok(0));
+        fs::remove_dir_all(root).unwrap();
+    }
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use openssl::{
         asn1::Asn1Time,

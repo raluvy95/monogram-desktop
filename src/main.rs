@@ -78,6 +78,7 @@ mod lottie;
 mod markdown;
 mod media;
 mod media_caption;
+mod media_cache_ui;
 mod media_library_ui;
 mod media_store;
 mod motion_photo;

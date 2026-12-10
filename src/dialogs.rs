@@ -1577,6 +1577,7 @@ impl Ui {
         enabled.bind_property("active",&size,"sensitive").sync_create().build();
         let weak=Rc::downgrade(self);size.connect_value_notify(move|row|{if let Some(ui)=weak.upgrade(){let mb=row.value() as u64;ui.auto_download_limit.set(mb*1024*1024);ui.downloads.borrow_mut().reset_automatic();let _=ui.store.set_pref("auto_download_limit_mb",&mb.to_string());}});
         downloads.add(&enabled);downloads.add(&size);general.add(&downloads);
+        general.add(&crate::media_cache_ui::group(self));
         let compression = adw::PreferencesGroup::builder().title("Compression").build();
         for (title, subtitle, setting) in [
             ("Video quality", Some("Size of videos sent compressed"), crate::send_modes_ui::VIDEO_QUALITY),
