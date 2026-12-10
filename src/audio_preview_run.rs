@@ -290,7 +290,7 @@ impl PcmStream {
 }
 
 /// Run `job` on a thread that never exits and return what it returns.
-fn on_the_spawner_thread<T: Send + 'static>(job: impl FnOnce() -> Result<T, Error> + Send + 'static) -> Result<T, Error> {
+pub(crate) fn on_the_spawner_thread<T: Send + 'static>(job: impl FnOnce() -> Result<T, Error> + Send + 'static) -> Result<T, Error> {
     use std::sync::{mpsc, Mutex, OnceLock};
     type Job = Box<dyn FnOnce() + Send>;
     static SPAWNER: OnceLock<Mutex<mpsc::Sender<Job>>> = OnceLock::new();
