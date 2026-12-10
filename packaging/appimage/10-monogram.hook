@@ -5,6 +5,7 @@ export MONOGRAM_ASSET_DIR="$APPDIR/share/monogram-desktop"
 export MONOGRAM_LOTTIE_HELPER="$APPDIR/libexec/monogram-sticker-renderer"
 export MONOGRAM_MEDIA_AUTHOR_HELPER="$APPDIR/libexec/monogram-media-author"
 export MONOGRAM_AUDIO_PREVIEW_HELPER="$APPDIR/libexec/monogram-audio-preview"
+export MONOGRAM_VIDEO_PREVIEW_HELPER="$APPDIR/libexec/monogram-video-preview"
 export MONOGRAM_BWRAP="$APPDIR/bin/bwrap"
 export MONOGRAM_EPOXY_LIBRARY=libepoxy.so.0
 export GTK_USE_PORTAL=1
