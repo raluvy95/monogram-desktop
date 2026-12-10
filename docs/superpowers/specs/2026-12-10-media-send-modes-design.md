@@ -15,29 +15,34 @@ Each attachment's file name can be edited before sending. Non-media files are al
 sent as they are: no compression, no metadata removal, only the editable name.
 
 Out of scope: streaming or progressive playback of received files, video trimming,
-HEIC/AVIF input, and per-attachment modes (the mode applies to the whole message).
+HEIC/AVIF input.
 
 ## User interface (composer)
 
-The Send as control follows `docs/GNOME_UI_GUIDELINES.md`.
+The controls follow `docs/GNOME_UI_GUIDELINES.md`.
 
-- When the message being written has at least one media attachment, a **Send as**
-  button appears in the attachment strip. It opens a popover with:
-  - **Compressed** / **Original** radio items that apply to the whole message.
-  - **Remove metadata** switch: on by default. With Compressed it is shown on and is
-    insensitive, because re-encoding always removes metadata.
-  - **Hide as spoiler**: the existing `spoiler-all` composer action (also stays in the
-    formatting menu).
-- The chosen mode is saved as the preference `media_send_mode`
-  (`compressed` | `original`, default `compressed`) when a message is sent. The next
-  message starts with the mode from that preference. **Remove metadata** is
-  per-message, starts on every time, and is not saved.
-- Every attachment card (media or not) has an editable name: a click on the name
-  label, or a **Rename** button, turns it into an entry. The name is cleaned by the
-  existing `uploads::name()` rules. An empty name falls back to the original. The
-  extension is kept: if the user removes it, the original extension is appended back.
-  After compression the extension is replaced by the output format's (`.mp4`, `.jpg`,
-  `.m4a`). The name shown is the name sent.
+- Every attachment card that can be compressed (a still JPEG/PNG/WebP picture, a video, or
+  audio other than a voice message) has an **SD** toggle in its top-right corner, left of
+  the remove button. On means this file is sent compressed; off means original quality.
+  GIFs, animated pictures, voice messages and other files have no SD toggle.
+- New cards start from the preference `media_send_mode` (`compressed` | `original`,
+  default `compressed`). Toggling a card saves its state as that preference, so the
+  last choice is remembered.
+- Metadata removal for originals is a preference: Preferences → Privacy → **Remove
+  metadata from media you send** (`strip_media_metadata`, on by default). Compressed
+  files never keep metadata.
+- Compression quality is set in Preferences → General → **Compression**, next to
+  Automatic Downloads: **Video quality** 480p / 720p / 1080p (854 / 1280 / 1920 px long
+  edge at 1.2 / 2.5 / 4.5 Mbit/s, default 720p), **Picture size** Standard 1280 px / High
+  2560 px (default High), **Audio quality** 64 / 96 / 128 / 192 kbit/s AAC (default 128).
+  The helper receives these as enum values (`send_prep::Quality`), never as free numbers.
+- Spoilers use the existing **Hide whole message / media as spoiler** formatting action.
+- Every attachment card (media or not) has an editable name: a click on the name opens a
+  small popover with an entry. The label stays ellipsized inside the card, with the full
+  name as its tooltip. The name is cleaned by the existing `uploads::name()` rules. An
+  empty name falls back to the original. The extension is kept: if the user removes it,
+  the original extension is appended back. After compression the extension is replaced
+  by the output format's (`.mp4`, `.jpg`, `.m4a`). The name shown is the name sent.
 - While a card is being processed it shows "Compressing… N %" or "Removing
   metadata…" with a cancel button. Cancelling removes nothing from the composer and
   stops the send of that message.
@@ -115,9 +120,10 @@ does and what mobile lacks.
   with a GPS tag and rotation → MP4 ≤ 1280 px, upright, no tags, `moov` first; remux
   strip keeps codec bytes; audio strip removes ID3 and cover art; cancel stops the
   helper.
-- UI through `tools/headless-gtk-test.sh`: popover appears only with media; mode is
-  remembered; Remove metadata is insensitive with Compressed; the failure card offers
-  Send original with metadata; a non-media-only message shows no Send as control.
+- UI through `tools/headless-gtk-test.sh`: SD appears only on compressible media; its
+  state is remembered; a long name stays inside the card; with the Privacy preference
+  off and SD off a file is sent unprocessed; the failure card offers Send original with
+  metadata.
 - Upload test: the HTTP PUT carries only the body bytes and the slot request carries no
   date.
 
