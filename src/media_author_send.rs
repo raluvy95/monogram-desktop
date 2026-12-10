@@ -12,7 +12,7 @@
 //! chapter events never reach a muxer. Compression needs the source duration (exit 4 without).
 use crate::{
     media_authoring::{self, Format, Limits},
-    send_prep::{self, Action, MediaKind, Probe, Reply, Request},
+    send_prep::{self, Action, MediaKind, Probe, Quality, Reply, Request},
     strip_audio, strip_image, OUTPUT_DIR, SOURCE,
 };
 use gst::prelude::*;
@@ -204,15 +204,15 @@ pub fn send() -> Result<(), i32> {
             std::fs::write(&output, &stripped).map_err(|_| 7)?;
             (None, None)
         }
-        Action::CompressImage { png } => (Some(compress_image(&head, png, &output, &progress)?), None),
+        Action::CompressImage { png } => (Some(compress_image(&head, png, request.quality, &output, &progress)?), None),
         Action::Remux => {
             // A Matroska file whose streams all suit WebM is written as `result.webm`.
             let (written, size) = remux(kind, container, name, request.duration_ms, &progress)?;
             name = written;
             (size, request.duration_ms)
         }
-        Action::CompressVideo => compress_video(&output, request.duration_ms, &progress)?,
-        Action::CompressAudio => compress_audio(&output, request.duration_ms, &progress)?,
+        Action::CompressVideo => compress_video(&output, request.duration_ms, request.quality, &progress)?,
+        Action::CompressAudio => compress_audio(&output, request.duration_ms, request.quality, &progress)?,
     };
     let output = format!("{OUTPUT_DIR}/{name}");
     let written = std::fs::symlink_metadata(&output).map_err(|_| 7)?;
@@ -234,13 +234,13 @@ pub fn send() -> Result<(), i32> {
 }
 
 /// Re-encode a still JPEG, PNG or WebP: EXIF orientation applied to the pixels, the long edge at
-/// most `IMAGE_MAX_EDGE` (never enlarged), then `jpegenc` or, with transparency, `pngenc`. The
+/// most `quality.picture_max_edge()` (never enlarged), then `jpegenc` or, with transparency, `pngenc`. The
 /// encoders write no metadata. Returns the output size.
-fn compress_image(head: &[u8], png: bool, output: &str, progress: &dyn Fn(u32)) -> Result<(u32, u32), i32> {
+fn compress_image(head: &[u8], png: bool, quality: Quality, output: &str, progress: &dyn Fn(u32)) -> Result<(u32, u32), i32> {
     let (format, width, height, _) = crate::identify(&Limits::default())?;
     let turned = format == Format::Jpeg && matches!(strip_image::jpeg_orientation(head), 5..=8);
     let (width, height) = if turned { (height, width) } else { (width, height) };
-    let (out_width, out_height) = send_prep::fit(width, height, send_prep::IMAGE_MAX_EDGE);
+    let (out_width, out_height) = send_prep::fit(width, height, quality.picture_max_edge());
     let mut chain = crate::decode_chain(format)?;
     chain.push(crate::make("videoscale")?);
     let size = crate::make("capsfilter")?;
@@ -580,9 +580,10 @@ fn remux(
     }
 }
 
-/// audioconvert ! audioresample ! stereo or mono at 48 or 44.1 kHz ! AAC ! aacparse, tags dropped.
+/// audioconvert ! audioresample ! stereo or mono at 48 or 44.1 kHz ! AAC at `quality.audio_kbps()` !
+/// aacparse, tags dropped.
 /// Returns the head and the tail of the chain, already added to `pipeline`.
-fn aac_branch(pipeline: &gst::Pipeline) -> Result<(gst::Element, gst::Element), i32> {
+fn aac_branch(pipeline: &gst::Pipeline, quality: Quality) -> Result<(gst::Element, gst::Element), i32> {
     let format = crate::make("capsfilter")?;
     format.set_property(
         "caps",
@@ -592,7 +593,7 @@ fn aac_branch(pipeline: &gst::Pipeline) -> Result<(gst::Element, gst::Element), 
             .build(),
     );
     let encoder = if exists("fdkaacenc") { crate::make("fdkaacenc")? } else { crate::make("avenc_aac")? };
-    encoder.set_property("bitrate", (send_prep::AUDIO_KBPS * 1000) as i32);
+    encoder.set_property("bitrate", (quality.audio_kbps() * 1000) as i32);
     let chain = [
         crate::make("audioconvert")?,
         crate::make("audioresample")?,
@@ -610,9 +611,9 @@ fn aac_branch(pipeline: &gst::Pipeline) -> Result<(gst::Element, gst::Element), 
 
 /// videoflip (applies the orientation tag) ! videoconvert ! videoscale ! fitted I420 ! H.264 !
 /// h264parse, tags dropped. The size is computed from the caps that reach videoscale, so the
-/// result keeps the displayed aspect ratio, has even sides and fits `VIDEO_MAX_EDGE` without
+/// result keeps the displayed aspect ratio, has even sides and fits `quality.video_max_edge()` without
 /// ever being enlarged. Returns the head, the tail and the output size once known.
-fn h264_branch(pipeline: &gst::Pipeline, fps: Option<gst::Fraction>) -> Result<(gst::Element, gst::Element, Arc<Mutex<Option<(u32, u32)>>>), i32> {
+fn h264_branch(pipeline: &gst::Pipeline, fps: Option<gst::Fraction>, quality: Quality) -> Result<(gst::Element, gst::Element, Arc<Mutex<Option<(u32, u32)>>>), i32> {
     let flip = crate::make("videoflip")?;
     flip.set_property_from_str("method", "automatic");
     let scale = crate::make("videoscale")?;
@@ -622,7 +623,7 @@ fn h264_branch(pipeline: &gst::Pipeline, fps: Option<gst::Fraction>) -> Result<(
     let key_frames = fps.map_or(60, |rate| (2 * rate.numer() as u64 / rate.denom() as u64).clamp(1, 600) as u32);
     let encoder = if exists("x264enc") {
         let encoder = crate::make("x264enc")?;
-        encoder.set_property("bitrate", send_prep::VIDEO_KBPS);
+        encoder.set_property("bitrate", quality.video_kbps());
         encoder.set_property_from_str("speed-preset", "veryfast");
         encoder.set_property("key-int-max", key_frames);
         encoder.set_property("threads", 2u32);
@@ -630,11 +631,12 @@ fn h264_branch(pipeline: &gst::Pipeline, fps: Option<gst::Fraction>) -> Result<(
     } else {
         let encoder = crate::make("openh264enc")?;
         encoder.set_property_from_str("rate-control", "bitrate");
-        encoder.set_property("bitrate", send_prep::VIDEO_KBPS * 1000);
+        encoder.set_property("bitrate", quality.video_kbps() * 1000);
         encoder.set_property("gop-size", key_frames);
         encoder
     };
     let size: Arc<Mutex<Option<(u32, u32)>>> = Arc::default();
+    let max_edge = quality.video_max_edge();
     let (filter, out) = (fitted.clone(), size.clone());
     scale.static_pad("sink").ok_or(5)?.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
         let Some(gst::PadProbeData::Event(event)) = &info.data else { return gst::PadProbeReturn::Ok };
@@ -654,7 +656,7 @@ fn h264_branch(pipeline: &gst::Pipeline, fps: Option<gst::Fraction>) -> Result<(
             }
             _ => width,
         };
-        let (fit_width, fit_height) = send_prep::fit(shown, height, send_prep::VIDEO_MAX_EDGE);
+        let (fit_width, fit_height) = send_prep::fit(shown, height, max_edge);
         let even = |side: u32| (side & !1).max(2);
         let (fit_width, fit_height) = (even(fit_width), even(fit_height));
         filter.set_property(
@@ -723,9 +725,9 @@ fn streams() -> Result<(bool, Option<(u32, u32)>, Option<gst::Fraction>), i32> {
     Ok((found.audio, found.size, found.fps))
 }
 
-/// H.264 + AAC in MP4 (`moov` first), long edge at most `VIDEO_MAX_EDGE`, rotation applied to
+/// H.264 + AAC in MP4 (`moov` first), long edge at most `quality.video_max_edge()`, rotation applied to
 /// the pixels, no tags. A source without audio gives a video-only MP4.
-fn compress_video(output: &str, duration_ms: Option<u64>, progress: &dyn Fn(u32)) -> Result<(Option<(u32, u32)>, Option<u64>), i32> {
+fn compress_video(output: &str, duration_ms: Option<u64>, quality: Quality, progress: &dyn Fn(u32)) -> Result<(Option<(u32, u32)>, Option<u64>), i32> {
     let duration_ms = duration_ms.ok_or(4)?;
     let (has_audio, video, fps) = streams()?;
     let pipeline = gst::Pipeline::new();
@@ -737,7 +739,7 @@ fn compress_video(output: &str, duration_ms: Option<u64>, progress: &dyn Fn(u32)
     mux.link(&sink).map_err(|_| 5)?;
     let mut size = None;
     let video_head = if video.is_some() {
-        let (head, tail, fitted) = h264_branch(&pipeline, fps)?;
+        let (head, tail, fitted) = h264_branch(&pipeline, fps, quality)?;
         tail.link_pads(Some("src"), &mux, Some("video_%u")).map_err(|_| 5)?;
         size = Some(fitted);
         Some(head)
@@ -745,7 +747,7 @@ fn compress_video(output: &str, duration_ms: Option<u64>, progress: &dyn Fn(u32)
         None
     };
     let audio_head = if has_audio {
-        let (head, tail) = aac_branch(&pipeline)?;
+        let (head, tail) = aac_branch(&pipeline, quality)?;
         tail.link_pads(Some("src"), &mux, Some("audio_%u")).map_err(|_| 5)?;
         Some(head)
     } else {
@@ -761,9 +763,9 @@ fn compress_video(output: &str, duration_ms: Option<u64>, progress: &dyn Fn(u32)
     Ok((size, Some(duration_ms)))
 }
 
-/// AAC at `AUDIO_KBPS` in M4A (`moov` first), the first audio stream only (cover art and other
+/// AAC at `quality.audio_kbps()` in M4A (`moov` first), the first audio stream only (cover art and other
 /// streams are discarded), no tags.
-fn compress_audio(output: &str, duration_ms: Option<u64>, progress: &dyn Fn(u32)) -> Result<(Option<(u32, u32)>, Option<u64>), i32> {
+fn compress_audio(output: &str, duration_ms: Option<u64>, quality: Quality, progress: &dyn Fn(u32)) -> Result<(Option<(u32, u32)>, Option<u64>), i32> {
     let duration_ms = duration_ms.ok_or(4)?;
     let (has_audio, _, _) = streams()?;
     if !has_audio {
@@ -776,7 +778,7 @@ fn compress_audio(output: &str, duration_ms: Option<u64>, progress: &dyn Fn(u32)
     sink.set_property("location", output);
     pipeline.add_many([&mux, &sink]).map_err(|_| 5)?;
     mux.link(&sink).map_err(|_| 5)?;
-    let (head, tail) = aac_branch(&pipeline)?;
+    let (head, tail) = aac_branch(&pipeline, quality)?;
     tail.link_pads(Some("src"), &mux, Some("audio_%u")).map_err(|_| 5)?;
     progress(10);
     decode_into(&pipeline, None, Some(head))?;

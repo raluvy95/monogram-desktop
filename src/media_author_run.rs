@@ -505,7 +505,7 @@ fn read_head(path: &Path, bytes: usize) -> Option<Vec<u8>> {
 /// The produced file is trusted only after its own header is read: a regular file (not a
 /// symlink), not empty, within the cap, of the planned container, and for a compressed picture
 /// of the reported size within the edge limit. Returns its size.
-fn verify_send_output(path: &Path, action: Action, expected: Container, reply: &Reply) -> Option<u64> {
+fn verify_send_output(path: &Path, action: Action, expected: Container, reply: &Reply, quality: send_prep::Quality) -> Option<u64> {
     let metadata = std::fs::symlink_metadata(path).ok()?;
     if !metadata.is_file() || metadata.len() == 0 || metadata.len() > send_prep::MAX_OUTPUT_BYTES {
         return None;
@@ -516,14 +516,14 @@ fn verify_send_output(path: &Path, action: Action, expected: Container, reply: &
     }
     if let Action::CompressImage { .. } = action {
         let (_, width, height) = media_authoring::sniff_image(&head).ok()?;
-        if (Some(width), Some(height)) != (reply.width, reply.height) || width.max(height) > send_prep::IMAGE_MAX_EDGE {
+        if (Some(width), Some(height)) != (reply.width, reply.height) || width.max(height) > quality.picture_max_edge() {
             return None;
         }
     }
     // A compressed video reports the size it encoded; it must fit the limit with even sides.
     if action == Action::CompressVideo {
         let size_ok = |side: Option<u32>| side.map_or(reply.width.is_none(), |side| side > 0 && side % 2 == 0);
-        if !size_ok(reply.width) || !size_ok(reply.height) || reply.width.max(reply.height).unwrap_or(0) > send_prep::VIDEO_MAX_EDGE {
+        if !size_ok(reply.width) || !size_ok(reply.height) || reply.width.max(reply.height).unwrap_or(0) > quality.video_max_edge() {
             return None;
         }
     }
@@ -538,6 +538,7 @@ fn send_once(
     probe: &Probe,
     cancel: &dyn Fn() -> bool,
     progress: &dyn Fn(u32),
+    quality: send_prep::Quality,
 ) -> Result<(PathBuf, u64, Action, &'static str, &'static str), &'static str> {
     let failed = mode.failure();
     let action = send_prep::plan_for(mode.prep(), probe.kind, probe.container, probe.alpha, probe.animated).ok_or(failed)?;
@@ -554,6 +555,7 @@ fn send_once(
         kind: probe.kind,
         container: probe.container,
         duration_ms: probe.duration_ms,
+        quality,
     };
     let request = serde_json::to_vec(&request).map_err(|_| failed)?;
     let deadline = send_prep::deadline(probe.duration_ms) + SEND_MARGIN;
@@ -575,7 +577,7 @@ fn send_once(
         return Err(failed);
     }
     let path = scratch.join(name);
-    let size = verify_send_output(&path, action, expected, &reply).ok_or(failed)?;
+    let size = verify_send_output(&path, action, expected, &reply, quality).ok_or(failed)?;
     Ok((path, size, action, extension, mime))
 }
 
@@ -584,7 +586,8 @@ fn send_once(
 /// `dest_dir`; the source is never changed. A compressed file larger than its source is replaced
 /// by the metadata-free original. Nothing ever falls back to the untouched source: every failure
 /// is an error the caller shows. Blocks until done, so call it from a worker thread; `progress`
-/// (0..=1000) is called on this thread.
+/// (0..=1000) is called on this thread. Compresses at the default quality; see
+/// `prepare_for_send_with`.
 #[allow(dead_code)]
 pub fn prepare_for_send(
     source: &Path,
@@ -592,6 +595,20 @@ pub fn prepare_for_send(
     dest_dir: &Path,
     cancel: &dyn Fn() -> bool,
     progress: &dyn Fn(u32),
+) -> Result<Prepared, &'static str> {
+    prepare_for_send_with(source, mode, dest_dir, cancel, progress, send_prep::Quality::default())
+}
+
+/// `prepare_for_send` at the given compression quality (picture and video size, bitrates). The
+/// quality is passed to the helper as enum values only, and the output is checked against it.
+#[allow(dead_code)]
+pub fn prepare_for_send_with(
+    source: &Path,
+    mode: SendMode,
+    dest_dir: &Path,
+    cancel: &dyn Fn() -> bool,
+    progress: &dyn Fn(u32),
+    quality: send_prep::Quality,
 ) -> Result<Prepared, &'static str> {
     let failed = mode.failure();
     let source = source.canonicalize().map_err(|_| failed)?;
@@ -623,11 +640,11 @@ pub fn prepare_for_send(
         ProbeRefusal::Invalid => failed,
     })?;
     let (mut path, size, action, mut extension, mut mime) =
-        send_once(&source, &scratch.0, mode, &probe, cancel, progress)?;
+        send_once(&source, &scratch.0, mode, &probe, cancel, progress, quality)?;
     let compressed = !matches!(action, Action::StripImage | Action::StripAudioBytes | Action::Remux);
     if mode == SendMode::Compress && compressed && size > metadata.len() {
         let _ = std::fs::remove_file(&path);
-        (path, _, _, extension, mime) = send_once(&source, &scratch.0, SendMode::Strip, &probe, cancel, progress)?;
+        (path, _, _, extension, mime) = send_once(&source, &scratch.0, SendMode::Strip, &probe, cancel, progress, quality)?;
     }
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(|_| failed)?;
@@ -1349,6 +1366,20 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the built helper, GStreamer plugins and real bubblewrap namespaces"]
+    fn a_png_is_compressed_to_the_standard_picture_size() {
+        use crate::send_prep::{PictureSize, Quality};
+        let (_dir, source) = fixture("big.png", &big_png(3000, 2000));
+        let work = tempdir().unwrap();
+        let quality = Quality { picture: PictureSize::Standard, ..Quality::default() };
+        let prepared = prepare_for_send_with(&source, SendMode::Compress, &work.0, NEVER, &|_| {}, quality).unwrap();
+        assert_private_send_file(&prepared, &work.0, "jpg");
+        let out = std::fs::read(&prepared.path).unwrap();
+        let (format, width, height) = media_authoring::sniff_image(&out).unwrap();
+        assert_eq!((format, width, height), (Format::Jpeg, 1280, 853));
+    }
+
+    #[test]
     #[ignore = "requires the built helper and real bubblewrap namespaces"]
     fn id3_tags_and_cover_art_are_removed_from_an_mp3() {
         let syncsafe = |n: usize| [(n >> 21) as u8 & 0x7f, (n >> 14) as u8 & 0x7f, (n >> 7) as u8 & 0x7f, n as u8 & 0x7f];
@@ -1614,6 +1645,18 @@ mod tests {
         assert_eq!(found.video, [("video/x-h264".to_owned(), 1280, 720)]);
         assert!(found.audio.is_empty() && found.other.is_empty());
         assert!(found.duration_ms.abs_diff(3000) <= 500, "{} ms", found.duration_ms);
+        std::fs::remove_file(&compressed.path).unwrap();
+
+        use crate::send_prep::{Quality, VideoQuality};
+        for (video, size) in [(VideoQuality::P480, (854, 480)), (VideoQuality::P1080, (1920, 1080))] {
+            let quality = Quality { video, ..Quality::default() };
+            let compressed =
+                prepare_for_send_with(&source, SendMode::Compress, &out_dir.0, NEVER, &|_| {}, quality).unwrap();
+            assert_private_send_file(&compressed, &out_dir.0, "mp4");
+            let found = demux(&compressed.path, "qtdemux");
+            assert_eq!(found.video, [("video/x-h264".to_owned(), size.0, size.1)], "{video:?}");
+            std::fs::remove_file(&compressed.path).unwrap();
+        }
     }
 
     #[test]

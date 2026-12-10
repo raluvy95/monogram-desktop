@@ -10,11 +10,7 @@
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
-pub const IMAGE_MAX_EDGE: u32 = 2560;
 pub const JPEG_QUALITY: i32 = 87;
-pub const VIDEO_MAX_EDGE: u32 = 1280;
-pub const VIDEO_KBPS: u32 = 2500;
-pub const AUDIO_KBPS: u32 = 128;
 pub const MAX_INPUT_BYTES: u64 = 512 * 1024 * 1024;
 pub const MAX_OUTPUT_BYTES: u64 = 520 * 1024 * 1024;
 /// Longest source accepted (the documented one-hour limit).
@@ -56,6 +52,102 @@ pub enum Container {
     Wav,
 }
 
+/// Largest edge of a compressed video, and its H.264 bitrate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoQuality {
+    P480,
+    #[default]
+    P720,
+    P1080,
+}
+
+/// Largest edge of a compressed picture (JPEG quality is `JPEG_QUALITY` for both).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PictureSize {
+    Standard,
+    #[default]
+    High,
+}
+
+/// AAC bitrate of compressed audio, in kbit/s.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioQuality {
+    K64,
+    K96,
+    #[default]
+    K128,
+    K192,
+}
+
+/// How hard compression is. Only these enum values cross to the helper, never a raw number.
+/// The default (720p, high-resolution pictures, 128 kbit/s) is the original fixed behaviour.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Quality {
+    pub video: VideoQuality,
+    pub picture: PictureSize,
+    pub audio: AudioQuality,
+}
+
+impl Quality {
+    pub fn video_max_edge(self) -> u32 {
+        match self.video {
+            VideoQuality::P480 => 854,
+            VideoQuality::P720 => 1280,
+            VideoQuality::P1080 => 1920,
+        }
+    }
+
+    pub fn video_kbps(self) -> u32 {
+        match self.video {
+            VideoQuality::P480 => 1200,
+            VideoQuality::P720 => 2500,
+            VideoQuality::P1080 => 4500,
+        }
+    }
+
+    pub fn picture_max_edge(self) -> u32 {
+        match self.picture {
+            PictureSize::Standard => 1280,
+            PictureSize::High => 2560,
+        }
+    }
+
+    pub fn audio_kbps(self) -> u32 {
+        match self.audio {
+            AudioQuality::K64 => 64,
+            AudioQuality::K96 => 96,
+            AudioQuality::K128 => 128,
+            AudioQuality::K192 => 192,
+        }
+    }
+
+    /// From stored preference strings ("480"/"720"/"1080", "standard"/"high",
+    /// "64"/"96"/"128"/"192"). An unknown value gives that field's default.
+    pub fn from_prefs(video: &str, picture: &str, audio: &str) -> Quality {
+        Quality {
+            video: match video {
+                "480" => VideoQuality::P480,
+                "1080" => VideoQuality::P1080,
+                _ => VideoQuality::default(),
+            },
+            picture: match picture {
+                "standard" => PictureSize::Standard,
+                _ => PictureSize::default(),
+            },
+            audio: match audio {
+                "64" => AudioQuality::K64,
+                "96" => AudioQuality::K96,
+                "192" => AudioQuality::K192,
+                _ => AudioQuality::default(),
+            },
+        }
+    }
+}
+
 /// What the runner asks `send` to do. The helper re-derives kind and container from the file and
 /// refuses the job when they differ.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +157,9 @@ pub struct Request {
     pub kind: MediaKind,
     pub container: Container,
     pub duration_ms: Option<u64>,
+    /// Missing in a request from an older caller: the default quality.
+    #[serde(default)]
+    pub quality: Quality,
 }
 
 /// The last line `send` prints on success.
@@ -472,10 +567,70 @@ mod tests {
     }
 
     #[test]
+    fn quality_defaults_to_the_original_limits() {
+        let quality = Quality::default();
+        assert_eq!(quality, Quality { video: VideoQuality::P720, picture: PictureSize::High, audio: AudioQuality::K128 });
+        assert_eq!(
+            (quality.video_max_edge(), quality.video_kbps(), quality.picture_max_edge(), quality.audio_kbps()),
+            (1280, 2500, 2560, 128)
+        );
+    }
+
+    #[test]
+    fn quality_tables() {
+        let video = |video| Quality { video, ..Quality::default() };
+        assert_eq!((video(VideoQuality::P480).video_max_edge(), video(VideoQuality::P480).video_kbps()), (854, 1200));
+        assert_eq!((video(VideoQuality::P720).video_max_edge(), video(VideoQuality::P720).video_kbps()), (1280, 2500));
+        assert_eq!((video(VideoQuality::P1080).video_max_edge(), video(VideoQuality::P1080).video_kbps()), (1920, 4500));
+        let picture = |picture| Quality { picture, ..Quality::default() }.picture_max_edge();
+        assert_eq!((picture(PictureSize::Standard), picture(PictureSize::High)), (1280, 2560));
+        let audio = |audio| Quality { audio, ..Quality::default() }.audio_kbps();
+        assert_eq!(
+            [AudioQuality::K64, AudioQuality::K96, AudioQuality::K128, AudioQuality::K192].map(audio),
+            [64, 96, 128, 192]
+        );
+    }
+
+    #[test]
+    fn quality_is_read_from_preferences() {
+        assert_eq!(
+            Quality::from_prefs("480", "standard", "64"),
+            Quality { video: VideoQuality::P480, picture: PictureSize::Standard, audio: AudioQuality::K64 }
+        );
+        assert_eq!(
+            Quality::from_prefs("1080", "high", "192"),
+            Quality { video: VideoQuality::P1080, picture: PictureSize::High, audio: AudioQuality::K192 }
+        );
+        assert_eq!(Quality::from_prefs("720", "high", "128"), Quality::default());
+        assert_eq!(Quality::from_prefs("96", "x", "96").audio, AudioQuality::K96);
+        assert_eq!(Quality::from_prefs("", "", ""), Quality::default());
+        assert_eq!(Quality::from_prefs("4320", "HIGH", "320"), Quality::default(), "unknown values fall back");
+        assert_eq!(Quality::from_prefs("480", "bogus", "999"), Quality { video: VideoQuality::P480, ..Quality::default() });
+    }
+
+    #[test]
     fn json_with_unknown_fields_or_values_is_refused() {
-        let request = Request { mode: Mode::Strip, kind: Audio, container: Mp3, duration_ms: Some(5) };
+        let request = Request { mode: Mode::Strip, kind: Audio, container: Mp3, duration_ms: Some(5), quality: Quality::default() };
         let json = serde_json::to_string(&request).unwrap();
-        assert_eq!(json, r#"{"mode":"strip","kind":"audio","container":"mp3","duration_ms":5}"#);
+        assert_eq!(
+            json,
+            r#"{"mode":"strip","kind":"audio","container":"mp3","duration_ms":5,"quality":{"video":"p720","picture":"high","audio":"k128"}}"#
+        );
+        assert_eq!(serde_json::from_str::<Request>(&json).unwrap(), request);
+        let older: Request = serde_json::from_str(r#"{"mode":"strip","kind":"audio","container":"mp3","duration_ms":5}"#).unwrap();
+        assert_eq!(older, request, "a request without quality gets the default");
+        assert!(serde_json::from_str::<Request>(
+            r#"{"mode":"strip","kind":"audio","container":"mp3","duration_ms":5,"quality":{"video":"p4k","picture":"high","audio":"k128"}}"#
+        )
+        .is_err());
+        assert!(serde_json::from_str::<Request>(
+            r#"{"mode":"strip","kind":"audio","container":"mp3","duration_ms":5,"quality":{"video":"p720","picture":"high","audio":"k128","kbps":9000}}"#
+        )
+        .is_err());
+        assert!(serde_json::from_str::<Request>(
+            r#"{"mode":"strip","kind":"audio","container":"mp3","duration_ms":5,"quality":{"video":"p720"}}"#
+        )
+        .is_err(), "a partial quality is refused");
         assert!(serde_json::from_str::<Request>(r#"{"mode":"strip","kind":"audio","container":"mp3","duration_ms":5,"x":1}"#).is_err());
         assert!(serde_json::from_str::<Request>(r#"{"mode":"shrink","kind":"audio","container":"mp3","duration_ms":5}"#).is_err());
         let probe: Probe = serde_json::from_str(r#"{"kind":"image","container":"gif","alpha":false,"animated":true}"#).unwrap();
