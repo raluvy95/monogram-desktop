@@ -925,10 +925,13 @@ impl MediaViewer {
         let back = icon_button("go-previous-symbolic", "Back");
         header.pack_start(&back);
         header.set_title_widget(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
+        // A local file, such as a link preview's picture, is no chat attachment to download, but
+        // it can still be edited.
+        let signed_in = !ui.state.borrow().account.is_empty();
         let download = icon_button("folder-download-symbolic", "Download a copy");
-        download.set_visible(!ui.state.borrow().account.is_empty());
+        download.set_visible(signed_in && items.iter().all(|item| item.message.is_some()));
         let edit = icon_button("document-edit-symbolic", "Edit a copy and add it to your message");
-        edit.set_visible(!ui.state.borrow().account.is_empty());
+        edit.set_visible(signed_in);
         let fullscreen = icon_button("view-fullscreen-symbolic", "Fullscreen");
         let end_controls = bx(false, 0);
         let motion_button=crate::motion_photo_ui::button();
@@ -1072,21 +1075,26 @@ impl MediaViewer {
             }) else {
                 return;
             };
-            let id = viewer.items.borrow()[viewer.index.get()].id.clone();
-            let Some(file) = ui
-                .store
-                .message(&viewer.owner, &viewer.peer, &id)
-                .filter(|message| !message.retracted)
-                .and_then(|message| message.attachment)
-            else {
-                ui.notice("This media is no longer available");
-                return;
-            };
-            let path = match ui.downloads.borrow().status(&viewer.owner, &file) {
-                Some(crate::downloads::Status::Ready(path)) if path.is_file() => path,
-                _ => {
-                    ui.notice("Wait for this picture to finish downloading, then edit it");
+            let item = viewer.items.borrow()[viewer.index.get()].clone();
+            // A link preview's picture is already a local file; a chat picture must be downloaded.
+            let path = if item.message.is_none() {
+                item.path
+            } else {
+                let Some(file) = ui
+                    .store
+                    .message(&viewer.owner, &viewer.peer, &item.id)
+                    .filter(|message| !message.retracted)
+                    .and_then(|message| message.attachment)
+                else {
+                    ui.notice("This media is no longer available");
                     return;
+                };
+                match ui.downloads.borrow().status(&viewer.owner, &file) {
+                    Some(crate::downloads::Status::Ready(path)) if path.is_file() => path,
+                    _ => {
+                        ui.notice("Wait for this picture to finish downloading, then edit it");
+                        return;
+                    }
                 }
             };
             // Judged by what the file is, not what it is called.
@@ -1284,7 +1292,7 @@ impl MediaViewer {
         });
         viewer.root.add_controller(swipe);
         viewer.install_zoom();
-        if !viewer.owner.is_empty() {
+        if viewer.live() {
             let pictures = viewer.pictures.borrow().clone();
             let items = viewer.items.borrow().clone();
             for (item, picture) in items.iter().zip(&pictures) {
@@ -1335,8 +1343,13 @@ impl MediaViewer {
         }
         *current = source.map(|source| source.downgrade());
     }
+    /// Whether the items are the chat's messages. A local file, such as a link preview's
+    /// picture, has no message: looking it up would find nothing and close the viewer.
+    fn live(&self) -> bool {
+        !self.owner.is_empty() && self.items.borrow().iter().all(|item| item.message.is_some())
+    }
     fn refresh_source(&self) -> Option<gtk::Widget> {
-        if self.owner.is_empty() {
+        if !self.live() {
             return self
                 .source
                 .borrow()
@@ -1382,6 +1395,11 @@ impl MediaViewer {
         }
     }
     pub fn open(self: &Rc<Self>) {
+        // A viewer that closed while it was being built must not come back: it would stay on
+        // screen with every way out ignoring it, since closing it again does nothing.
+        if self.closing.get() {
+            return;
+        }
         self.refresh_edit();
         if let Some(source) = self
             .source
@@ -1473,7 +1491,7 @@ impl MediaViewer {
         self.refresh_edit();
         self.update_position(delta);
         self.root.grab_focus();
-        if !self.owner.is_empty() {
+        if self.live() {
             let Some(ui) = self.ui.upgrade().filter(|ui| {
                 ui.generation.get() == self.generation
                     && ui.state.borrow().account == self.owner

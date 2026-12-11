@@ -1065,10 +1065,40 @@ mod tests {
         );
         assert_eq!(clicks(&link_preview_card(&preview)), 0, "without a viewer the card only links");
         assert!(ui.active_media.borrow().is_none());
+        // Signed in, the picture is still no chat message: the viewer must neither close itself
+        // on opening nor ignore being closed.
+        ui.state.borrow_mut().account = "me@example.invalid".into();
         ui.view_picture("Post", path.clone(), None);
         assert!(ui.active_media.borrow().is_some(), "the viewer opened");
         let viewer = ui.active_media.borrow().clone().unwrap();
+        let context = glib::MainContext::default();
+        let settle = std::time::Instant::now() + std::time::Duration::from_millis(600);
+        while std::time::Instant::now() < settle {
+            context.iteration(false);
+        }
+        assert!(viewer.root.parent().is_some(), "the viewer stays open on a signed-in account");
+        fn shown(widget: &gtk::Widget, tooltip: &str) -> Option<bool> {
+            if widget.is::<gtk::Button>() && widget.tooltip_text().as_deref() == Some(tooltip) {
+                return Some(widget.is_visible());
+            }
+            let mut child = widget.first_child();
+            while let Some(current) = child {
+                if let Some(found) = shown(&current, tooltip) {
+                    return Some(found);
+                }
+                child = current.next_sibling();
+            }
+            None
+        }
+        let root = viewer.root.upcast_ref::<gtk::Widget>();
+        assert_eq!(shown(root, "Edit a copy and add it to your message"), Some(true), "a preview picture can be edited");
+        assert_eq!(shown(root, "Download a copy"), Some(false), "a preview picture is no attachment to download");
         viewer.close();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while ui.active_media.borrow().is_some() && std::time::Instant::now() < deadline {
+            context.iteration(false);
+        }
+        assert!(ui.active_media.borrow().is_none(), "closing the viewer really closes it");
         let _ = std::fs::remove_dir_all(directory);
         ui.window.close();
     }
