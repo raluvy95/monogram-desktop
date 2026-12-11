@@ -1114,6 +1114,8 @@ struct InlineControls {
     tap: gtk::Box,
     play: gtk::Button,
     spinner: adw::Spinner,
+    /// Sound on or off, for a video with sound.
+    mute: gtk::ToggleButton,
     line: gtk::DrawingArea,
     /// Played and playable, as fractions of the duration.
     progress: Rc<Cell<(f64, f64)>>,
@@ -1160,6 +1162,27 @@ impl InlineControls {
             let (slot, id) = (slot.clone(), id.to_owned());
             play.connect_clicked(move |_| inline_toggle(&slot, &id));
         }
+        let mute = gtk::ToggleButton::new();
+        mute.set_icon_name("audio-volume-muted-symbolic");
+        mute.add_css_class("osd");
+        mute.add_css_class("circular");
+        mute.set_tooltip_text(Some("Unmute"));
+        accessible(&mute, "Unmute");
+        mute.set_halign(gtk::Align::End);
+        mute.set_valign(gtk::Align::End);
+        mute.set_margin_end(8);
+        mute.set_margin_bottom(14);
+        mute.set_visible(false);
+        {
+            let (slot, id) = (slot.clone(), id.to_owned());
+            mute.connect_toggled(move |button| {
+                let Some(slot) = slot.upgrade() else { return };
+                let player = slot.borrow().inline(&id).map(|current| current.player.clone());
+                if let Some(player) = player {
+                    player.set_muted(button.is_active());
+                }
+            });
+        }
         let spinner = adw::Spinner::new();
         spinner.set_size_request(32, 32);
         spinner.set_halign(gtk::Align::Center);
@@ -1189,8 +1212,9 @@ impl InlineControls {
         root.add_overlay(&line);
         root.add_overlay(&spinner);
         root.add_overlay(&play);
+        root.add_overlay(&mute);
         root.update_property(&[gtk::accessible::Property::Label("Video playback")]);
-        let controls = Self { root, tap, play, spinner, line, progress };
+        let controls = Self { root, tap, play, spinner, mute, line, progress };
         controls.starting();
         controls
     }
@@ -1201,6 +1225,7 @@ impl InlineControls {
         accessible(&self.tap, "Loading video");
         self.spinner.set_visible(true);
         self.play.set_visible(false);
+        self.mute.set_visible(false);
         self.line.set_visible(false);
     }
 
@@ -1212,6 +1237,15 @@ impl InlineControls {
         let waiting = player.waiting();
         self.spinner.set_visible(waiting);
         self.play.set_visible(!playing && !waiting);
+        self.mute.set_visible(player.header().is_some_and(|header| header.has_audio));
+        let muted = player.muted.get();
+        if self.mute.is_active() != muted {
+            self.mute.set_active(muted);
+        }
+        let (icon, label) = if muted { ("audio-volume-muted-symbolic", "Unmute") } else { ("audio-volume-high-symbolic", "Mute") };
+        self.mute.set_icon_name(icon);
+        self.mute.set_tooltip_text(Some(label));
+        accessible(&self.mute, label);
         let duration = player.duration_ms();
         self.line.set_visible(duration > 0);
         if duration > 0 {
@@ -1311,6 +1345,8 @@ struct Starting {
     account: String,
     file: Attachment,
     bubble: Bubble,
+    /// Started without sound (automatic playback); the mute button turns it on.
+    muted: bool,
 }
 
 /// The bubble's verified player taking over from the progressive one.
@@ -1763,6 +1799,7 @@ impl Slot {
                         let image = starting.bubble.image().expect("matched above");
                         let source = feed(ui, &starting.account, &starting.file);
                         let player = ProgressivePlayer::new_in(part, container, source, Target::Image(image), "autoaudiosink");
+                        player.set_muted(starting.muted);
                         if state.viewer.root().is_some() && state.viewer.id != starting.id {
                             player.pause();
                         }
@@ -1809,11 +1846,11 @@ impl Slot {
 
     /// The ▶ in a chat bubble was pressed. Stops whatever played, starts the download if needed,
     /// asks for the tail, and starts playing once it can (the viewer's rules), with sound, the
-    /// frames drawn in `image`. Pause, a spinner and a progress line are added
+    /// frames drawn in `image`. `muted`: it starts without sound (the bubble's mute button turns it on). Pause, a spinner and a progress line are added
     /// over `overlay` (the bubble's stage) and removed when playback stops. `round`: a round video;
     /// the image keeps its own round mask. Nothing happens when `id` already plays inline.
     #[allow(clippy::too_many_arguments)]
-    pub fn play_inline(&self, ui: &Rc<Ui>, account: &str, id: &str, file: &Attachment, image: &AspectImage, overlay: &gtk::Overlay, round: bool) {
+    pub fn play_inline(&self, ui: &Rc<Ui>, account: &str, id: &str, file: &Attachment, image: &AspectImage, overlay: &gtk::Overlay, round: bool, muted: bool) {
         if self.is_inline(id) || ui.state.borrow().account != account {
             return;
         }
@@ -1827,8 +1864,14 @@ impl Slot {
         }
         let bubble = Bubble::new(&Rc::downgrade(&self.0), id, image, overlay, round);
         bubble.mount();
-        self.0.borrow_mut().starting = Some(Starting { id: id.to_owned(), account: account.to_owned(), file: file.clone(), bubble });
+        self.0.borrow_mut().starting = Some(Starting { id: id.to_owned(), account: account.to_owned(), file: file.clone(), bubble, muted });
         self.ensure_tick();
+    }
+
+    /// Some video plays, or is about to, in the viewer or in a bubble.
+    pub fn busy(&self) -> bool {
+        let state = self.0.borrow();
+        state.current.is_some() || state.starting.is_some() || state.handing.is_some()
     }
 
     /// Whether `id` plays (or is starting, or is handing over) in its bubble.

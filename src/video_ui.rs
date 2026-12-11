@@ -707,6 +707,8 @@ impl Ui {
         // The tile was shown for the progressive player ("Play while downloading"), before the
         // verified player exists.
         let inline_shown = Rc::new(Cell::new(false));
+        // Set just before an automatic start, which plays without sound.
+        let auto_start = Rc::new(Cell::new(false));
         if let Some(play) = play.filter(|_| !file.sticker) {
             let dimensions = self.store.media_dimensions(&owner, &peer, &id, &file);
             let (width, height) = dimensions.unwrap_or((1, 1));
@@ -714,6 +716,7 @@ impl Ui {
             let weak = Rc::downgrade(self);
             let (view, tile, place, fallback) = (image.downgrade(), button.downgrade(), stage.downgrade(), controls.downgrade());
             let shown = inline_shown.clone();
+            let silent = auto_start.clone();
             let (owner, peer, id, file) = (owner.clone(), peer.clone(), id.clone(), file.clone());
             play.connect_clicked(move |play| {
                 let (Some(ui), Some(image), Some(button), Some(stage)) = (weak.upgrade(), view.upgrade(), tile.upgrade(), place.upgrade()) else {
@@ -736,7 +739,7 @@ impl Ui {
                     button.set_visible(true);
                     shown.set(true);
                 }
-                ui.progressive.play_inline(&ui, &owner, &id, &file, &image, &stage, round);
+                ui.progressive.play_inline(&ui, &owner, &id, &file, &image, &stage, round, silent.replace(false));
                 let inline = ui.progressive.is_inline(&id);
                 play.set_visible(!inline);
                 if !inline && shown.replace(false) {
@@ -749,6 +752,10 @@ impl Ui {
         let tile = button.downgrade();
         let fallback = controls.downgrade();
         let location = content.downgrade();
+        let auto_play = play.map(|play| play.downgrade());
+        let auto_flags = (message.own, message.encrypted);
+        let auto_silent = auto_start.clone();
+        let mut auto_tried = false;
         let mut attached: Option<InlinePlayback> = None;
         let mut round_ready = false;
         let captionless = message.text.is_empty();
@@ -774,6 +781,23 @@ impl Ui {
             }
             if !ui.attachment_is_current(&owner, &peer, &id, &file) {
                 return glib::ControlFlow::Break;
+            }
+            // A video that downloads by itself starts playing, without sound, as soon as it can;
+            // the bubble's mute button turns the sound on. Never takes over another video.
+            if !auto_tried
+                && !file.manual
+                && !file.sticker
+                && ui.auto_download_enabled.get()
+                && crate::attachment_ui::automatic_media_allowed(ui.smoke, auto_flags.0, auto_flags.1, ui.state.borrow().current())
+                && !ui.progressive.busy()
+                && ui.in_chat_viewport(&location)
+                && matches!(ui.downloads.borrow().status(&owner, &file), Some(crate::downloads::Status::Running { .. }))
+                && let Some(play) = auto_play.as_ref().and_then(|play| play.upgrade())
+            {
+                auto_tried = true;
+                auto_silent.set(true);
+                play.emit_clicked();
+                auto_silent.set(false);
             }
             if let Some(binding) = attached.as_ref()
                 && binding.player.media.error().is_some()
