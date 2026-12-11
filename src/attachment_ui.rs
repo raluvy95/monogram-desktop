@@ -516,7 +516,9 @@ impl Ui {
                     glib::ControlFlow::Continue
                 });
             }
-            label.set_visible(reason.is_some());
+            // In the corner over a playing video the text would run past the bubble; the ring
+            // shows the progress.
+            label.set_visible(reason.is_some() && !inline);
             if let Some(reason) = reason {
                 label.set_text(reason);
             }
@@ -895,7 +897,7 @@ pub(crate) mod bubble_progressive_tests {
     }
 
     /// A local HTTPS server sending `bytes` at `rate` bytes a second. Returns its port.
-    fn throttled_server(bytes: Vec<u8>, rate: usize) -> (u16, Vec<u8>) {
+    fn throttled_server(bytes: Vec<u8>, rate: usize, ranges: bool) -> (u16, Vec<u8>) {
         use openssl::{asn1::Asn1Time, bn::BigNum, hash::MessageDigest, pkey::PKey, rsa::Rsa, ssl::{SslAcceptor, SslMethod}, x509::{X509, X509NameBuilder, extension::{BasicConstraints, SubjectAlternativeName}}};
         use std::io::{Read, Write};
         let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
@@ -936,7 +938,7 @@ pub(crate) mod bubble_progressive_tests {
                     }
                     let header = String::from_utf8_lossy(&header).to_ascii_lowercase();
                     eprintln!("sample server: {}", header.lines().filter(|l| l.starts_with("get ") || l.starts_with("range")).collect::<Vec<_>>().join(" | "));
-                    let start = header.lines().find_map(|l| l.strip_prefix("range: bytes=")).and_then(|r| r.trim().trim_end_matches('-').parse::<usize>().ok());
+                    let start = header.lines().find_map(|l| l.strip_prefix("range: bytes=")).and_then(|r| r.trim().trim_end_matches('-').parse::<usize>().ok()).filter(|_| ranges);
                     let body = match start {
                         Some(start) => {
                             let _ = write!(socket, "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{}/{}\r\nConnection: close\r\n\r\n", bytes.len() - start, bytes.len() - 1, bytes.len());
@@ -974,15 +976,20 @@ pub(crate) mod bubble_progressive_tests {
             let source = std::path::PathBuf::from(source);
             let out = std::path::PathBuf::from(std::env::var("MONOGRAM_SAMPLE_OUT").unwrap());
             let rate: usize = std::env::var("MONOGRAM_SAMPLE_RATE").ok().and_then(|r| r.parse().ok()).unwrap_or(200_000);
-            let webm = source.extension().is_some_and(|e| e == "webm");
+            let extension = source.extension().and_then(|e| e.to_str()).unwrap_or("mp4").to_ascii_lowercase();
+            let seconds: u32 = std::env::var("MONOGRAM_SAMPLE_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(16);
             let bytes = std::fs::read(&source).unwrap();
-            let (port, pem) = throttled_server(bytes.clone(), rate);
+            let (port, pem) = throttled_server(bytes.clone(), rate, std::env::var_os("MONOGRAM_SAMPLE_NO_RANGE").is_none());
             *crate::downloads::TEST_ROOT.lock().unwrap() = Some(pem);
             let ui = fixture("BubbleProgressiveSample");
-            let mut file = video(&format!("https://localhost:{port}/sample.{}", if webm { "webm" } else { "mp4" }), &bytes);
-            if webm {
-                file.mime = "video/webm".into();
+            let mut file = video(&format!("https://localhost:{port}/sample.{extension}"), &bytes);
+            file.mime = match extension.as_str() {
+                "webm" => "video/webm",
+                "mkv" => "video/x-matroska",
+                "mov" => "video/quicktime",
+                _ => "video/mp4",
             }
+            .into();
             let (message, content) = bubble(&ui, file.clone());
             // In the app's own chat timeline, so the bubble is in the chat's viewport.
             ui.scroll.set_child(Some(&content));
@@ -994,14 +1001,21 @@ pub(crate) mod bubble_progressive_tests {
             assert!(play.is_visible(), "▶ is offered");
             play.emit_clicked();
             let renderer = window.native().unwrap().renderer().unwrap();
-            for second in (2..=16).step_by(2) {
+            for second in (2..=seconds).step_by(2) {
                 wait(Duration::from_secs(2), || false);
                 let status = match ui.downloads.borrow().status(OWNER, &file) {
                     Some(Status::Running { bytes, total, .. }) => format!("running {bytes} of {total:?}"),
                     Some(Status::Ready(_)) => "ready".into(),
                     other => format!("{:?}", other.map(|s| std::mem::discriminant(&s))),
                 };
-                eprintln!("sample {second} s: inline={} download={status}", ui.progressive.is_inline(&message.id));
+                let player = ui.progressive.player();
+                eprintln!(
+                    "sample {second} s: inline={} download={status} position={:?} ms fallback={:?} verified={:?}",
+                    ui.progressive.is_inline(&message.id),
+                    player.as_ref().map(|p| p.position_ms()),
+                    player.as_ref().and_then(|p| p.fallback()),
+                    ui.images.borrow().videos.iter().map(|(_, v)| (v.media.is_playing(), v.media.is_muted(), v.media.timestamp() / 1000)).collect::<Vec<_>>()
+                );
                 let shown = gtk::WidgetPaintable::new(Some(&window));
                 let snapshot = gtk::Snapshot::new();
                 shown.snapshot(&snapshot, f64::from(window.width()), f64::from(window.height()));

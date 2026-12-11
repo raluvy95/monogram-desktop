@@ -159,7 +159,7 @@ pub(crate) struct Playback {
     /// Kept open while a local file plays. A stream has none.
     _input: Option<VerifiedFile>,
     pub(crate) expanded: Cell<bool>,
-    inline_interactive: Cell<bool>,
+    pub(crate) inline_interactive: Cell<bool>,
     inline_users: Cell<usize>,
     /// When a preview was first seen ready, for [`Playback::keep_preview_silent`].
     prepared_at: Cell<Option<Instant>>,

@@ -129,6 +129,10 @@ impl Downloads {
     pub fn invalidate(&mut self, account: &str, file: &Attachment) {
         self.tasks.remove(&(account.into(), file.key()));
     }
+    /// Whether the download of the file with this `Attachment::key` is running.
+    pub fn running(&self, account: &str, key: &str) -> bool {
+        self.tasks.get(&(account.into(), key.into())).is_some_and(|task| matches!(*task.state.lock().unwrap(), Status::Running { .. }))
+    }
     pub fn status(&self, account: &str, file: &Attachment) -> Option<Status> {
         self.tasks
             .get(&(account.into(), file.key()))

@@ -269,6 +269,7 @@ fn read(
     pushed: &Pushed,
 ) {
     let mut sinks: Option<Sinks> = None;
+    let mut size = (0usize, 0usize);
     loop {
         let record = match preview.next() {
             Ok(Some(record)) => record,
@@ -291,6 +292,7 @@ fn read(
         };
         match record {
             Record::Header(header) => {
+                size = (header.width as usize, header.height as usize);
                 if events.send(Event::Header(header)).is_err() {
                     return;
                 }
@@ -302,6 +304,7 @@ fn read(
             Record::Video { pts_ns, frame } => {
                 let Some(sinks) = &sinks else { continue };
                 let pts = pts_ns.saturating_sub(start_ns);
+                let Some(frame) = padded_i420(frame, size.0, size.1) else { return };
                 if push(&sinks.video, frame, pts, None).is_err() {
                     return;
                 }
@@ -350,6 +353,34 @@ fn appsrc(caps: gst::Caps) -> Option<gst_app::AppSrc> {
     source.set_max_bytes(MAX_QUEUE_BYTES);
     source.set_property("is-live", false);
     Some(source)
+}
+
+/// A tightly packed I420 frame (as the records carry it) in GStreamer's default I420 layout,
+/// whose rows are padded to 4 bytes: without it a width that is not a multiple of 8 is read
+/// with the wrong stride and the pipeline stops. None when `frame` is not `width` x `height`.
+fn padded_i420(frame: Vec<u8>, width: usize, height: usize) -> Option<Vec<u8>> {
+    let (chroma_width, chroma_height) = (width.div_ceil(2), height.div_ceil(2));
+    if frame.len() != width * height + 2 * chroma_width * chroma_height {
+        return None;
+    }
+    let (stride, chroma_stride) = (width.next_multiple_of(4), chroma_width.next_multiple_of(4));
+    if (stride, chroma_stride) == (width, chroma_width) {
+        return Some(frame);
+    }
+    let mut padded = vec![0; stride * height + 2 * chroma_stride * chroma_height];
+    let rows = |source: &[u8], target: &mut [u8], row: usize, target_row: usize, count: usize| {
+        for (from, to) in source.chunks_exact(row).zip(target.chunks_exact_mut(target_row)).take(count) {
+            to[..row].copy_from_slice(from);
+        }
+    };
+    let (luma, chroma) = frame.split_at(width * height);
+    let (u, v) = chroma.split_at(chroma_width * chroma_height);
+    let (padded_luma, padded_chroma) = padded.split_at_mut(stride * height);
+    let (padded_u, padded_v) = padded_chroma.split_at_mut(chroma_stride * chroma_height);
+    rows(luma, padded_luma, width, stride, height);
+    rows(u, padded_u, chroma_width, chroma_stride, chroma_height);
+    rows(v, padded_v, chroma_width, chroma_stride, chroma_height);
+    Some(padded)
 }
 
 /// The pipeline for `header`. Main thread: the sink's paintable belongs to this thread.
@@ -614,6 +645,10 @@ impl ProgressivePlayer {
     /// Waiting for data, or for the first frame.
     fn waiting(&self) -> bool {
         self.buffering.get() && (self.want_play.get() || self.seek_target.get().is_some()) || self.header().is_none()
+    }
+    /// Everything that was there was played to the end.
+    fn at_end(&self) -> bool {
+        self.session.borrow().as_ref().is_some_and(|session| session.eos)
     }
     /// The download is complete and everything was played.
     fn finished(&self) -> bool {
@@ -1350,6 +1385,13 @@ impl ViewerState {
     }
 }
 
+/// See `SlotState::deferred`.
+struct Deferred {
+    id: String,
+    account: String,
+    key: String,
+}
+
 #[derive(Default)]
 struct SlotState {
     viewer: ViewerState,
@@ -1362,6 +1404,9 @@ struct SlotState {
     /// The inline video a new viewer (its token) paused when it was created; it goes on if
     /// the viewer opens on that video.
     opening_pause: Option<(u64, String)>,
+    /// The bubble (message id) whose video was asked to play but can only start once its download
+    /// is verified: the host refused the tail, or the download finished before playback started.
+    deferred: Option<Deferred>,
 }
 
 impl SlotState {
@@ -1429,6 +1474,7 @@ impl SlotState {
     }
     /// Before anything starts playing: whatever played stops, wherever it was.
     fn stop_all(&mut self) {
+        self.deferred = None;
         self.stop_current();
         self.cancel_starting();
         self.abort_handing();
@@ -1510,13 +1556,22 @@ impl SlotState {
         }
         let Step::Ready(carry) = handing.player.hand_over(&handing.media) else { return };
         let mut handing = self.handing.take().expect("checked above");
-        carry.apply(&handing.media);
-        // Sound on until the end, then the usual muted, looping preview.
-        handing.media.set_loop(false);
+        let ended = handing.player.at_end();
         image.set_paintable(Some(handing.media.clone().upcast()));
         handing.bubble.unmount();
         handing.player.halt();
         drop(handing.player);
+        if ended {
+            // A short video played to its end before the download was checked.
+            to_preview(&handing.media);
+            if let Some(done) = handing.done.take() {
+                done();
+            }
+            return;
+        }
+        carry.apply(&handing.media);
+        // Sound on until the end, then the usual muted, looping preview.
+        handing.media.set_loop(false);
         back_to_preview_at_end(&handing.media, handing.done.take());
     }
 
@@ -1525,8 +1580,23 @@ impl SlotState {
     }
 }
 
-/// When `media` ends: muted and looping again, and `done` is called.
+/// The usual muted, looping preview, from the start.
+fn to_preview(media: &gtk::MediaStream) {
+    media.set_muted(true);
+    media.set_loop(true);
+    media.seek(0);
+    media.play();
+}
+
+/// When `media` ends (or now, if it already has): muted and looping again, and `done` is called.
 fn back_to_preview_at_end(media: &gtk::MediaStream, done: Option<Box<dyn FnOnce()>>) {
+    if media.is_ended() {
+        to_preview(media);
+        if let Some(done) = done {
+            done();
+        }
+        return;
+    }
     let done = RefCell::new(done);
     let handler = Rc::new(RefCell::new(None::<glib::SignalHandlerId>));
     let held = handler.clone();
@@ -1535,10 +1605,7 @@ fn back_to_preview_at_end(media: &gtk::MediaStream, done: Option<Box<dyn FnOnce(
             return;
         }
         let done = done.borrow_mut().take();
-        media.set_muted(true);
-        media.set_loop(true);
-        media.seek(0);
-        media.play();
+        to_preview(media);
         if let Some(signal) = held.borrow_mut().take() {
             media.disconnect(signal);
         }
@@ -1685,6 +1752,9 @@ impl Slot {
                     None | Some(Readiness::Wait) => {}
                     Some(Readiness::Fail(why)) => {
                         notice = why.text();
+                        if why == Fallback::AfterDownload {
+                            state.deferred = state.starting.as_ref().map(|starting| Deferred { id: starting.id.clone(), account: starting.account.clone(), key: starting.file.key() });
+                        }
                         state.cancel_starting();
                     }
                     Some(Readiness::Go(part, container)) => {
@@ -1715,7 +1785,15 @@ impl Slot {
                 let switched = ui.as_ref().is_some_and(|ui| ui.state.borrow().account != current.account);
                 let fallback = current.player.fallback();
                 if gone || switched || fallback.is_some() || current.player.finished() {
-                    notice = notice.or(fallback.and_then(Fallback::text));
+                    let downloading = ui.as_ref().is_some_and(|ui| ui.downloads.borrow().running(&current.account, &current.key));
+                    if fallback.is_some() && !gone && !switched && downloading {
+                        // It cannot play while downloading (a format the helper does not take,
+                        // too heavy, a missing tail): it plays once the download is checked.
+                        state.deferred = Some(Deferred { id: current.id.clone(), account: current.account.clone(), key: current.key.clone() });
+                        notice = notice.or(Fallback::AfterDownload.text());
+                    } else {
+                        notice = notice.or(fallback.and_then(Fallback::text));
+                    }
                     state.stop_current();
                 } else if let Some(bubble) = &current.bubble {
                     bubble.controls.refresh(&current.player);
@@ -1762,6 +1840,7 @@ impl Slot {
     /// The downloads of `account` are being deleted: any playback of them stops, wherever it is.
     pub fn stop_account(&self, account: &str) {
         let mut state = self.0.borrow_mut();
+        state.deferred = None;
         if state.current.as_ref().is_some_and(|current| current.account == account) {
             state.stop_current();
         }
@@ -1781,6 +1860,9 @@ impl Slot {
         }
         if state.starting.as_ref().is_some_and(|starting| starting.account == account && starting.file.key() == key) {
             state.cancel_starting();
+        }
+        if state.deferred.as_ref().is_some_and(|deferred| deferred.account == account && deferred.key == key) {
+            state.deferred = None;
         }
     }
 
@@ -1811,9 +1893,29 @@ impl Slot {
         {
             let mut guard = self.0.borrow_mut();
             let state = &mut *guard;
-            if state.starting.as_ref().is_some_and(|starting| starting.id == id) {
-                state.cancel_starting();
-                return false;
+            let asked = state.starting.as_ref().is_some_and(|starting| starting.id == id) || state.deferred.as_ref().is_some_and(|deferred| deferred.id == id);
+            if asked {
+                // Asked to play, and it could not start before the download finished: it plays
+                // now, from the start, with sound.
+                state.stop_all();
+                let ui = state.ui.upgrade();
+                drop(guard);
+                if let Some(ui) = ui {
+                    for (_, other) in &ui.images.borrow().videos {
+                        if &other.media != media && !other.media.is_muted() {
+                            other.media.pause();
+                            other.media.set_muted(true);
+                            other.media.set_loop(true);
+                            other.inline_interactive.set(false);
+                        }
+                    }
+                }
+                media.set_loop(false);
+                media.set_muted(false);
+                media.seek(0);
+                media.play();
+                back_to_preview_at_end(media, Some(Box::new(done)));
+                return true;
             }
             if state.handing.as_ref().is_some_and(|handing| handing.id == id) {
                 return true;
@@ -1851,7 +1953,7 @@ impl Slot {
         self.0.borrow().current.as_ref().map(|current| current.place)
     }
     #[cfg(test)]
-    fn player(&self) -> Option<Rc<ProgressivePlayer>> {
+    pub(crate) fn player(&self) -> Option<Rc<ProgressivePlayer>> {
         self.0.borrow().current.as_ref().map(|current| current.player.clone())
     }
 }
@@ -2094,6 +2196,73 @@ fn press(slot: &Weak<RefCell<SlotState>>, token: u64, ui: &Weak<Ui>, account: &s
 mod tests {
     use super::*;
     use std::io::Write;
+
+    /// Converts one padded I420 frame with the caps the app uses to `format`; returns the output
+    /// and its row stride.
+    fn convert_padded(frame: Vec<u8>, width: usize, height: usize, format: &str) -> (Vec<u8>, usize) {
+        let padded = padded_i420(frame, width, height).unwrap();
+        let caps = gst::Caps::builder("video/x-raw").field("format", "I420").field("width", width as i32).field("height", height as i32).field("framerate", gst::Fraction::new(0, 1)).build();
+        let source = gst_app::AppSrc::builder().caps(&caps).format(gst::Format::Time).build();
+        let convert = gst::ElementFactory::make("videoconvert").build().unwrap();
+        convert.set_property_from_str("dither", "none");
+        let filter = gst::ElementFactory::make("capsfilter").property("caps", gst::Caps::builder("video/x-raw").field("format", format).build()).build().unwrap();
+        let sink = gst_app::AppSink::builder().sync(false).build();
+        let pipeline = gst::Pipeline::new();
+        let elements = [source.upcast_ref::<gst::Element>(), &convert, &filter, sink.upcast_ref()];
+        pipeline.add_many(elements).unwrap();
+        gst::Element::link_many(elements).unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let mut buffer = gst::Buffer::from_mut_slice(padded);
+        buffer.get_mut().unwrap().set_pts(gst::ClockTime::ZERO);
+        source.push_buffer(buffer).unwrap();
+        let sample = sink.try_pull_sample(gst::ClockTime::from_seconds(5)).unwrap_or_else(|| panic!("{width}x{height}: no frame came out"));
+        let bytes = sample.buffer().unwrap().map_readable().unwrap().as_slice().to_vec();
+        pipeline.set_state(gst::State::Null).unwrap();
+        let stride = bytes.len() / height;
+        (bytes, stride)
+    }
+
+    /// The padded frame goes through `videoconvert` unchanged: the luma exactly (to GRAY8), and
+    /// each chroma row stays one colour across the width (a wrong stride shears rows into each
+    /// other).
+    #[test]
+    fn padded_i420_goes_through_videoconvert() {
+        gst::init().unwrap();
+        for (width, height) in [(1138usize, 640usize), (90, 64), (34, 20), (584, 584), (1270, 714)] {
+            let (cw, ch) = (width / 2, height / 2);
+            // Limited range, as I420 video is.
+            let luma: Vec<u8> = (0..height).flat_map(|row| (0..width).map(move |column| (16 + (row * 31 + column * 7) % 220) as u8)).collect();
+            let chroma = |value: fn(usize) -> u8| (0..ch).flat_map(move |row| std::iter::repeat_n(value(row), cw)).collect::<Vec<u8>>();
+            let mut frame = luma.clone();
+            frame.extend(chroma(|_| 128));
+            frame.extend(chroma(|_| 128));
+            let (gray, stride) = convert_padded(frame, width, height, "GRAY8");
+            // Depending on the size videoconvert takes the luma as it is or stretches 16..235 to
+            // 0..255, with some rounding. A sheared frame is off by tens on average either way; a
+            // right one by a few at most.
+            let (mut same, mut stretched) = (0., 0.);
+            for row in 0..height {
+                for column in 0..width {
+                    let (input, got) = (f64::from(luma[row * width + column]), f64::from(gray[row * stride + column]));
+                    same += (got - input).abs();
+                    stretched += (got - (input - 16.) * 255. / 219.).abs();
+                }
+            }
+            let error = same.min(stretched) / (width * height) as f64;
+            assert!(error < 4., "{width}x{height} luma is off by {error:.1} on average");
+            let mut frame = vec![128u8; width * height];
+            frame.extend(chroma(|row| (40 + row * 37 % 180) as u8));
+            frame.extend(chroma(|row| (200 - row * 23 % 150) as u8));
+            let (rgba, stride) = convert_padded(frame, width, height, "RGBA");
+            for row in 0..height {
+                let first = &rgba[row * stride..][..4];
+                for column in 0..width {
+                    assert_eq!(&rgba[row * stride + column * 4..][..4], first, "{width}x{height} chroma at {column},{row}");
+                }
+            }
+        }
+        assert!(padded_i420(vec![0; 5], 2, 2).is_none(), "a frame of the wrong size");
+    }
 
     fn fixture(name: &str) -> Vec<u8> {
         std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)).unwrap()
