@@ -270,6 +270,11 @@ impl Attachment {
     pub fn media_candidate(&self) -> bool {
         self.image_candidate() || self.video_candidate()
     }
+    /// Named like a round video note. Those play through their own path, never "Play while downloading".
+    pub fn round_named(&self) -> bool {
+        let name = self.name.to_ascii_lowercase();
+        !self.sticker && name.starts_with("round_video_") && name.ends_with(".mp4")
+    }
     pub fn round_video(&self, width: u32, height: u32, duration_us: i64) -> bool {
         let name = self.name.to_ascii_lowercase();
         !self.sticker

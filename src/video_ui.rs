@@ -709,7 +709,8 @@ impl Ui {
         let inline_shown = Rc::new(Cell::new(false));
         // Set just before an automatic start, which plays without sound.
         let auto_start = Rc::new(Cell::new(false));
-        if let Some(play) = play.filter(|_| !file.sticker) {
+        let play = play.filter(|_| !file.sticker && !file.round_named());
+        if let Some(play) = play {
             let dimensions = self.store.media_dimensions(&owner, &peer, &id, &file);
             let (width, height) = dimensions.unwrap_or((1, 1));
             let round = file.round_video(width, height, 1);

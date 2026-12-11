@@ -31,6 +31,7 @@ pub(crate) fn download_status(status: Option<&Status>) -> String {
 fn offers_play(file: &crate::file_share::Attachment, status: Option<&Status>, inline: bool) -> bool {
     file.video_candidate()
         && !file.sticker
+        && !file.round_named()
         && !inline
         && matches!(status, None | Some(Status::Running { .. } | Status::Deferred { .. }))
 }
