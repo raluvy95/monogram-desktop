@@ -358,7 +358,39 @@ fn forget_media_in(root: &Path) -> Result<u64, &'static str> {
     if failed { Err("Some downloaded media could not be deleted") } else { Ok(freed) }
 }
 fn client() -> Result<reqwest::Client, &'static str> {
-    client_builder().build().map_err(|_| "HTTPS unavailable")
+    // Attachment URLs come from other people, so they may only reach public addresses. Name lookups
+    // are filtered by the resolver, which also pins the connection to the addresses it checked;
+    // IP-literal hosts skip the resolver and are checked in `fetch`.
+    client_builder().dns_resolver(PublicOnly(guarded())).build().map_err(|_| "HTTPS unavailable")
+}
+/// False only in tests that talk to a local HTTPS fixture.
+fn guarded() -> bool {
+    #[cfg(test)]
+    if TEST_ROOT.lock().unwrap().is_some() {
+        return false;
+    }
+    true
+}
+struct PublicOnly(bool);
+impl reqwest::dns::Resolve for PublicOnly {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let (host, guarded) = (name.as_str().to_owned(), self.0);
+        Box::pin(async move {
+            let found: Vec<_> = tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
+            if guarded && (found.is_empty() || found.iter().any(|a| !crate::link_previews::public_address(a.ip()))) {
+                return Err("Download address is not public".into());
+            }
+            Ok(Box::new(found.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+/// A URL whose host is an IP literal must be a public address (names are checked by `PublicOnly`).
+fn public_literal(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else { return false };
+    match host.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>() {
+        Ok(ip) => crate::link_previews::public_address(ip),
+        Err(_) => true,
+    }
 }
 pub(crate) fn client_builder() -> reqwest::ClientBuilder {
     let builder = https_client_builder().read_timeout(Duration::from_secs(30));
@@ -495,6 +527,9 @@ async fn fetch(
 ) -> Result<reqwest::Response, &'static str> {
     for _ in 0..=5 {
         checked(cancel)?;
+        if guarded() && !public_literal(&url) {
+            return Err("Unsafe download address");
+        }
         let request = || {
             let request = client
                 .get(url.clone())
@@ -984,6 +1019,25 @@ async fn download_shared(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn download_addresses_must_be_public() {
+        let url = |u: &str| reqwest::Url::parse(u).unwrap();
+        for bad in ["https://127.0.0.1/a", "https://10.1.2.3/a", "https://192.168.0.5/a", "https://169.254.169.254/a",
+            "https://2130706433/a", "https://0x7f.1/a", "https://[::1]/a", "https://[fd00::1]/a", "https://[::ffff:127.0.0.1]/a"] {
+            assert!(!public_literal(&url(bad)), "{bad}");
+        }
+        for good in ["https://example.org/a", "https://93.184.216.34/a", "https://[2606:2800:220:1::1]/a"] {
+            assert!(public_literal(&url(good)), "{good}");
+        }
+    }
+    #[test]
+    fn the_download_resolver_refuses_names_that_reach_the_local_network() {
+        use reqwest::dns::Resolve;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let ask = |host: &str, guarded| rt.block_on(PublicOnly(guarded).resolve(host.parse().unwrap()));
+        assert!(ask("localhost", true).is_err());
+        assert!(ask("localhost", false).is_ok());
+    }
 
     #[test]
     fn forget_media_deletes_downloads_and_thumbnails_only() {
