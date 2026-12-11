@@ -193,6 +193,8 @@ struct SourceState {
     next_id: u64,
     /// MP4: a `moov` box has been read.
     moov_seen: bool,
+    /// MP4: that `moov` has an `mvex`, so the samples are in `moof` fragments further on.
+    fragmented: bool,
 }
 impl SourceState {
     fn add(&mut self, start: u64, end: u64) {
@@ -262,9 +264,16 @@ impl Source {
         // `moov`, or matroskademux looking for the Cues at the end. Waiting would hold playback
         // until the download ends, so it is answered with end of stream; the demuxer then plays
         // from what it has. Reads that continue from available data always wait.
+        // A read no file could reach: qtdemux probing for the `mfro` index at the end of a file
+        // whose size it does not know.
+        if request.offset > MAX_OFFSET {
+            return Decision::End;
+        }
+        // In a fragmented MP4, qtdemux jumps from each `moof` over its `mdat` to the next `moof`:
+        // that is the rest of the video, not a look ahead, so it waits like any other read.
         let jump = !state.covers(request.offset, request.offset + 1) && request.offset > state.edge();
         let speculative = match self.container {
-            Container::Mp4 => !self.exposed.load(Ordering::SeqCst) && state.moov_seen,
+            Container::Mp4 => !self.exposed.load(Ordering::SeqCst) && state.moov_seen && !state.fragmented,
             Container::Matroska => true,
         };
         if jump && speculative {
@@ -304,6 +313,7 @@ impl Source {
                     } else {
                         if self.container == Container::Mp4 && data.len() >= 8 && &data[4..8] == b"moov" {
                             state.moov_seen = true;
+                            state.fragmented = moov_has_mvex(&data);
                         }
                         state.offset = request.offset + data.len() as u64;
                         // Pushed under the lock, so a newer request cannot receive stale bytes.
@@ -423,6 +433,27 @@ fn too_big(structure: &gst::StructureRef) -> bool {
     let w = structure.get::<i32>("width").unwrap_or(0);
     let h = structure.get::<i32>("height").unwrap_or(0);
     w > MAX_SOURCE || h > MAX_SOURCE
+}
+
+/// Larger than any file the helper reads (2^60 bytes).
+const MAX_OFFSET: u64 = 1 << 60;
+
+/// Whether the `moov` box at the start of `data` has an `mvex` child (a fragmented MP4).
+fn moov_has_mvex(data: &[u8]) -> bool {
+    let size = data.get(..4).map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    let moov = &data[..size.clamp(8, data.len().max(8)).min(data.len())];
+    let mut at = 8;
+    while at + 8 <= moov.len() {
+        let child = u32::from_be_bytes([moov[at], moov[at + 1], moov[at + 2], moov[at + 3]]) as usize;
+        if &moov[at + 4..at + 8] == b"mvex" {
+            return true;
+        }
+        if child < 8 {
+            return false;
+        }
+        at += child;
+    }
+    false
 }
 
 /// An I420 frame in the tightly packed layout the records carry. GStreamer's default layout pads
@@ -817,4 +848,31 @@ fn main() {
         _ => Err(3),
     };
     exit_now(result.err().unwrap_or(0));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn boxed(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(body);
+        out
+    }
+
+    #[test]
+    fn moov_has_mvex_finds_only_a_direct_child() {
+        let mvhd = boxed(b"mvhd", &[0; 100]);
+        let trak = boxed(b"trak", &boxed(b"mvex", &[]));
+        let plain = boxed(b"moov", &[mvhd.clone(), trak.clone()].concat());
+        let fragmented = boxed(b"moov", &[mvhd.clone(), trak, boxed(b"mvex", &boxed(b"trex", &[0; 24]))].concat());
+        assert!(!moov_has_mvex(&plain), "an mvex inside a trak is not the moov's");
+        assert!(moov_has_mvex(&fragmented));
+        // Followed by other boxes in the same read, cut short, or broken.
+        assert!(moov_has_mvex(&[fragmented.clone(), boxed(b"moof", &[0; 16])].concat()));
+        assert!(!moov_has_mvex(&fragmented[..20]));
+        assert!(!moov_has_mvex(&boxed(b"moov", &[0, 0, 0, 1, b'x', b'x', b'x', b'x'])));
+        assert!(!moov_has_mvex(&[]));
+    }
 }
