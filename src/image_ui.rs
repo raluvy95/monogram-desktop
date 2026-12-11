@@ -404,7 +404,8 @@ impl Ui {
                     Some(Ok(image)) => {
                         if let Some(preview) = preview.as_ref() {
                             preview.stop();
-                            button.set_sensitive(true);
+                            button.set_can_target(true);
+                            button.set_focusable(true);
                         }
                         ui.remember_media_metadata(
                             &owner,

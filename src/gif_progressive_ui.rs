@@ -130,6 +130,8 @@ impl GifPreview {
         if was {
             picture.set_paintable(None);
             button.set_visible(false);
+            button.set_can_target(true);
+            button.set_focusable(true);
             controls.remove_css_class("progressive-preview");
         }
     }
@@ -231,7 +233,9 @@ impl GifPreview {
                 crate::widgets::set_media_ratio(&controls, &texture);
                 picture.set_paintable(Some(texture.upcast()));
                 button.set_visible(true);
-                button.set_sensitive(false);
+                // Not insensitive: GTK would dim the picture over the placeholder.
+                button.set_can_target(false);
+                button.set_focusable(false);
                 controls.add_css_class("progressive-preview");
                 shown.set(true);
             }
