@@ -117,6 +117,8 @@ impl Drop for Task {
 #[derive(Default)]
 pub struct Downloads {
     tasks: HashMap<(String, String), Task>,
+    /// No chat is on screen: automatic downloads neither start nor continue.
+    paused: bool,
 }
 // Account removal must fence cache creation/commit; network and hashing stay outside this lock.
 pub(crate) static CACHE_IO: Mutex<()> = Mutex::new(());
@@ -178,6 +180,21 @@ impl Downloads {
     pub fn reset_automatic(&mut self) {
         self.tasks.retain(|_,task| !matches!(task.policy,Policy::Automatic(_)));
     }
+    /// Stops the automatic downloads still running. Dropping a task cancels it and forgets its
+    /// status, so the chat starts it again (resuming the `.part`) when it is shown. Manual
+    /// downloads and finished files stay.
+    pub fn cancel_running_automatic(&mut self) {
+        self.tasks.retain(|_, task| !(matches!(task.policy, Policy::Automatic(_)) && matches!(*task.state.lock().unwrap(), Status::Running { .. })));
+    }
+    /// The window left the screen: stop automatic downloads and keep new ones from starting.
+    pub fn pause_automatic(&mut self) {
+        self.paused = true;
+        self.cancel_running_automatic();
+    }
+    /// A chat is on screen again: automatic downloads may start.
+    pub fn resume_automatic(&mut self) {
+        self.paused = false;
+    }
     pub fn clear(&mut self) {
         self.tasks.clear();
     }
@@ -192,7 +209,7 @@ impl Downloads {
         self.start_with_policy(account, file, Policy::Cache)
     }
     pub fn start_automatic(&mut self, account: &str, file: Attachment, limit:u64) {
-        if limit>0 && (file.media_candidate() || file.audio_candidate() || file.player_audio_candidate()) && !file.manual && self.status(account, &file).is_none() {
+        if limit>0 && !self.paused && (file.media_candidate() || file.audio_candidate() || file.player_audio_candidate()) && !file.manual && self.status(account, &file).is_none() {
             let _ = self.start_with_policy(account, file, Policy::Automatic(limit.min(MAX)));
         }
     }

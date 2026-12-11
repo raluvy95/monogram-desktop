@@ -584,6 +584,26 @@ impl Ui {
                 ui.mark_visible_chat_read();
             }
         });
+        // Hidden to the tray or minimized: no chat is on screen, so automatic downloads stop.
+        let off_screen = |ui: &Ui, window: &adw::ApplicationWindow| {
+            if window.is_visible() && !window.is_suspended() {
+                ui.downloads.borrow_mut().resume_automatic();
+            } else {
+                ui.downloads.borrow_mut().pause_automatic();
+            }
+        };
+        let weak = Rc::downgrade(&ui);
+        ui.window.connect_visible_notify(move |window| {
+            if let Some(ui) = weak.upgrade() {
+                off_screen(&ui, window);
+            }
+        });
+        let weak = Rc::downgrade(&ui);
+        ui.window.connect_suspended_notify(move |window| {
+            if let Some(ui) = weak.upgrade() {
+                off_screen(&ui, window);
+            }
+        });
         let weak = Rc::downgrade(&ui);
         ui.pages.connect_visible_child_name_notify(move |_| {
             if let Some(ui) = weak.upgrade() {
@@ -1795,6 +1815,8 @@ impl Ui {
         self.save_draft();
         let switched = self.state.borrow().active != id;
         if switched {
+            // Automatic downloads belong to the chat on screen.
+            self.downloads.borrow_mut().cancel_running_automatic();
             // A recording belongs to the conversation it was made in.
             self.voice_cancel();
         }
