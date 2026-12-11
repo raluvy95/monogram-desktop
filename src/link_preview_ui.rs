@@ -12,6 +12,17 @@ const ARTICLE_THUMBNAIL: i32 = 88;
 const LARGE_THUMBNAIL_WIDTH: i32 = 320;
 const LARGE_THUMBNAIL_HEIGHT: i32 = 220;
 
+/// Height of a large card's picture. A YouTube card always uses a 16:9 frame, whatever the
+/// thumbnail's own shape, so every such card is the same height.
+fn large_thumbnail_height(width: u32, height: u32, youtube: bool) -> i32 {
+    let ratio = if youtube || width == 0 || height == 0 {
+        16. / 9.
+    } else {
+        f64::from(width) / f64::from(height)
+    };
+    (f64::from(LARGE_THUMBNAIL_WIDTH) / ratio).round().clamp(120., f64::from(LARGE_THUMBNAIL_HEIGHT)) as i32
+}
+
 fn is_gif_preview_thumbnail(preview: &Preview) -> bool {
     preview.thumbnail.as_ref().is_some_and(|t| is_gif(&t.path))
 }
@@ -105,6 +116,7 @@ fn preview_picture(
     video: bool,
     favorite: Option<(&str, &str)>,
     bare_still: bool,
+    youtube: bool,
 ) -> gtk::Widget {
     // This is a backend-produced, sandbox-decoded local file. Remote thumbnail
     // URLs must never reach GTK's native image loader.
@@ -122,14 +134,7 @@ fn preview_picture(
     picture.set_can_shrink(true);
     picture.set_alternative_text(Some("Link preview thumbnail"));
     if large {
-        let ratio = if thumbnail.width == 0 || thumbnail.height == 0 {
-            16. / 9.
-        } else {
-            f64::from(thumbnail.width) / f64::from(thumbnail.height)
-        };
-        let height = (f64::from(LARGE_THUMBNAIL_WIDTH) / ratio)
-            .round()
-            .clamp(120., f64::from(LARGE_THUMBNAIL_HEIGHT)) as i32;
+        let height = large_thumbnail_height(thumbnail.width, thumbnail.height, youtube);
         // Only the height is fixed. A fixed width would be a hard minimum: in a narrower chat
         // GTK would warn on every layout pass. The caller's clamp supplies the 320 px width.
         picture.set_size_request(-1, height);
@@ -233,6 +238,7 @@ pub(crate) fn link_preview_card_with(
     let content = bx(true, 6);
     let large = !matches!(&preview.kind, Kind::Article) || is_gif_preview_thumbnail(preview);
     let video = matches!(&preview.kind, Kind::Video);
+    let youtube = preview.media.as_ref().is_some_and(|m| m.url.starts_with("https://www.youtube.com/embed/"));
     let words = metadata(preview);
     // A GIF is shown as the GIF alone, like a sent one: no frame, site name, title or blurb.
     let bare_still = is_picture_link(preview);
@@ -242,7 +248,7 @@ pub(crate) fn link_preview_card_with(
             content.append(&words);
         }
         if let Some(thumbnail) = preview.thumbnail.as_ref() {
-            let picture = preview_picture(thumbnail, true, video, owner.map(|owner| (owner, preview.title.as_str())), bare_still);
+            let picture = preview_picture(thumbnail, true, video, owner.map(|owner| (owner, preview.title.as_str())), bare_still, youtube);
             // The picture viewer shows stills; a GIF card opens its link instead.
             if let Some(view) = view.filter(|_| !is_gif(&thumbnail.path)) {
                 view_on_click(&picture, thumbnail.clone(), view);
@@ -265,7 +271,7 @@ pub(crate) fn link_preview_card_with(
         let row = bx(false, 9);
         row.append(&words);
         if let Some(thumbnail) = preview.thumbnail.as_ref() {
-            row.append(&preview_picture(thumbnail, false, false, None, false));
+            row.append(&preview_picture(thumbnail, false, false, None, false, false));
         }
         content.append(&row);
     }
@@ -612,6 +618,15 @@ mod tests {
         inline_emoji_ui::InlineMessageText,
         packs::{InlineAsset, InlineEmoji, InlineRange},
     };
+
+    #[test]
+    fn youtube_card_height_does_not_depend_on_the_thumbnail_shape() {
+        assert_eq!(large_thumbnail_height(480, 360, true), 180);
+        assert_eq!(large_thumbnail_height(1280, 720, true), 180);
+        assert_eq!(large_thumbnail_height(0, 0, true), 180);
+        assert_eq!(large_thumbnail_height(480, 360, false), 220);
+        assert_eq!(large_thumbnail_height(1280, 720, false), 180);
+    }
 
     #[test]
     fn only_a_link_that_answered_with_a_picture_is_a_bare_picture() {
