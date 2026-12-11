@@ -1,5 +1,37 @@
 # Performance investigations
 
+## Wallet dialog and smoke-gap triage — 2026-12-11 (no code change kept)
+
+Environment: `tools/headless-gtk-test.sh` kwin `--virtual` backend (software GL, cold
+Mesa cache in a throwaway HOME), `--smoke-test`. Not comparable with the Xvfb/Cairo
+numbers above. Release and debug builds both show a worst main-loop gap of about
+1.05 s (release 1046/1050/1058 ms, debug 1109/1156/1115 ms; `GSK_RENDERER=cairo`
+1087/1055/1105 ms), so the gap is a blocking wait, not Rust CPU time.
+
+Per-stage body timing (debug): the worst gap equals `ui.wallet()` (~1.05-1.1 s);
+`preferences()` ~350 ms; every other stage under 160 ms. Inside the single
+`Renderer::new` that runs (the hidden second card never realizes): shader programs
+764 ms, PNG decodes ~190 ms, meshes 8 ms, logo bake ~25 ms.
+
+| Idea | Baseline → result | Verdict | Why |
+| --- | --- | --- | --- |
+| Compile and link all 8 wallet programs before checking any status | programs 764 → 796/806/827 ms | Reverted | No gain; the software driver compiles synchronously in `compile_shader` |
+| Memoize mesh parsing across cards | meshes 8 ms total | Not tried | Nothing to save |
+
+Real display (owner's session, release build): worst gap 416 ms and 365 ms (older
+binary without stage names, probably the wallet's GL build), then 343/340/347 ms
+all in stage 9, `preferences()`, which passes the 400 ms limit. The smoke now prints
+the stage that owns its worst gap.
+
+`preferences()` breakdown (debug, headless; ~347 ms, same total as the real release
+run): main pages ~50 ms, Monero settings ~20, LAN sync ~12, chat groups ~34,
+smoke-only placeholder pages ~32, `dialog.present()` ~200 ms. The `present()` cost is
+libadwaita creating and measuring the whole dialog; deferring pages would break its
+search, so nothing was changed.
+
+Open: whether the 764 ms is cold-cache llvmpipe only. A real-GPU or warm
+`MESA_SHADER_CACHE` measurement is needed before deferring or caching programs.
+
 ## Startup and uploads — 2026-11-30
 
 Measured in private HOME/XDG, Xvfb/DBus/Secret Service fixtures with Rust 1.98.1,
