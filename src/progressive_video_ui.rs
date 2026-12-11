@@ -1177,8 +1177,11 @@ impl InlineControls {
             let (slot, id) = (slot.clone(), id.to_owned());
             mute.connect_toggled(move |button| {
                 let Some(slot) = slot.upgrade() else { return };
-                let player = slot.borrow().inline(&id).map(|current| current.player.clone());
-                if let Some(player) = player {
+                // `refresh` sets the button while the slot is borrowed; that echoes the player.
+                let Ok(state) = slot.try_borrow() else { return };
+                let player = state.inline(&id).map(|current| current.player.clone());
+                drop(state);
+                if let Some(player) = player.filter(|player| player.muted.get() != button.is_active()) {
                     player.set_muted(button.is_active());
                 }
             });
