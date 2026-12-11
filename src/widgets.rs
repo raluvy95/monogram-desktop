@@ -1109,14 +1109,19 @@ pub(crate) fn texture_from_pixbuf(pixbuf: &gtk::gdk_pixbuf::Pixbuf) -> gdk::Text
     )
     .upcast()
 }
-pub fn reveal_media(controls: &gtk::Box, paintable: &impl IsA<gdk::Paintable>) {
-    controls.remove_css_class("media-preview-error");
-    controls.set_tooltip_text(None);
+/// Give the bubble's placeholder the picture's proportions, keeping the controls.
+pub fn set_media_ratio(controls: &gtk::Box, paintable: &impl IsA<gdk::Paintable>) {
     if let Some(overlay) = controls.parent().and_downcast::<gtk::Overlay>()
         && let Some(placeholder) = overlay.child().and_downcast::<AspectImage>()
     {
         placeholder.set_ratio(paintable.intrinsic_aspect_ratio());
     }
+}
+pub fn reveal_media(controls: &gtk::Box, paintable: &impl IsA<gdk::Paintable>) {
+    controls.remove_css_class("media-preview-error");
+    controls.remove_css_class("progressive-preview");
+    controls.set_tooltip_text(None);
+    set_media_ratio(controls, paintable);
     controls.set_visible(false);
 }
 

@@ -322,12 +322,16 @@ impl Attachment {
             )
         })
     }
+    /// A GIF picture or animation sent as a file (not a sticker).
+    pub fn gif_candidate(&self) -> bool {
+        !self.sticker && (self.mime == "image/gif" || self.name.to_ascii_lowercase().ends_with(".gif"))
+    }
     pub fn image_label(&self) -> &'static str {
         if self.video_candidate() {
             "Video"
         } else if self.sticker {
             "Sticker"
-        } else if self.mime == "image/gif" || self.name.to_ascii_lowercase().ends_with(".gif") {
+        } else if self.gif_candidate() {
             "GIF"
         } else {
             "Image"

@@ -363,6 +363,7 @@ impl Ui {
         let fallback = controls.downgrade();
         let location = content.downgrade();
         let badge = motion_button.downgrade();
+        let preview = file.gif_candidate().then(crate::gif_progressive_ui::GifPreview::default);
         let load = move || {
             let (Some(ui), Some(picture), Some(button)) =
                 (weak.upgrade(), p.upgrade(), b.upgrade())
@@ -372,7 +373,7 @@ impl Ui {
             if ui.state.borrow().account != owner {
                 return glib::ControlFlow::Break;
             }
-            if picture.paintable().is_some() {
+            if picture.paintable().is_some() && !preview.as_ref().is_some_and(|p| p.showing()) {
                 return glib::ControlFlow::Break;
             }
             let Some(location) = location.upgrade() else {
@@ -385,6 +386,12 @@ impl Ui {
                 return glib::ControlFlow::Break;
             }
             let ready = ui.cached_image_source(&file);
+            if ready.is_none()
+                && let (Some(preview), Some(controls)) = (preview.as_ref(), fallback.upgrade())
+            {
+                let running = ui.downloads.borrow().progressive(&owner, &file);
+                preview.tick(&ui, running, &picture, &button, &controls);
+            }
             let source = ready.clone().or_else(|| {
                 crate::downloads::account_root(&owner)
                     .ok()
@@ -395,6 +402,10 @@ impl Ui {
                 let priority = if ui.in_chat_viewport(&location) { 2 } else { 0 };
                 match ui.image_with_priority(&file, &path, edge, priority, ready.is_some()) {
                     Some(Ok(image)) => {
+                        if let Some(preview) = preview.as_ref() {
+                            preview.stop();
+                            button.set_sensitive(true);
+                        }
                         ui.remember_media_metadata(
                             &owner,
                             &peer,

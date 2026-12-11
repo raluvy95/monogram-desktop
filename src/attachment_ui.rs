@@ -427,7 +427,7 @@ impl Ui {
                 ) || state.is_none() && allow_auto);
             // While the video plays in the bubble, the download button moves to the corner so the
             // player's own controls stay reachable.
-            let inline = ui.progressive.is_inline(&id);
+            let inline = ui.progressive.is_inline(&id) || controls.has_css_class("progressive-preview");
             if let Some(play) = offer.upgrade() {
                 play.set_visible(!preview_error && offers_play(&file, state.as_ref(), inline) && !plays_on_tap(&file, state.as_ref(), inline));
             }
