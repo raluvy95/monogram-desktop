@@ -1074,6 +1074,7 @@ pub fn run(ui: Rc<Ui>) {
     glib::timeout_add_local(Duration::from_millis(500), move || {
         let stage = step.get();
         step.set(stage + 1);
+        crate::SMOKE_STAGE.with(|c| c.set(stage));
         match stage {
             0 => {
                 let mira = ui
@@ -1247,7 +1248,7 @@ pub fn run(ui: Rc<Ui>) {
                     "Native Rust smoke passed: compact photo rows at 1920/960/460px, breakpoints, folder transition, 3×3 media grid → viewer → close, native dialogs, GL wallets and stories"
                 );
                 let gap=crate::SMOKE_MAX_GAP.with(|m|m.get());
-                eprintln!("Complete smoke heartbeat gap: {gap}ms");
+                let worst=crate::SMOKE_MAX_STAGE.with(|s|s.get());eprintln!("Complete smoke heartbeat gap: {gap}ms (during stage {worst})");
                 assert!(gap<400,"Native smoke stalled the UI for {gap}ms");
                 ui.window.close();
                 return glib::ControlFlow::Break;
