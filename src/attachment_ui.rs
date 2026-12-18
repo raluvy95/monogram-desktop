@@ -51,6 +51,11 @@ impl Ui {
             return self.player_audio_attachment(message);
         }
         if file.media_candidate() {
+            // Not auto-downloaded, over the limit, or "open in apps": a file row with a download
+            // button, never a preview and never a tap that launches another program.
+            if let Some(card) = self.download_card_policy(message) {
+                return self.download_card(message, card);
+            }
             return self.media_attachment(message);
         }
         let owner = self.state.borrow().account.clone();
@@ -226,7 +231,7 @@ impl Ui {
         });
         content
     }
-    fn media_attachment(self: &Rc<Self>, message: &Message) -> gtk::Box {
+    pub(crate) fn media_attachment(self: &Rc<Self>, message: &Message) -> gtk::Box {
         let file = message.attachment.as_ref().unwrap().clone();
         let owner = self.state.borrow().account.clone();
         let peer = self.state.borrow().current().jid.clone();

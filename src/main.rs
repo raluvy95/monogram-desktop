@@ -29,6 +29,7 @@ mod keepassxc_ui;
 mod crypto;
 mod dialogs;
 mod download_smoke;
+mod download_card;
 mod downloads;
 mod gcm_offset;
 mod mp4_tail;
