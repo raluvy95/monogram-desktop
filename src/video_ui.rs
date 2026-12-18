@@ -736,7 +736,15 @@ impl Ui {
                         placeholder.set_circular(true);
                     }
                 } else if let Some((width, height)) = dimensions {
-                    image.set_ratio((f64::from(width) / f64::from(height)).clamp(0.3, 4.));
+                    let ratio = (f64::from(width) / f64::from(height)).clamp(0.3, 4.);
+                    image.set_ratio(ratio);
+                    // The placeholder sizes the bubble. Left at its default shape it keeps the
+                    // bubble wider than a portrait video, which showed as a dead strip beside it.
+                    if let Some(overlay) = fallback.upgrade().and_then(|controls| controls.parent()).and_downcast::<gtk::Overlay>()
+                        && let Some(placeholder) = overlay.child().and_downcast::<AspectImage>()
+                    {
+                        placeholder.set_ratio(ratio);
+                    }
                 }
                 if !button.is_visible() {
                     button.set_visible(true);
