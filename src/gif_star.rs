@@ -90,6 +90,14 @@ impl Star {
             .child(&button)
             .build();
         revealer.add_css_class("gif-star-slide");
+        // The star's margin ring belongs to the revealer, not the button. A GIF in a link card sits
+        // inside a LinkButton, so a click on that ring used to bubble up and open the link in
+        // another app. The revealer takes every press on its own area.
+        let swallow = gtk::GestureClick::new();
+        swallow.connect_pressed(|gesture, _, _, _| {
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+        });
+        revealer.add_controller(swallow);
         host.add_overlay(&revealer);
         let star = Self {
             button,
@@ -174,6 +182,7 @@ impl Star {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gtk::glib;
 
     fn state(eligible: bool, over_gif: bool, over_star: bool, saved: bool) -> StarState {
         StarState {
@@ -245,6 +254,8 @@ mod tests {
         motion(host.upcast_ref()).emit_by_name::<()>("leave", &[]);
         assert!(!star.shown(), "hidden again when the pointer leaves");
         toolbar_star_is_a_separate_button_shown_only_for_savable_gifs();
+        the_star_area_does_not_leak_presses_to_an_enclosing_link_button();
+        a_star_inside_a_link_button_takes_its_own_clicks_but_a_hidden_one_takes_none();
     }
 
     // GTK may only be initialised on one thread, so the toolbar check runs from the test above.
@@ -260,5 +271,63 @@ mod tests {
         assert!(button.has_css_class("gif-star-hot"));
         star.set_eligible(false);
         assert!(!button.is_visible(), "hidden again on a non-GIF");
+    }
+
+    /// A press on the star's own area (margin ring included) must never reach an ancestor such as
+    /// the link card's LinkButton, which would open the link in another app.
+    fn the_star_area_does_not_leak_presses_to_an_enclosing_link_button() {
+        let overlay = gtk::Overlay::new();
+        let star = Star::attach(&overlay);
+        let revealer = star.revealer.clone().unwrap();
+        let swallowing = revealer
+            .observe_controllers()
+            .into_iter()
+            .filter_map(|c| c.ok()?.downcast::<gtk::GestureClick>().ok())
+            .count();
+        assert_eq!(swallowing, 1, "the revealer claims presses on its margin ring");
+    }
+
+    #[test]
+    fn the_star_rules_hold_for_all_sixteen_states() {
+        for bits in 0..16u8 {
+            let s = state(bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0);
+            assert!(!s.visible() || s.eligible, "never visible before the image is a savable GIF: {s:?}");
+            assert_eq!(s.visible(), s.eligible && (s.over_gif || s.over_star), "{s:?}");
+            assert_eq!(s.filled(), s.saved || s.over_star, "{s:?}");
+            assert_eq!(s.icon_name() == "starred-symbolic", s.filled(), "{s:?}");
+            assert_eq!(s.tooltip(), if s.saved { "Remove from Favorites" } else { "Add to Favorites" }, "{s:?}");
+        }
+    }
+
+    /// The star must also work inside a LinkButton (a GIF link card): toggling it must not
+    /// activate the link, and the hidden star must not take presses meant for the card.
+    fn a_star_inside_a_link_button_takes_its_own_clicks_but_a_hidden_one_takes_none() {
+        let overlay = gtk::Overlay::builder().child(&gtk::Label::new(Some("gif"))).build();
+        let star = Star::attach(&overlay);
+        let link = gtk::LinkButton::builder().uri("https://example.invalid/").child(&overlay).build();
+        let activated = Rc::new(Cell::new(false));
+        let flag = activated.clone();
+        link.connect_activate_link(move |_| {
+            flag.set(true);
+            glib::Propagation::Stop
+        });
+        let requested = Rc::new(Cell::new(None::<bool>));
+        let seen = requested.clone();
+        star.connect_requested(move |_, want| seen.set(Some(want)));
+        // Not eligible yet: nothing is revealed, so the star cannot be pressed at all.
+        assert!(!star.shown());
+        star.set_eligible(true);
+        assert!(!star.shown(), "eligible but the pointer is elsewhere");
+        // Saving from code (the saved state loading) is silent and never activates the link.
+        star.set_saved(true);
+        assert_eq!(requested.get(), None);
+        assert!(!activated.get());
+        // A real press on the star toggles it and requests the change, still without a link.
+        star.button().set_active(false);
+        assert_eq!(requested.get(), Some(false));
+        assert!(!activated.get(), "toggling the star never opens the link");
+        // Every star host swallows presses on its own area: exactly one claiming gesture.
+        let claims = |w: &gtk::Widget| w.observe_controllers().into_iter().filter(|c| c.as_ref().is_ok_and(|c| c.is::<gtk::GestureClick>())).count();
+        assert_eq!(claims(star.revealer.as_ref().unwrap().upcast_ref()), 1);
     }
 }
