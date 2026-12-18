@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.6.0](https://github.com/raluvy95/monogram-desktop/compare/v0.5.1...v0.6.0) (2026-12-18)
+
+
+### Features
+
+* **audio:** offer Open in app when a downloaded file cannot be previewed ([af3df07](https://github.com/raluvy95/monogram-desktop/commit/af3df07f34db42806e208fe28468efa7b3e8ad86))
+* **media:** show a download card instead of a preview when media is held back ([63bf35c](https://github.com/raluvy95/monogram-desktop/commit/63bf35cf3e3c232b49eb17ceb676bb8bfe71a816))
+
+
+### Bug Fixes
+
+* **gif-star:** stop clicks on the star's margin from opening the link card ([f3034b7](https://github.com/raluvy95/monogram-desktop/commit/f3034b747147fc1991f8f6792b08264cab16d898))
+* **video:** size the bubble to the video when it plays in place ([eb10eb7](https://github.com/raluvy95/monogram-desktop/commit/eb10eb7dda29fccc2d965e2e70155d7a95bf235b))
+
 ## [0.5.1](https://github.com/raluvy95/monogram-desktop/compare/v0.5.0...v0.5.1) (2026-12-18)
 
 
