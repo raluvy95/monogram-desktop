@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.1](https://github.com/raluvy95/monogram-desktop/compare/v0.5.0...v0.5.1) (2026-12-18)
+
+
+### Bug Fixes
+
+* **downloads:** retry attachment downloads that fail transiently ([4b7dee8](https://github.com/raluvy95/monogram-desktop/commit/4b7dee82814ffa6d433ca9fc2872e21ca423dd43))
+
 ## [0.5.0](https://github.com/raluvy95/monogram-desktop/compare/v0.4.1...v0.5.0) (2026-12-18)
 
 
