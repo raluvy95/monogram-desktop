@@ -42,6 +42,14 @@ enum Phase {
     Failed(String),
 }
 
+/// The only preparation failure that is worth trying again: the file itself was fine.
+const INTERRUPTED: &str = "Audio preparation was interrupted";
+/// A file that is on disk but that the preview refused (an unsupported format such as FLAC, a
+/// bad header, too long) cannot be fixed by trying again, so its button hands it to another app.
+fn failure_opens_app(reason: &str, on_disk: bool) -> bool {
+    on_disk && reason != INTERRUPTED
+}
+
 /// Helpers running right now and the most there have been at once; the second is only read by tests.
 static RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -150,6 +158,7 @@ impl Bubble {
             Phase::Downloaded(_) => ("media-playback-start-symbolic", if self.file.voice { "Play voice message" } else { "Play audio" }, None),
             Phase::Preparing => ("content-loading-symbolic", "Preparing audio", None),
             Phase::Ready => (self.play_icon(), self.play_label(), None),
+            Phase::Failed(reason) if self.on_disk() && failure_opens_app(reason, true) => ("document-open-symbolic", "Open in app", Some(format!("{reason}. Open it in another app"))),
             Phase::Failed(reason) => ("view-refresh-symbolic", "Try again", Some(reason.clone())),
         };
         if phase == Phase::Preparing {
@@ -164,6 +173,10 @@ impl Bubble {
         self.refresh_time(&phase);
         self.phase.replace(phase);
         self.wave.queue_draw();
+    }
+    /// Whether the attachment is already downloaded, so another app could open it.
+    fn on_disk(&self) -> bool {
+        self.ui.upgrade().is_some_and(|ui| matches!(ui.downloads.borrow().status(&self.owner, &self.file), Some(Status::Ready(path)) if path.is_file()))
     }
     fn play_icon(&self) -> &'static str {
         match self.player.borrow().as_ref().map(AudioPlayer::state) {
@@ -422,6 +435,7 @@ fn install(bubble: &Rc<Bubble>) {
             Phase::Preparing => {}
             // The user asked to play: this click is what starts decoding.
             Phase::Downloaded(path) => bubble.prepare(path, true),
+            Phase::Failed(reason) if failure_opens_app(&reason, bubble.on_disk()) => ui.open_in_app(&bubble.id),
             Phase::Waiting | Phase::Failed(_) => {
                 // A file that is already here is prepared (on this click); otherwise it is downloaded.
                 match ui.downloads.borrow().status(&bubble.owner, &bubble.file) {
@@ -870,5 +884,26 @@ mod tests {
         assert_eq!(clock(59_999), "00:59");
         assert_eq!(clock(61_000), "01:01");
         assert_eq!(clock(30 * 60 * 1000), "30:00");
+    }
+}
+
+#[cfg(test)]
+mod open_in_app_tests {
+    use super::*;
+    #[test]
+    fn a_refused_file_on_disk_opens_in_another_app_and_everything_else_retries() {
+        for error in [crate::audio_check::Error::Unsupported, crate::audio_check::Error::ExtensionMismatch, crate::audio_check::Error::Malformed("x"), crate::audio_check::Error::TooLarge, crate::audio_check::Error::Empty] {
+            assert!(failure_opens_app(&error.to_string(), true), "{error}");
+            assert!(!failure_opens_app(&error.to_string(), false), "nothing to open before it is downloaded: {error}");
+        }
+        assert!(!failure_opens_app(INTERRUPTED, true), "an interrupted preparation is worth retrying");
+        assert!(!failure_opens_app("HTTPS download failed", false), "a download failure retries the download");
+    }
+    #[test]
+    fn flac_is_refused_by_the_preview_check_so_it_needs_the_open_in_app_way_out() {
+        let mut flac = b"fLaC".to_vec();
+        flac.extend_from_slice(&[0; 64]);
+        assert_eq!(crate::audio_check::check("song.flac", &flac, flac.len() as u64), Err(crate::audio_check::Error::Unsupported));
+        assert!(failure_opens_app(&crate::audio_check::Error::Unsupported.to_string(), true));
     }
 }
