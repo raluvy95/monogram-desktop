@@ -36,6 +36,45 @@ pub enum Status {
     Cancelled,
 }
 pub(crate) const DEFAULT_AUTO_MAX: u64 = 15 * 1024 * 1024;
+/// The server may not serve a just-uploaded file yet (404), or is overloaded; worth retrying.
+const UNAVAILABLE: &str = "Attachment server is not serving the file yet";
+const RETRYABLE: [&str; 6] = [
+    UNAVAILABLE,
+    "HTTPS connection failed",
+    "HTTPS download failed",
+    "Download interrupted",
+    "Download stalled: server timed out",
+    "Download server timed out before responding",
+];
+/// Transient network failures are retried a few times, resuming from scratch each time,
+/// so one dropped connection or a slow-to-propagate upload does not leave a sticky failure.
+async fn download_retrying(
+    client: &reqwest::Client,
+    file: &Attachment,
+    root: &Path,
+    cancel: &AtomicBool,
+    state: &Mutex<Status>,
+    policy: Policy,
+    shared: &Arc<Shared>,
+) -> Result<PathBuf, &'static str> {
+    let mut attempt = 0;
+    loop {
+        match download_shared(client, file, root, cancel, state, policy, shared).await {
+            Err(reason) if attempt < 3 && RETRYABLE.contains(&reason) => {
+                attempt += 1;
+                eprintln!("Monogram attachment download retry {attempt}: {reason}");
+                *state.lock().unwrap() = Status::Running {
+                    bytes: 0,
+                    total: file.size,
+                    reconnecting: true,
+                };
+                tokio::time::sleep(Duration::from_secs(attempt * 2)).await;
+                checked(cancel)?;
+            }
+            result => return result,
+        }
+    }
+}
 const AUTO_SIZE: &str = "File exceeds the automatic download limit or its size is unknown";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -288,7 +327,7 @@ impl Downloads {
                             Ok(path)
                         } else {
                             let client = client()?;
-                            download_shared(&client, &file, &root, &cancel, &state, policy, &shared).await
+                            download_retrying(&client, &file, &root, &cancel, &state, policy, &shared).await
                         }
                     }=>result}
                 }),
@@ -812,7 +851,12 @@ async fn download_shared(
     })
     .await?;
     if response.status() != reqwest::StatusCode::OK {
-        return Err("Attachment server refused download");
+        let code = response.status().as_u16();
+        return Err(if [404, 408, 425, 429].contains(&code) || code >= 500 {
+            UNAVAILABLE
+        } else {
+            "Attachment server refused download"
+        });
     }
     if response
         .headers()
@@ -1196,6 +1240,7 @@ mod tests {
                         let header=String::from_utf8(header).unwrap();assert!(!header.contains('#'));assert!(!header.contains("aesgcm"));
                         let path=header.split_whitespace().nth(1).unwrap().to_string();let attempt={let mut requests=seen.lock().unwrap();requests.push(path.clone());requests.iter().filter(|seen|**seen==path).count()};
                         if path=="/redirect"||path=="/downgrade" {let location=if path=="/redirect"{format!("{base}/file")}else{base.replace("https:","http:")+"/file"};let _=write!(socket,"HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");return;}
+                        if path=="/late"&&attempt<=1||path=="/gone"||path=="/forbidden"{let status=if path=="/forbidden"{"403 Forbidden"}else{"404 Not Found"};let _=write!(socket,"HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");return;}
                         if path=="/headers-slow" || path=="/recover" && attempt<=2 {while !stopped.load(Ordering::Acquire){thread::sleep(Duration::from_millis(5));}return;}
                         let range=header.to_ascii_lowercase().lines().find_map(|line|line.strip_prefix("range: bytes=").map(|v|v.trim().to_string()));
                         if let Some(range)=range {
@@ -1312,6 +1357,39 @@ mod tests {
             !root.exists(),
             "a request with no headers must not commit media"
         );
+    }
+
+    fn retry_fixture(route: &str, body: &[u8]) -> (Server, Result<PathBuf, &'static str>) {
+        let server = Server::new(body.to_vec());
+        let client = server.client();
+        let file = Attachment::bare(&format!("{}{route}", server.url)).unwrap();
+        let root = std::env::temp_dir().join(crate::model::new_id());
+        let state = Mutex::new(Status::Running { bytes: 0, total: None, reconnecting: false });
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let result = rt.block_on(download_retrying(&client, &file, &root, &AtomicBool::new(false), &state, Policy::Manual, &Arc::default()));
+        let _ = fs::remove_dir_all(root);
+        (server, result)
+    }
+    fn hits(server: &Server, route: &str) -> usize {
+        server.requests.lock().unwrap().iter().filter(|p| p.as_str() == route).count()
+    }
+    #[test]
+    fn a_file_the_server_does_not_serve_yet_is_retried_until_it_appears() {
+        let (server, result) = retry_fixture("/late", b"just uploaded");
+        assert!(result.is_ok());
+        assert_eq!(hits(&server, "/late"), 2);
+    }
+    #[test]
+    fn a_file_that_never_appears_gives_up_after_three_retries() {
+        let (server, result) = retry_fixture("/gone", b"x");
+        assert_eq!(result, Err(UNAVAILABLE));
+        assert_eq!(hits(&server, "/gone"), 4);
+    }
+    #[test]
+    fn a_refused_download_is_not_retried() {
+        let (server, result) = retry_fixture("/forbidden", b"x");
+        assert_eq!(result, Err("Attachment server refused download"));
+        assert_eq!(hits(&server, "/forbidden"), 1);
     }
 
     #[test]
