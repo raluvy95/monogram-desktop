@@ -209,8 +209,11 @@ fn build(container: Container) -> Result<Built, i32> {
                     })
                     .build(),
             );
-            pipeline.add(&feed).map_err(|_| 5)?;
-            feed.link(&convert).map_err(|_| 5)?;
+            // A queue puts decoding (in `need_data`, on appsrc's thread) and conversion and
+            // resampling on separate threads, so they overlap instead of running in turn.
+            let queue = make("queue")?;
+            pipeline.add_many([feed.upcast_ref::<gst::Element>(), &queue]).map_err(|_| 5)?;
+            gst::Element::link_many([feed.upcast_ref::<gst::Element>(), &queue, &convert]).map_err(|_| 5)?;
         }
         Container::Wav | Container::Mp3 => {
             let chain: Vec<gst::Element> = if container == Container::Wav {

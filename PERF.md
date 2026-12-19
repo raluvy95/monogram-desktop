@@ -1,5 +1,25 @@
 # Performance investigations
 
+## FLAC audio preview probe — 2026-12-19
+
+Fixture: 5-minute stereo 44.1 kHz 16-bit FLAC (pink noise plus a tone, 52 MB, the
+near-incompressible worst case under the 64 MiB limit) and the same audio as WAV. Release
+helper running `probe` in bubblewrap with a bare root (decode only, no app-side sandbox
+setup); five runs each, wall clock. No `perf` on the box, so stages were timed separately
+in a scratch program against the vendored `claxon`.
+
+Baseline: FLAC 3.12-3.24 s (cold 3.71 s), WAV 1.62-1.77 s, GStreamer C `flacdec` chain
+1.63-1.69 s. Stages: `claxon` decode 1.09-1.10 s (upstream crate with its `unsafe`
+1.02-1.07 s, so removing it costs at most ~4%), plus 0.2 s for the interleave loop, and
+libFLAC `flac -t` 0.83 s. The decode ran in `appsrc`'s `need_data` on the same streaming
+thread as `audioconvert` and `audioresample`, so decode and resample ran one after the other.
+
+| Idea | Baseline → result | Verdict | Why |
+| --- | --- | --- | --- |
+| `queue` between `appsrc` and `audioconvert` | 3.12-3.24 s → 2.44-2.53 s (cold 3.71 → 2.81); WAV control 1.56-1.64 s unchanged | Kept | Decode and resample now overlap on two threads |
+| Interleave from per-channel slices (`block.channel`) instead of `block.sample` | stage 1.17-1.19 s → 1.22-1.23 s | Rejected | Slower; the loop is ~0.14 s on a thread no longer on the critical path |
+| Faster FLAC decoder than `claxon` | libFLAC is ~25% faster | Not tried | Would bring back a C decoder, which the sandboxed helper avoids on purpose |
+
 ## Wallet dialog and smoke-gap triage — 2026-12-11 (no code change kept)
 
 Environment: `tools/headless-gtk-test.sh` kwin `--virtual` backend (software GL, cold
