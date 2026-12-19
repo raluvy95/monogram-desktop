@@ -461,6 +461,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "claxon"
+version = "0.4.3"
+
+[[package]]
 name = "cmake"
 version = "0.1.58"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2569,6 +2573,7 @@ dependencies = [
  "blake2",
  "cc",
  "chrono",
+ "claxon",
  "crypto_box",
  "curve25519-dalek",
  "flate2",

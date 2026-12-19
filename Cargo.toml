@@ -62,6 +62,7 @@ tiny-keccak = { version = "=2.0.2", features = ["kmac"] }
 pulldown-cmark = { version = "=0.13.6", default-features = false }
 gstreamer = "=0.25.4"
 gstreamer-app = "=0.25.2"
+claxon = "=0.4.3"
 
 [build-dependencies]
 cc = "1"
@@ -80,5 +81,7 @@ lto = "thin"
 [patch.crates-io]
 # Bounded tokens for mobile invitation passwords; see vendor/tokio-xmpp/MONOGRAM-NOTICE.md.
 tokio-xmpp = { path = "vendor/tokio-xmpp" }
+# FLAC decoding in the audio helper with every `unsafe` block removed; see vendor/claxon/MONOGRAM-NOTICE.md.
+claxon = { path = "vendor/claxon" }
 # Match the protocol backend's pinned Signal curve implementation.
 curve25519-dalek = { git = "https://github.com/signalapp/curve25519-dalek", tag = "signal-curve25519-4.1.3" }
