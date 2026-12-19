@@ -1,5 +1,9 @@
 # Feature parity ledger
 
+Desktop GTK acceptance now uses a private headless Wayland compositor and native input protocols
+instead of X11 input/screenshot tools; this is test infrastructure, not an additional mobile-parity
+feature. See [TESTING.md](TESTING.md) for the input regression and remaining acceptance requirements.
+
 The [2026-11-30 performance investigation](../PERF.md) preserves existing
 protocol, crypto, media quality and history semantics. Desktop startup uses an
 indexed reference lookup and deferred, incrementally populated media panel;

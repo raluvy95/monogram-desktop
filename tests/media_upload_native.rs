@@ -75,7 +75,7 @@ fn approved_pq_upload_submits_after_snapshot_staging_without_a_cached_choice() {
             for _ in 0..100 { if !context.pending() { break } context.iteration(false); }
             std::thread::sleep(Duration::from_millis(2));
         }
-        assert!(std::process::Command::new("import").args(["-window", "root", &path]).status().unwrap().success());
+        crate::native_input::capture(&ui.window, path);
     }
     ui.window.close();
 }
@@ -257,13 +257,7 @@ fn native_media_upload_previews_progress_cancel_and_retry() {
         *job.phase.lock().unwrap() = phase;
         wait(|| find::<gtk::Label>(&bubble, &|l| l.text() == expected).is_some());
     }
-    assert!(
-        std::process::Command::new("import")
-            .args(["-window", "root", "/tmp/monogram-media-upload.png"])
-            .status()
-            .unwrap()
-            .success()
-    );
+    crate::native_input::capture(&ui.window, std::env::temp_dir().join("monogram-media-upload.png"));
     find::<gtk::Button>(&bubble, &|b| {
         b.tooltip_text()
             .is_some_and(|t| t.starts_with("Cancel upload"))

@@ -408,7 +408,7 @@ mod tests {
         widgets::asset,
     };
     #[test]
-    #[ignore = "requires private X11, data roots and Secret Service"]
+    #[ignore = "requires private Wayland, data roots and Secret Service"]
     fn native_send_flight_context_reduced_motion_and_rapid_sends() {
         let app = adw::Application::builder()
             .application_id("com.negzero.MonogramSendTransitionTest")

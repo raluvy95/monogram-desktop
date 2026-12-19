@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run under a disposable display (e.g. xvfb-run) with python3/PyNaCl and gnome-keyring.
+# Run under tools/headless-gtk-test.sh --command with python3/PyNaCl and gnome-keyring.
 set -euo pipefail
 fixture_binary=$(realpath "${1:?Rust unit-test binary required}")
 fixture_source=$(realpath "$(dirname "$0")/keepassxc_proxy.py")

@@ -3831,7 +3831,7 @@ mod composer_tests {
         ui.window.set_default_size(900,700);ui.window.present();ui.composer.grab_focus();
         let settle=||{let until=Instant::now()+Duration::from_millis(150);while Instant::now()<until{glib::MainContext::default().iteration(false);std::thread::sleep(Duration::from_millis(2));}};
         settle();
-        let ids=std::process::Command::new("xdotool").args(["search","--name","^Monogram$"]).output().unwrap();let id=String::from_utf8(ids.stdout).unwrap().lines().last().unwrap().to_owned();assert!(std::process::Command::new("xdotool").args(["windowfocus","--sync",&id]).status().unwrap().success());settle();
+        let ids=crate::native_input::command().args(["search","--name","^Monogram$"]).output().unwrap();let id=String::from_utf8(ids.stdout).unwrap().lines().last().unwrap().to_owned();assert!(crate::native_input::command().args(["windowfocus","--sync",&id]).status().unwrap().success());settle();
         let mut previous_line=0;
         for font in [13,20] {
             fonts.load_from_string(&format!(".composer textview {{font-size:{font}px;}}"));
@@ -3842,7 +3842,7 @@ mod composer_tests {
             let mut previous_scroll=0.;
             for lines in 1..=8 {
                 let started=Instant::now();
-                if lines>1 {assert!(std::process::Command::new("xdotool").args(["key","--clearmodifiers","shift+Return"]).status().unwrap().success());settle();settle();}
+                if lines>1 {assert!(crate::native_input::command().args(["key","--clearmodifiers","shift+Return"]).status().unwrap().success());settle();settle();}
                 let expected=padding+line*lines.min(5);
                 assert_eq!(ui.input_scroll.height(),expected,"{font}px font, {lines} lines");
                 let adj=ui.input_scroll.vadjustment();

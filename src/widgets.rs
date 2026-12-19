@@ -1449,14 +1449,14 @@ mod context_menu_tests {
     }
 
     #[test]
-    #[ignore="requires private GTK display, xdotool and D-Bus"]
+    #[ignore="requires private KWin Wayland and D-Bus"]
     fn native_context_menu_is_compact_start_aligned_and_dispatches_before_cleanup() {
         adw::init().unwrap();adw::StyleManager::default().set_color_scheme(adw::ColorScheme::ForceDark);
         let css=gtk::CssProvider::new();css.load_from_path(asset("style.css"));gtk::style_context_add_provider_for_display(&gdk::Display::default().unwrap(),&css,gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
         let anchor=gtk::Button::with_label("Context menu");anchor.set_halign(gtk::Align::Center);anchor.set_valign(gtk::Align::Center);
         let window=gtk::Window::builder().title("Monogram Context Fixture").default_width(500).default_height(400).child(&anchor).build();window.present();
         let pump=||{let until=std::time::Instant::now()+std::time::Duration::from_millis(200);while std::time::Instant::now()<until{glib::MainContext::default().iteration(false);std::thread::sleep(std::time::Duration::from_millis(2));}};pump();
-        let ids=std::process::Command::new("xdotool").args(["search","--name","^Monogram Context Fixture$"]).output().unwrap();let id=String::from_utf8(ids.stdout).unwrap().lines().last().unwrap().to_owned();assert!(std::process::Command::new("xdotool").args(["windowfocus","--sync",&id]).status().unwrap().success());pump();
+        let ids=crate::native_input::command().args(["search","--name","^Monogram Context Fixture$"]).output().unwrap();let id=String::from_utf8(ids.stdout).unwrap().lines().last().unwrap().to_owned();assert!(crate::native_input::command().args(["windowfocus","--sync",&id]).status().unwrap().success());pump();
         let chosen=Rc::new(RefCell::new(String::new()));let result=chosen.clone();
         let popup=context_menu(&[("Open".into(),"open".into()),("Pin".into(),"pin".into()),("Mark read".into(),"read".into()),("Archive".into(),"archive".into()),("Mute".into(),"mute".into())],move|key|{result.replace(key.into());});
         popup.set_parent(&anchor);popup.popup();pump();
@@ -1475,8 +1475,8 @@ mod context_menu_tests {
             if title=="Pin" {pin=Some(row.clone());}
             eprintln!("Native {title}:{}x{}px, label start aligned",row.width(),row.height());
         }
-        if let Some(path)=std::env::var_os("MONOGRAM_CONTEXT_CAPTURE") {assert!(std::process::Command::new("import").arg("-window").arg("root").arg(path).status().unwrap().success());}
-        assert!(pin.unwrap().grab_focus());assert!(std::process::Command::new("xdotool").args(["key","--clearmodifiers","Return"]).status().unwrap().success());pump();
+        if let Some(path)=std::env::var_os("MONOGRAM_CONTEXT_CAPTURE") {crate::native_input::capture(&popup, path);}
+        assert!(pin.unwrap().grab_focus());assert!(crate::native_input::command().args(["key","--clearmodifiers","Return"]).status().unwrap().success());pump();
         assert_eq!(chosen.borrow().as_str(),"pin","native menu action must survive menu close");assert!(popup.parent().is_none(),"closed popover must be cleaned up");
         let button=gtk::Button::with_label("Add to Favorites");style_context_button(&button);assert_eq!(button.child().and_downcast::<gtk::Label>().unwrap().xalign(),0.);
         window.close();

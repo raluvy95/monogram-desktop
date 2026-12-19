@@ -1,4 +1,4 @@
-{ pkgs, lib, stdenv, pkg-config, protobuf, libomemo-c, openssl, gtk4, libadwaita, libepoxy, libglycin-gtk4, glycin-loaders, libultrahdr, withHdr ? true, sqlite, wrapGAppsHook4, weston, xorg-server, dbus, makeFontsConf, adwaita-fonts, gsettings-desktop-schemas, mesa, librsvg, prosody, cacert, python3, gnome-keyring, gst_all_1, pipewire, clapper-unwrapped, bubblewrap, monogramSrc ? lib.cleanSource ./., craneLib ? import (builtins.fetchTarball {
+{ pkgs, lib, stdenv, pkg-config, protobuf, libomemo-c, openssl, gtk4, libadwaita, libepoxy, libglycin-gtk4, glycin-loaders, libultrahdr, withHdr ? true, sqlite, wrapGAppsHook4, weston, dbus, makeFontsConf, adwaita-fonts, gsettings-desktop-schemas, mesa, librsvg, prosody, cacert, python3, gnome-keyring, gst_all_1, pipewire, clapper-unwrapped, bubblewrap, monogramSrc ? lib.cleanSource ./., craneLib ? import (builtins.fetchTarball {
   url = "https://github.com/ipetkov/crane/archive/79fd63528501446749c09f08cad486a58c7d173e.tar.gz";
   sha256 = "sha256-TREenflwEjxOSq292FYwbc3kEm7TDRtXCZRNWEdjBmg=";
 }) { inherit pkgs; } }:
@@ -46,10 +46,11 @@ in craneLib.buildPackage (commonArgs // {
   inherit cargoArtifacts cargoVendorDir;
   cargoBuildExtraArgs = "--bin monogram-desktop --bin monogram-sticker-renderer --bin monogram-media-author --bin monogram-audio-preview --bin monogram-video-preview${hdrFeatureArgs}";
   passthru = { inherit cargoArtifacts gtk4Fixed mathRenderer; };
-  nativeCheckInputs = [ weston dbus prosody openssl python3 gnome-keyring ];
-  postCheck = ''
-    export HOME=$TMPDIR/home XDG_CACHE_HOME=$TMPDIR/cache XDG_CONFIG_HOME=$TMPDIR/config XDG_STATE_HOME=$TMPDIR/state
-    mkdir -p "$HOME" "$XDG_CACHE_HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME"
+  nativeCheckInputs = [ weston dbus prosody openssl python3 gnome-keyring pkgs.kdePackages.kwin pkgs.wayland pkgs.wayland-scanner pkgs.libxkbcommon ];
+  preCheck = ''
+    unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET XAUTHORITY
+    export HOME=$TMPDIR/home XDG_CACHE_HOME=$TMPDIR/cache XDG_CONFIG_HOME=$TMPDIR/config XDG_STATE_HOME=$TMPDIR/state XDG_DATA_HOME=$TMPDIR/data
+    mkdir -p "$HOME" "$XDG_CACHE_HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$XDG_DATA_HOME"
     # Headless Wayland compositor (no X server): weston with the pixman renderer needs no GPU.
     export XDG_RUNTIME_DIR=$TMPDIR/runtime
     mkdir -m 700 "$XDG_RUNTIME_DIR"
@@ -77,6 +78,8 @@ in craneLib.buildPackage (commonArgs // {
       fi
     done
     test -n "$crypto_test"
+    HEADLESS_BACKEND=kwin HEADLESS_BUS_CONFIG=${dbus}/share/dbus-1/session.conf \
+      tools/headless-gtk-test.sh --command "$crypto_test" --ignored --exact native_input::wayland_input_reaches_real_widgets --nocapture
     bash tests/keyring_fixture.sh "$crypto_test" ${dbus}/share/dbus-1/session.conf
     bash tests/keyring_fixture.sh "$crypto_test" ${dbus}/share/dbus-1/session.conf crypto::lifecycle::tests::isolated_identity_lifecycle
     bash tests/keyring_fixture.sh "$crypto_test" ${dbus}/share/dbus-1/session.conf history_window_ui::tests::live_viewport_keeps_archive_reply_and_incoming_updates
@@ -84,6 +87,7 @@ in craneLib.buildPackage (commonArgs // {
     transport_test=$(find target -path '*/release/deps/transport-*' -type f -executable | head -n 1)
     dbus-run-session --config-file=${dbus}/share/dbus-1/session.conf -- ${python3}/bin/python tests/xmpp_fixture.py --test-binary "$transport_test" --crypto-test-binary "$crypto_test" --bus-config ${dbus}/share/dbus-1/session.conf --app-binary target/${stdenv.hostPlatform.rust.rustcTarget}/release/monogram-desktop
     kill "$compositor_pid"
+    wait "$compositor_pid" || true
     trap - EXIT
   '';
   postInstall = ''

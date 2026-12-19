@@ -2886,7 +2886,7 @@ impl StoryViewer {
     fn live_story_snapshot_decodes_off_thread_and_marks_seen(){
         let app=adw::Application::builder().application_id("com.negzero.MonogramStoryMediaFixture").flags(gio::ApplicationFlags::NON_UNIQUE).build();app.register(None::<&gio::Cancellable>).unwrap();let ui=Ui::new(&app,true);let owner="alice@example.invalid";
         ui.store.save_account(&Account{jid:owner.into(),host:String::new(),port:5222,direct_tls:false}).unwrap();let peer="bob@example.invalid";let mut state=State::live(owner,vec![Chat{id:"friend".into(),jid:peer.into(),name:"Friend".into(),..Default::default()}]);state.current_mut().messages.push(Message{id:"initial".into(),sender:peer.into(),text:"Initial chat row".into(),timestamp:"2026-11-15T10:00:00Z".into(),..Default::default()});ui.store.save(&state).unwrap();ui.activate_state(state);ui.window.present();wait(||ui.window.is_mapped());
-        let windows=std::process::Command::new("xdotool").args(["search","--onlyvisible","--pid",&std::process::id().to_string(),"--name","^Monogram$"]).output().unwrap();let window=String::from_utf8(windows.stdout).unwrap().lines().next().unwrap().to_owned();assert!(std::process::Command::new("xdotool").args(["windowfocus","--sync",&window]).status().unwrap().success());wait(||ui.reading_current_chat());
+        let windows=crate::native_input::command().args(["search","--onlyvisible","--pid",&std::process::id().to_string(),"--name","^Monogram$"]).output().unwrap();let window=String::from_utf8(windows.stdout).unwrap().lines().next().unwrap().to_owned();assert!(crate::native_input::command().args(["windowfocus","--sync",&window]).status().unwrap().success());wait(||ui.reading_current_chat());
         let image=gdk::MemoryTexture::new(64,64,gdk::MemoryFormat::R8g8b8a8,&glib::Bytes::from_owned(vec![255;64*64*4]),64*4);let path=std::env::temp_dir().join(format!("monogram-story-fixture-{}.png",new_id()));std::fs::write(&path,image.save_to_png_bytes()).unwrap();
         let entry=crate::stories::Entry{id:"media-fixture".into(),owner:owner.into(),url:"https://example.invalid/story.png".into(),mime:"image/png".into(),caption:"Media fixture".into(),published:chrono::Utc::now().timestamp_millis()};ui.store.stories_replace(owner,owner,&[entry.clone()],entry.published).unwrap();
         gtk::Settings::default().unwrap().set_property("gtk-enable-animations",true);
@@ -2898,17 +2898,17 @@ impl StoryViewer {
         wait(||!viewer.loading.get()&&viewer.picture.paintable().is_some());wait(||ui.store.stories_seen(owner,owner,&entry.id).unwrap());assert!(viewer.edit.is_visible()&&viewer.delete.is_visible());assert!(!ui.reading_current_chat(),"story overlay suspends underlying-chat reads");
         ui.receive_message(owner,peer.into(),Message{id:"behind-story".into(),wire_id:"behind-story".into(),sender:peer.into(),text:"Arrived behind story".into(),timestamp:"2026-11-15T11:00:00Z".into(),..Default::default()},false,None);assert_eq!(ui.state.borrow().current().unread,1);
         let bounds=viewer.root.compute_bounds(&ui.window).unwrap();
-        assert!(std::process::Command::new("xdotool").args(["mousemove","--sync","--window",&window,&(bounds.x()+2.).round().to_string(),&(bounds.y()+bounds.height()-4.).round().to_string(),"click","1"]).status().unwrap().success());
+        assert!(crate::native_input::command().args(["mousemove","--sync","--window",&window,&(bounds.x()+2.).round().to_string(),&(bounds.y()+bounds.height()-4.).round().to_string(),"click","1"]).status().unwrap().success());
         wait(||ui.active_story.borrow().is_none());
         assert!(frames.borrow().windows(2).any(|p|p[1]>0.&&p[1]<p[0]),"exit needs rendered intermediate transform frames");clock.disconnect(animation_signal);
         wait(||ui.state.borrow().current().unread==0&&ui.store.unread_count(owner,peer)==0);
         let video_path=std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/reaction-video.mp4");let video_entry=crate::stories::Entry{id:"video-fixture".into(),owner:owner.into(),url:"https://example.invalid/story.mp4".into(),mime:"video/mp4".into(),caption:"Video fixture".into(),published:chrono::Utc::now().timestamp_millis()};ui.store.stories_replace(owner,owner,&[video_entry.clone()],video_entry.published).unwrap();
         ui.open_story_item(Story{owner:"You".into(),id:video_entry.id.clone(),jid:owner.into(),url:video_entry.url,mime:video_entry.mime,published:video_entry.published,caption:video_entry.caption,asset:video_path.to_string_lossy().into_owned(),own:true,..Default::default()});let video=ui.active_story.borrow().as_ref().unwrap().clone();video.pause.set_active(true);wait(||!video.loading.get()&&video.player.borrow().is_some());assert!(video.picture.paintable().is_some());ui.composer.buffer().set_text("Keep this draft");
         let again=video.current.borrow().clone().unwrap();video.root.grab_focus();
-        assert!(std::process::Command::new("xdotool").args(["key","Escape"]).status().unwrap().success());wait(||ui.active_story.borrow().is_none());assert_eq!(ui.composer_text(),"Keep this draft");
+        assert!(crate::native_input::command().args(["key","Escape"]).status().unwrap().success());wait(||ui.active_story.borrow().is_none());assert_eq!(ui.composer_text(),"Keep this draft");
         gtk::Settings::default().unwrap().set_property("gtk-enable-animations",false);
         ui.open_story_item(again);let video=ui.active_story.borrow().as_ref().unwrap().clone();assert_eq!(video.card.imp().progress.get(),1.);video.pause.set_active(true);wait(||!video.loading.get());video.reply.grab_focus();video.reply.set_text("Unsent reply");
-        assert!(std::process::Command::new("xdotool").args(["key","Escape"]).status().unwrap().success());wait(||ui.active_story.borrow().is_none());assert_eq!(ui.composer_text(),"Keep this draft");assert!(video.player.borrow().is_none());ui.window.close();std::fs::remove_file(path).unwrap();
+        assert!(crate::native_input::command().args(["key","Escape"]).status().unwrap().success());wait(||ui.active_story.borrow().is_none());assert_eq!(ui.composer_text(),"Keep this draft");assert!(video.player.borrow().is_none());ui.window.close();std::fs::remove_file(path).unwrap();
     }
 }
 
@@ -2957,7 +2957,7 @@ mod edit_button_tests {
 mod panel_shortcut_tests {
     use super::*;
     #[gtk::test]
-    #[ignore = "requires a private GTK display, keyring and xdotool"]
+    #[ignore = "requires private KWin Wayland and keyring"]
     fn media_keys_switch_and_toggle_from_the_composer() {
         let app = adw::Application::builder().application_id("com.negzero.MediaKeysFixture")
             .flags(gio::ApplicationFlags::NON_UNIQUE).build();
@@ -3011,12 +3011,12 @@ mod panel_shortcut_tests {
         ui.toggle_media_tab("emoji");
         assert!(!ui.utility.shows_sidebar());
         pump();
-        let result=std::process::Command::new("xdotool").args(["search","--name","^Monogram media keys fixture$"]).output().unwrap();
+        let result=crate::native_input::command().args(["search","--name","^Monogram media keys fixture$"]).output().unwrap();
         let id=String::from_utf8(result.stdout).unwrap().lines().last().unwrap().to_owned();
-        assert!(std::process::Command::new("xdotool").args(["windowfocus","--sync",&id]).status().unwrap().success());
+        assert!(crate::native_input::command().args(["windowfocus","--sync",&id]).status().unwrap().success());
         for (key, tab, shown) in [("ctrl+e","emoji",true),("ctrl+s","stickers",true),("ctrl+g","gifs",true),("ctrl+g","gifs",false),("ctrl+e","emoji",true)] {
             ui.composer.grab_focus();
-            assert!(std::process::Command::new("xdotool").args(["key","--clearmodifiers",key]).status().unwrap().success());pump();
+            assert!(crate::native_input::command().args(["key","--clearmodifiers",key]).status().unwrap().success());pump();
             assert_eq!(ui.media_tabs.active_name().as_deref(),Some(tab),"{key}");
             assert_eq!(ui.media_stack.visible_child_name().as_deref(),Some(tab),"{key}");
             assert_eq!(ui.utility.shows_sidebar(),shown,"{key}");

@@ -2116,10 +2116,10 @@ mod editor_native_tests {
     }
     fn text_view(widget:&gtk::Widget)->Option<gtk::TextView>{if let Some(view)=widget.downcast_ref::<gtk::TextView>(){return Some(view.clone());}let mut child=widget.first_child();while let Some(current)=child{child=current.next_sibling();if let Some(view)=text_view(&current){return Some(view);}}None}
     fn key(widget:&impl IsA<gtk::Widget>,value:&str){
-        assert!(widget.grab_focus());let output=std::process::Command::new("xdotool").args(["search","--onlyvisible","--pid",&std::process::id().to_string(),"--name","Monogram"]).output().unwrap();let id=String::from_utf8(output.stdout).unwrap().lines().next().unwrap().to_owned();let value=value.to_owned();let task=std::thread::spawn(move||assert!(std::process::Command::new("xdotool").args(["key","--window",&id,&value]).status().unwrap().success()));wait(||task.is_finished());task.join().unwrap();
+        assert!(widget.grab_focus());let output=crate::native_input::command().args(["search","--onlyvisible","--pid",&std::process::id().to_string(),"--name","Monogram"]).output().unwrap();let id=String::from_utf8(output.stdout).unwrap().lines().next().unwrap().to_owned();let value=value.to_owned();let task=std::thread::spawn(move||assert!(crate::native_input::command().args(["key","--window",&id,&value]).status().unwrap().success()));wait(||task.is_finished());task.join().unwrap();
     }
     #[test]
-    #[ignore="requires isolated native display, xdotool and Secret Service"]
+    #[ignore="requires private KWin Wayland and Secret Service"]
     fn editing_uses_composer_completion_and_native_keyboard_rules(){
         let app=adw::Application::builder().application_id("com.negzero.MonogramDesktop.EditFixture").flags(gtk::gio::ApplicationFlags::NON_UNIQUE).build();app.register(None::<&gtk::gio::Cancellable>).unwrap();
         let ui=Ui::new(&app,true);ui.window.set_default_size(1200,800);ui.window.present();

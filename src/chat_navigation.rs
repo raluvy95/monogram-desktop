@@ -49,7 +49,7 @@ mod tests {
         assert_eq!(neighbour(&items,"outside",false),Some("two".into()));
     }
     #[test]
-    #[ignore="requires private GTK display, xdotool and D-Bus"]
+    #[ignore="requires private KWin Wayland and D-Bus"]
     fn alt_arrows_follow_visible_folder_and_chat_order_from_the_composer() {
         let app=adw::Application::builder().application_id("com.negzero.NavigationFixture").flags(gio::ApplicationFlags::NON_UNIQUE).build();app.register(None::<&gio::Cancellable>).unwrap();
         let ui=Ui::new(&app,true);let mut state=ui.state.borrow().clone();state.chats.truncate(3);
@@ -58,9 +58,9 @@ mod tests {
         state.folders.insert("Few".into(),crate::model::Folder{include:[first.clone(),second.clone()].into(),pinned:vec![first.clone(),second.clone()],..Default::default()});
         state.folders.insert("Empty".into(),Default::default());ui.activate_state(state);ui.window.set_default_size(1100,700);ui.window.present();ui.composer.grab_focus();
         let pump=||{let until=Instant::now()+Duration::from_millis(180);while Instant::now()<until{glib::MainContext::default().iteration(false);std::thread::sleep(Duration::from_millis(2));}};pump();
-        let ids=std::process::Command::new("xdotool").args(["search","--name","^Monogram$"]).output().unwrap();let id=String::from_utf8(ids.stdout).unwrap().lines().last().unwrap().to_owned();assert!(std::process::Command::new("xdotool").args(["windowfocus","--sync",&id]).status().unwrap().success());pump();
+        let ids=crate::native_input::command().args(["search","--name","^Monogram$"]).output().unwrap();let id=String::from_utf8(ids.stdout).unwrap().lines().last().unwrap().to_owned();assert!(crate::native_input::command().args(["windowfocus","--sync",&id]).status().unwrap().success());pump();
         let key=|key:&str|{
-            assert!(std::process::Command::new("xdotool").args(["key","--clearmodifiers",key]).status().unwrap().success());pump();
+            assert!(crate::native_input::command().args(["key","--clearmodifiers",key]).status().unwrap().success());pump();
             let mut child=ui.folder_bar.first_child();let mut active=Vec::new();
             while let Some(widget)=child {child=widget.next_sibling();if let Some(button)=widget.downcast_ref::<gtk::ToggleButton>().filter(|button|button.is_active()){active.push(button.widget_name().to_string());}}
             assert_eq!(active,vec![ui.state.borrow().folder.clone()],"visible selected tab must follow keyboard folder navigation");

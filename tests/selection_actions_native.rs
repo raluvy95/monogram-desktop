@@ -18,7 +18,7 @@ async fn until(mut condition: impl FnMut() -> bool) {
 }
 
 #[test]
-#[ignore = "requires private X11/D-Bus/XDG roots"]
+#[ignore = "requires private Wayland/D-Bus/XDG roots"]
 fn stored_day_selection_and_deletion_keep_native_ui_responsive() {
     const OWNER: &str = "day-owner@fixture.invalid";
     const PEER: &str = "day-peer@fixture.invalid";

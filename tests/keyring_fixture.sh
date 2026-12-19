@@ -20,11 +20,17 @@ for child in list(root):
         child.text = "unix:tmpdir=" + sys.argv[3]
 tree.write(sys.argv[2], encoding="utf-8", xml_declaration=True)
 PY
+# Preserve access to the caller's private compositor across the new runtime directory.
+# A relative socket name would otherwise point into the keyring fixture's empty runtime.
+fixture_wayland_display=${WAYLAND_DISPLAY:-}
+if [[ -n "$fixture_wayland_display" && "$fixture_wayland_display" != /* ]]; then
+  fixture_wayland_display="${XDG_RUNTIME_DIR:?Wayland requires XDG_RUNTIME_DIR}/$fixture_wayland_display"
+fi
 # A new bus and XDG roots isolate every secret from the desktop login/keyring.
 env HOME="$fixture_root/home" XDG_CONFIG_HOME="$fixture_root/config" \
   XDG_DATA_HOME="$fixture_root/data" XDG_CACHE_HOME="$fixture_root/cache" \
   XDG_STATE_HOME="$fixture_root/state" XDG_RUNTIME_DIR="$fixture_root/run" \
-  GIO_USE_VFS=local GSETTINGS_BACKEND=memory GTK_USE_PORTAL=0 \
+  WAYLAND_DISPLAY="$fixture_wayland_display" GIO_USE_VFS=local GSETTINGS_BACKEND=memory GTK_USE_PORTAL=0 \
   MONOGRAM_KEYRING_FIXTURE=1 dbus-run-session --config-file="$fixture_root/session.conf" -- bash -c '
     set -euo pipefail
     cd "$HOME"

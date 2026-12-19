@@ -1,4 +1,4 @@
-//! Run on a private X11 display and D-Bus with the keyring fixture.
+//! Run on private KWin Wayland and D-Bus with the keyring fixture.
 use super::*;
 use crate::{model, ui};
 use gtk::{gio, glib};
@@ -47,19 +47,19 @@ async fn settle(ui: &ui::Ui) {
         assert!(Instant::now() < deadline);
     }
 }
-fn pointer(ui: &ui::Ui, widget: &impl IsA<gtk::Widget>, button: &str) {
+async fn pointer(ui: &ui::Ui, widget: &impl IsA<gtk::Widget>, button: &str) {
     let b = widget.compute_bounds(&ui.window).unwrap();
     let v = ui.scroll.compute_bounds(&ui.window).unwrap();
-    let x = (b.x() + b.width() / 2.).round().to_string();
+    let x = b.width() / 2.;
     let y = if widget.has_css_class("message-bubble") {
-        ((b.y().max(v.y()) + (b.y() + b.height()).min(v.y() + v.height())) / 2.)
-            .round()
-            .to_string()
+        (b.y().max(v.y()) + (b.y() + b.height()).min(v.y() + v.height())) / 2.
     } else {
-        (b.y() + b.height() / 2.).round().to_string()
+        b.y() + b.height() / 2.
     };
+    let (x, y) = crate::native_input::point(widget, x, y - b.y());
+    let (x, y) = (x.round().to_string(), y.round().to_string());
     assert!(
-        std::process::Command::new("xdotool")
+        crate::native_input::command()
             .args([
                 "search",
                 "--name",
@@ -73,7 +73,8 @@ fn pointer(ui: &ui::Ui, widget: &impl IsA<gtk::Widget>, button: &str) {
                 "click",
                 button
             ])
-            .status()
+            .status_async()
+            .await
             .unwrap()
             .success()
     );
@@ -97,7 +98,7 @@ fn feedback(ui: &ui::Ui, button: &impl IsA<gtk::Button>) -> Rc<Cell<Option<Durat
     measured
 }
 #[test]
-#[ignore = "requires a private X11 display, D-Bus and xdotool"]
+#[ignore = "requires private KWin Wayland and D-Bus"]
 fn pointer_reactions_keep_viewport_and_keyboard_focus() {
     let app = adw::Application::builder()
         .application_id("com.negzero.ReactionScrollAcceptance")
@@ -184,7 +185,8 @@ fn pointer_reactions_keep_viewport_and_keyboard_focus() {
                 "BEFORE menu anchor={anchor} target={target} offset={before:.2} focus={}",
                 focus(&ui)
             );
-            pointer(&ui, &ui.bubbles.borrow()[&target].clone(), "3");
+            let target_bubble = ui.bubbles.borrow()[&target].clone();
+            pointer(&ui, &target_bubble, "3").await;
             glib::timeout_future(Duration::from_millis(200)).await;
             println!(
                 "AFTER popup offset={:.2} focus={}",
@@ -203,7 +205,7 @@ fn pointer_reactions_keep_viewport_and_keyboard_focus() {
             let emoji = quick.label().unwrap().to_string();
             let quick_feedback = feedback(&ui, &quick);
             let started = Instant::now();
-            pointer(&ui, &quick, "1");
+            pointer(&ui, &quick, "1").await;
             settle(&ui).await;
             let reacted = position(&ui, &anchor);
             assert!(
@@ -234,7 +236,7 @@ fn pointer_reactions_keep_viewport_and_keyboard_focus() {
                 .unwrap();
             let chip_feedback = feedback(&ui, &chip);
             let started = Instant::now();
-            pointer(&ui, &chip, "1");
+            pointer(&ui, &chip, "1").await;
             settle(&ui).await;
             let unreacted = position(&ui, &anchor);
             assert!(
@@ -264,7 +266,7 @@ fn pointer_reactions_keep_viewport_and_keyboard_focus() {
                 let keyboard_feedback = feedback(&ui, &chip);
                 let before_key = position(&ui, &anchor);
                 assert!(
-                    std::process::Command::new("xdotool")
+                    crate::native_input::command()
                         .args([
                             "search",
                             "--name",
@@ -274,7 +276,8 @@ fn pointer_reactions_keep_viewport_and_keyboard_focus() {
                             "key",
                             "space"
                         ])
-                        .status()
+                        .status_async()
+                        .await
                         .unwrap()
                         .success()
                 );
@@ -324,11 +327,20 @@ fn pointer_reactions_keep_viewport_and_keyboard_focus() {
                 glib::Propagation::Proceed
             });
             ui.scroll.add_controller(wheel);
+            let window = crate::native_input::command().args(["search", "--name", "Reaction scroll acceptance"])
+                .output_async().await.unwrap();
+            assert!(window.status.success());
+            let window = String::from_utf8(window.stdout).unwrap();
+            let (x, y) = crate::native_input::point(&ui.scroll, ui.scroll.width() as f32 / 2., ui.scroll.height() as f32 / 2.);
+            assert!(crate::native_input::command().args(["mousemove", "--window", window.trim(),
+                &x.round().to_string(), &y.round().to_string()]).status_async().await.unwrap().success());
             ui.queue_message_scroll(ScrollTarget::Position {
                 value: wheel_value,
                 anchor: Some((wheel_anchor, delta)),
             });
-            pointer(&ui, &ui.scroll, "5");
+            // Deliberately keep the queued scroll pending until the real wheel event arrives.
+            // Async dispatch here would finish the queued scroll before injecting the race.
+            assert!(crate::native_input::command().args(["click", "5"]).status_blocking().unwrap().success());
             glib::timeout_future(Duration::from_millis(220)).await;
             let movement = adjustment.value() - wheel_value;
             println!("WHEEL pending={} moved={movement:.2}", pending.get());
@@ -346,18 +358,19 @@ fn pointer_reactions_keep_viewport_and_keyboard_focus() {
             let near_target = ui.timeline.row_at_y((adjustment.value() + adjustment.page_size()/2.) as i32).unwrap().widget_name().to_string();
             let near_before = position(&ui, &near_anchor);
             let near_height = ui.bubbles.borrow()[&near_target].height();
-            pointer(&ui, &ui.bubbles.borrow()[&near_target].clone(), "3");
+            let target_bubble = ui.bubbles.borrow()[&near_target].clone();
+            pointer(&ui, &target_bubble, "3").await;
             glib::timeout_future(Duration::from_millis(200)).await;
             let quick = descendants(&ui.window).into_iter().filter_map(|widget| widget.downcast::<gtk::Button>().ok()).find(|button| button.has_css_class("reaction-choice") && button.is_mapped() && button.label().as_deref() == Some("👍")).unwrap();
             let painted = feedback(&ui, &quick);
-            pointer(&ui, &quick, "1");
+            pointer(&ui, &quick, "1").await;
             settle(&ui).await;
             let near_reacted = position(&ui, &near_anchor);
             assert!(painted.get().unwrap() < Duration::from_millis(400));
             assert!(ui.state.borrow().message(&near_target).unwrap().my_reactions.contains("👍"));
             let chip = descendants(&ui.bubbles.borrow()[&near_target]).into_iter().filter_map(|widget| widget.downcast::<gtk::ToggleButton>().ok()).find(|button| button.has_css_class("reaction")).unwrap();
             let painted = feedback(&ui, &chip);
-            pointer(&ui, &chip, "1");
+            pointer(&ui, &chip, "1").await;
             settle(&ui).await;
             let exit_deadline = Instant::now() + Duration::from_millis(600);
             while descendants(&ui.bubbles.borrow()[&near_target]).iter().any(|widget| widget.has_css_class("reaction")) {

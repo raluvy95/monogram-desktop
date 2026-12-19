@@ -3333,11 +3333,11 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires isolated native display, xdotool and Secret Service"]
+    #[ignore = "requires private KWin Wayland and Secret Service"]
     fn secondary_click_opens_menu_and_alt_click_favorites_without_sending() {
         fn find<T:IsA<gtk::Widget>+glib::object::IsClass+Clone+'static>(root:&gtk::Widget,predicate:&impl Fn(&T)->bool)->Option<T>{if let Ok(widget)=root.clone().downcast::<T>(){if predicate(&widget){return Some(widget);}}let mut child=root.first_child();while let Some(widget)=child{child=widget.next_sibling();if let Some(found)=find(&widget,predicate){return Some(found);}}None}
         fn click(window:&gtk::Window,button:&gtk::Button,number:&str,alt:bool){
-            let out=std::process::Command::new("xdotool").args(["search","--onlyvisible","--pid",&std::process::id().to_string(),"--name","Monogram Menu Fixture"]).output().unwrap();let id=String::from_utf8(out.stdout).unwrap().lines().next().unwrap().to_owned();let rect=button.compute_bounds(window).unwrap();let x=(rect.x()+rect.width()/2.)as i32;let y=(rect.y()+rect.height()/2.)as i32;let number=number.to_string();let task=std::thread::spawn(move||{let mut command=std::process::Command::new("xdotool");command.args(["mousemove","--window",&id,&x.to_string(),&y.to_string()]);if alt{command.args(["keydown","Alt_L"]);}command.args(["click",&number]);if alt{command.args(["keyup","Alt_L"]);}assert!(command.status().unwrap().success());});assert!(until(Duration::from_secs(3),||task.is_finished()));task.join().unwrap();
+            let out=crate::native_input::command().args(["search","--onlyvisible","--pid",&std::process::id().to_string(),"--name","Monogram Menu Fixture"]).output().unwrap();let id=String::from_utf8(out.stdout).unwrap().lines().next().unwrap().to_owned();let rect=button.compute_bounds(window).unwrap();let x=(rect.x()+rect.width()/2.)as i32;let y=(rect.y()+rect.height()/2.)as i32;let number=number.to_string();let task=std::thread::spawn(move||{let mut command=crate::native_input::command();command.args(["mousemove","--window",&id,&x.to_string(),&y.to_string()]);if alt{command.args(["keydown","Alt_L"]);}command.args(["click",&number]);if alt{command.args(["keyup","Alt_L"]);}assert!(command.status().unwrap().success());});assert!(until(Duration::from_secs(3),||task.is_finished()));task.join().unwrap();
         }
         gtk::init().unwrap();let context=glib::MainContext::default();let path=std::env::temp_dir().join(format!("menu-fixture-{}.png",uuid::Uuid::new_v4()));let bytes=base64::Engine::decode(&base64::engine::general_purpose::STANDARD,"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=").unwrap();std::fs::write(&path,bytes).unwrap();
         let library=context.block_on(Library::open("menu@fixture.invalid")).unwrap();let pack=context.block_on(library.create("Menu pack".into(),Kind::Stickers,vec![crate::packs::Input{path:path.clone(),name:"Menu fixture".into(),emoji:"🙂".into()}],Job::new())).unwrap();let _=std::fs::remove_file(path);
@@ -3816,7 +3816,7 @@ mod gif_native_tests {
         std::thread::JoinHandle<()>,
         std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) {
-        let window_id = std::process::Command::new("xdotool")
+        let window_id = crate::native_input::command()
             .args([
                 "search",
                 "--onlyvisible",
@@ -3835,26 +3835,32 @@ mod gif_native_tests {
             .unwrap()
             .to_owned();
         let center = |widget: &gtk::Widget| {
-            let b = widget.compute_bounds(window).unwrap();
+            let (x, y) = crate::native_input::point(widget, widget.width() as f32 / 2., widget.height() as f32 / 2.);
             (
-                (b.x() + b.width() / 2.).round() as i32,
-                (b.y() + b.height() / 2.).round() as i32,
+                x.round() as i32,
+                y.round() as i32,
             )
         };
         let (sx, sy) = center(source);
-        let (tx, ty) = center(target);
-        let capture = std::env::var_os("MONOGRAM_FAVORITE_CAPTURE").map(|prefix| {
-            format!(
-                "{}-{name}-held.png",
-                std::path::Path::new(&prefix).display()
-            )
-        });
         let held = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, ty) = center(target);
+        if std::env::var_os("MONOGRAM_FAVORITE_CAPTURE").is_some() {
+            let window = window.clone();
+            let ready = held.clone();
+            let name = format!("{name}-held");
+            glib::timeout_add_local(Duration::from_millis(10), move || {
+                if !ready.load(std::sync::atomic::Ordering::Acquire) {
+                    return glib::ControlFlow::Continue;
+                }
+                capture_favorites(&window, &name);
+                glib::ControlFlow::Break
+            });
+        }
         let dragging = held.clone();
         let worker = std::thread::spawn(move || {
             let command = |args: &[String]| {
                 assert!(
-                    std::process::Command::new("xdotool")
+                    crate::native_input::command()
                         .args(args)
                         .status()
                         .unwrap()
@@ -3879,15 +3885,6 @@ mod gif_native_tests {
                 std::thread::sleep(Duration::from_millis(35));
             }
             std::thread::sleep(Duration::from_millis(100));
-            if let Some(capture) = capture {
-                assert!(
-                    std::process::Command::new("import")
-                        .args(["-window", &window_id, &capture])
-                        .status()
-                        .unwrap()
-                        .success()
-                );
-            }
             dragging.store(true, std::sync::atomic::Ordering::Release);
             std::thread::sleep(Duration::from_millis(180));
             if cancel {
@@ -3899,7 +3896,7 @@ mod gif_native_tests {
     }
     fn physical_key(window: &adw::ApplicationWindow, widget: &gtk::Widget, key: &str) {
         assert!(widget.grab_focus());
-        let window_id = std::process::Command::new("xdotool")
+        let window_id = crate::native_input::command()
             .args([
                 "search",
                 "--onlyvisible",
@@ -3919,7 +3916,7 @@ mod gif_native_tests {
         let key = key.to_owned();
         let worker = std::thread::spawn(move || {
             assert!(
-                std::process::Command::new("xdotool")
+                crate::native_input::command()
                     .args(["key", "--window", &window_id, &key])
                     .status()
                     .unwrap()
@@ -3930,7 +3927,7 @@ mod gif_native_tests {
         worker.join().unwrap();
     }
     #[test]
-    #[ignore = "requires isolated native X11 display, data roots, xdotool and Secret Service"]
+    #[ignore = "requires private KWin Wayland, data roots and Secret Service"]
     fn favorite_drag_reorders_real_emoji_sticker_and_gif_views() {
         const OWNER: &str = "favorite-drag@fixture.invalid";
         let app = adw::Application::builder()

@@ -154,7 +154,7 @@ mod native_tests {
     use gtk::{gio, glib};
     use std::time::{Duration, Instant};
     #[gtk::test]
-    #[ignore = "requires private X11, xdotool and D-Bus"]
+    #[ignore = "requires private KWin Wayland and D-Bus"]
     fn page_keys_scroll_messages_without_moving_focus_or_the_draft() {
         adw::init().unwrap();
         let app = adw::Application::builder()
@@ -175,9 +175,9 @@ mod native_tests {
             }
         };
         pump(250);
-        let windows = std::process::Command::new("xdotool").args(["search", "--name", "^Monogram$"]).output().unwrap();
+        let windows = crate::native_input::command().args(["search", "--name", "^Monogram$"]).output().unwrap();
         let id = String::from_utf8(windows.stdout).unwrap().lines().last().unwrap().to_owned();
-        assert!(std::process::Command::new("xdotool").args(["windowfocus", "--sync", &id]).status().unwrap().success());
+        assert!(crate::native_input::command().args(["windowfocus", "--sync", &id]).status().unwrap().success());
         ui.composer.buffer().set_text("draft\nwith several\nunchanged lines");
         ui.composer.buffer().place_cursor(&ui.composer.buffer().iter_at_offset(3));
         ui.composer.grab_focus();
@@ -187,7 +187,7 @@ mod native_tests {
         adjustment.set_value(2400.);
         ui.message_scroll.borrow_mut().take();
         let key = |key: &str| {
-            assert!(std::process::Command::new("xdotool").args(["key", "--clearmodifiers", key]).status().unwrap().success());
+            assert!(crate::native_input::command().args(["key", "--clearmodifiers", key]).status().unwrap().success());
             pump(280);
         };
         let before = adjustment.value();

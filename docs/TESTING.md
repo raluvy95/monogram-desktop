@@ -3,8 +3,9 @@
 Measured before/after results and rejected experiments are recorded in
 [PERF.md](../PERF.md). The full Nix gate is `nix build .#checks.x86_64-linux.prototype`;
 the ordinary package build does not enable `doCheck`. This gate runs unit tests,
-the isolated keyring/history checks, native UI smoke and the local XMPP fixture.
-Its private Xvfb display, HOME and runtime directory start in `preCheck`, before
+the isolated keyring/history checks, native UI smoke, real Wayland input regression
+and the local XMPP fixture.
+Its private Weston display, HOME and runtime directory start in `preCheck`, before
 Cargo runs its ordinary GTK test. Removing DISPLAY alone is not a headless test:
 GTK can discover the user's Wayland socket through `XDG_RUNTIME_DIR`.
 The check fixture also supplies Glycin loader configs, the shared MIME database
@@ -36,8 +37,46 @@ private bus started cannot hold the caller's pipe open.
   timeline rows to render stall.
 - `HEADLESS_BACKEND=weston` uses Weston's headless backend (pixman renderer, no GPU or X server).
   It is picked automatically when `kwin_wayland` is missing, and it is what `default.nix` starts
-  for the Nix build checks, so NixOS needs no X server at all.
-- The `#[ignore]`d tests that inject input with `xdotool` (focus, clicks, key presses) are the only
-  remaining X11 users; they need an isolated X server (for example `xvfb-run`) until they are ported
-  to a Wayland input path. Nothing in `default.nix` or the release workflow runs them.
-- The script only ever stops the compositor it started.
+  before the ordinary Nix tests. Weston does not provide the KWin input protocols.
+- Broadway is explicit-only: without a real headless compositor, the harness fails rather than
+  silently running animation tests without a frame clock.
+- Input acceptance uses `tests/native_input.rs` and `tools/native-input.py`. The command vocabulary
+  (search, focus, clicks, key chords, drags and wheel events) is retained, but window IDs are Wayland
+  UUIDs and the implementation uses **KWin's fake-input and Plasma window-management protocols**.
+  No `xdotool`, Xvfb, Xorg, Xwayland, `/dev/uinput`, root or host input devices are needed.
+  A persistent private input device preserves held buttons/modifiers between command processes.
+- KWin input needs a C compiler, `pkg-config`, `wayland-scanner`, Wayland client development files,
+  libxkbcommon development files (including its US keymap data), Python 3 and D-Bus. The protocol XML
+  is checked in under `tests/wayland/`, so no download is needed at test time. KWin must advertise
+  fake-input v4 and window-management v21 (including the ready-for-painting `mapped` event);
+  older versions fail explicitly rather than injecting into an unpainted window.
+- Synchronous test input dispatches GTK while waiting; tests inside GLib futures must use
+  `status_async().await` / `output_async().await` instead, avoiding nested future executors.
+  Pointer coordinates are relative to the window's client area, **without** adding surface shadows.
+  Use `native_input::point` for widget coordinates: native popovers can be repositioned by the
+  compositor, so `compute_bounds(window)` alone is not sufficient. `status_blocking` is reserved
+  for the wheel/queued-scroll race that must inject input before dispatching GTK.
+- Screenshot helpers snapshot GTK widgets directly, not the X11 root window. They capture the
+  requested widget (pass a popover/dialog explicitly for that surface), not a whole desktop.
+- The script stops and reaps only its own compositor/input service, including on startup failure,
+  removes the temporary HOME/runtime, preserves the test exit status, and prints startup diagnostics.
+
+Run the end-to-end input regression (also run by the Nix check):
+
+```sh
+HEADLESS_BACKEND=kwin tools/headless-gtk-test.sh --bin monogram-desktop -- \
+  --ignored --exact native_input::wayland_input_reaches_real_widgets --nocapture
+python3 tests/headless_harness.py  # startup failure, isolation, exit status and cleanup
+```
+
+`--command <program> [args...]` runs an already-built test binary or fixture without Cargo:
+
+```sh
+tools/headless-gtk-test.sh --command bash tests/keyring_fixture.sh \
+  target/debug/deps/monogram_desktop-<hash> /usr/share/dbus-1/session.conf \
+  picker_actions_native::double_click_defaults_and_preferences_apply_to_real_messages
+```
+
+Install `gnome-keyring-daemon` for Secret Service fixtures. The keyring fixture retains the
+private compositor's absolute socket path when it creates a new runtime directory.
+Set `MONOGRAM_INPUT_TRACE=1` for input/window-coordinate diagnostics.

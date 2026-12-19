@@ -1841,7 +1841,7 @@ mod native_regressions {
     }
 
     #[test]
-    #[ignore = "requires isolated native 60Hz X11 display, xdotool, data roots and Secret Service"]
+    #[ignore = "requires private 60Hz KWin Wayland, data roots and Secret Service"]
     fn reaction_motion_keeps_frame_budget_and_text_selection() {
         let app = adw::Application::builder()
             .application_id("com.negzero.MonogramReactionMotionTest")
@@ -1987,7 +1987,7 @@ mod native_regressions {
                     gio::spawn_blocking(move ||texture.save_to_png(path)).await.unwrap().unwrap();
                 }
             }
-            let output = std::process::Command::new("xdotool")
+            let output = crate::native_input::command()
                 .args([
                     "search",
                     "--all",
@@ -1997,7 +1997,8 @@ mod native_regressions {
                     "--name",
                     "^Monogram$",
                 ])
-                .output()
+                .output_async()
+                .await
                 .unwrap();
             assert!(output.status.success());
             let window_id = String::from_utf8(output.stdout)
@@ -2006,12 +2007,11 @@ mod native_regressions {
                 .last()
                 .unwrap()
                 .to_owned();
-            let bounds = expand.compute_bounds(&ui.window).unwrap();
-            let x = (bounds.x() + bounds.width() / 2.).round().to_string();
-            let y = (bounds.y() + bounds.height() / 2.).round().to_string();
+            let (x, y) = crate::native_input::point(&expand, expand.width() as f32 / 2., expand.height() as f32 / 2.);
+            let (x, y) = (x.round().to_string(), y.round().to_string());
             gio::spawn_blocking(move || {
                 assert!(
-                    std::process::Command::new("xdotool")
+                    crate::native_input::command()
                         .args([
                             "mousemove",
                             "--sync",
@@ -2033,7 +2033,7 @@ mod native_regressions {
             assert!(morph.height() > 200);
             gio::spawn_blocking(|| {
                 assert!(
-                    std::process::Command::new("xdotool")
+                    crate::native_input::command()
                         .args(["click", "1"])
                         .status()
                         .unwrap()

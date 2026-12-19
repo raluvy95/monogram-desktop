@@ -161,13 +161,7 @@ fn accepted_invites_profile_cards_audio_and_compact_pack_strip() {
     );
     let settle = Instant::now();
     wait(|| settle.elapsed() > Duration::from_millis(300));
-    assert!(
-        std::process::Command::new("import")
-            .args(["-window", "root", "/tmp/monogram-profile-card.png"])
-            .status()
-            .unwrap()
-            .success()
-    );
+    crate::native_input::capture(&popup, std::env::temp_dir().join("monogram-profile-card.png"));
     popup.popdown();
     wait(|| !popup.is_visible());
     ui.rebuild_pack_library();
@@ -246,13 +240,7 @@ fn accepted_invites_profile_cards_audio_and_compact_pack_strip() {
         icon.width(),
         icon.height()
     );
-    assert!(
-        std::process::Command::new("import")
-            .args(["-window", "root", "/tmp/monogram-compact-pack-strip.png"])
-            .status()
-            .unwrap()
-            .success()
-    );
+    crate::native_input::capture(&ui.window, std::env::temp_dir().join("monogram-compact-pack-strip.png"));
     let page = ui.pack_pages.borrow()[0].root.clone();
     assert_eq!(page.margin_start(), 0);
     assert_eq!(page.margin_end(), 0);
@@ -337,13 +325,7 @@ fn accepted_invites_profile_cards_audio_and_compact_pack_strip() {
     );
     let settle = Instant::now();
     wait(|| settle.elapsed() > Duration::from_millis(300));
-    assert!(
-        std::process::Command::new("import")
-            .args(["-window", "root", "/tmp/monogram-audio-preview.png"])
-            .status()
-            .unwrap()
-            .success()
-    );
+    crate::native_input::capture(&audio, std::env::temp_dir().join("monogram-audio-preview.png"));
     let fake = std::env::temp_dir().join(format!("{}.mp3", uuid::Uuid::new_v4()));
     std::fs::write(&fake, b"#EXTM3U\nhttps://private.invalid/never-fetch").unwrap();
     assert!(
@@ -476,13 +458,7 @@ fn media_reply_insets_keep_media_edges_thin() {
             );
         }
     }
-    assert!(
-        std::process::Command::new("import")
-            .args(["-window", "root", "/tmp/monogram-media-reply-padding.png"])
-            .status()
-            .unwrap()
-            .success()
-    );
+    crate::native_input::capture(&ui.window, std::env::temp_dir().join("monogram-media-reply-padding.png"));
     ui.window.close();
 }
 

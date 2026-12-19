@@ -1,4 +1,4 @@
-//! Private GTK/X11 acceptance; all commands are captured in an in-memory sink.
+//! Private GTK/Wayland acceptance; application commands are captured in an in-memory sink.
 use super::*;
 use crate::{downloads, file_share, history_window, message_actions, model, protocol, ui, widgets};
 use gtk::{gio, glib};
@@ -17,12 +17,11 @@ fn descendants(root: &impl IsA<gtk::Widget>) -> Vec<gtk::Widget> {
     }
     result
 }
-fn pointer(ui: &ui::Ui, widget: &impl IsA<gtk::Widget>, button: &str) {
-    let b = widget.compute_bounds(&ui.window).unwrap();
-    let x = (b.x() + b.width() / 2.).round().to_string();
-    let y = (b.y() + b.height() / 2.).round().to_string();
+async fn pointer(_ui: &ui::Ui, widget: &impl IsA<gtk::Widget>, button: &str) {
+    let (x, y) = crate::native_input::point(widget, widget.width() as f32 / 2., widget.height() as f32 / 2.);
+    let (x, y) = (x.round().to_string(), y.round().to_string());
     assert!(
-        std::process::Command::new("xdotool")
+        crate::native_input::command()
             .args([
                 "search",
                 "--name",
@@ -36,7 +35,8 @@ fn pointer(ui: &ui::Ui, widget: &impl IsA<gtk::Widget>, button: &str) {
                 "click",
                 button
             ])
-            .status()
+            .status_async()
+            .await
             .unwrap()
             .success()
     );
@@ -137,7 +137,7 @@ fn sent(commands: &mut tokio::sync::mpsc::UnboundedReceiver<protocol::Command>) 
     count
 }
 #[test]
-#[ignore = "requires a private X11 display, D-Bus, xdotool and media decoders"]
+#[ignore = "requires private KWin Wayland, D-Bus and media decoders"]
 fn reactions_preserve_media_downloads_and_history_state() {
     let app = adw::Application::builder()
         .application_id("com.negzero.ReactionMediaAcceptance")
@@ -162,16 +162,16 @@ fn reactions_preserve_media_downloads_and_history_state() {
   let player=ui.images.borrow_mut().video(&video.key()).unwrap();player.expanded.set(true);player.media.pause();player.media.seek(500_000);glib::timeout_future(Duration::from_millis(250)).await;let top=ui.bubbles.borrow()["message-32"].compute_bounds(&ui.timeline).unwrap().y() as f64;ui.scroll.vadjustment().set_value((top-70.).max(0.));glib::timeout_future(Duration::from_millis(150)).await;
   let image_body=ui.bubbles.borrow()["message-32"].clone();let video_body=ui.bubbles.borrow()["message-33"].clone();let image_view=descendants(&image_body).into_iter().find(|w|w.downcast_ref::<widgets::AspectImage>().is_some_and(|image|image.paintable().is_some())).unwrap();let video_view=descendants(&video_body).into_iter().find(|w|w.downcast_ref::<widgets::AspectImage>().is_some_and(|image|image.paintable().is_some())).unwrap();let image_token=ui.downloads.borrow().token(OWNER,&image).unwrap();let video_token=ui.downloads.borrow().token(OWNER,&video).unwrap();let position=player.media.timestamp();
   let flashed=Rc::new(Cell::new(false));let visible=flashed.clone();ui.history.connect_visible_notify(move |spinner|{if spinner.is_visible(){visible.set(true);}});
-  println!("TRACE before action bottom_distance={} busy={} pending={} rendering={}",ui.scroll.vadjustment().upper()-ui.scroll.vadjustment().page_size()-ui.scroll.vadjustment().value(),ui.history_window.busy(),ui.history_pending.borrow().len(),ui.rendering_messages());let render_serial=ui.rendered_rows.borrow().serial;let baseline=point(&ui,"message-32");pointer(&ui,&video_body,"3");glib::timeout_future(Duration::from_millis(200)).await;let quick=descendants(&ui.window).into_iter().filter_map(|w|w.downcast::<gtk::Button>().ok()).find(|b|b.has_css_class("reaction-choice")&&b.is_mapped()&&b.label().as_deref()==Some("👍")).unwrap();let painted=feedback(&ui,&quick);let start=Instant::now();pointer(&ui,&quick,"1");wait(||ui.state.borrow().message("message-33").is_some_and(|m|m.my_reactions.contains("👍"))).await;glib::timeout_future(Duration::from_millis(350)).await;
+   println!("TRACE before action bottom_distance={} busy={} pending={} rendering={}",ui.scroll.vadjustment().upper()-ui.scroll.vadjustment().page_size()-ui.scroll.vadjustment().value(),ui.history_window.busy(),ui.history_pending.borrow().len(),ui.rendering_messages());let render_serial=ui.rendered_rows.borrow().serial;let baseline=point(&ui,"message-32");pointer(&ui,&video_body,"3").await;glib::timeout_future(Duration::from_millis(200)).await;let quick=descendants(&ui.window).into_iter().filter_map(|w|w.downcast::<gtk::Button>().ok()).find(|b|b.has_css_class("reaction-choice")&&b.is_mapped()&&b.label().as_deref()==Some("👍")).unwrap();let painted=feedback(&ui,&quick);let start=Instant::now();pointer(&ui,&quick,"1").await;wait(||ui.state.borrow().message("message-33").is_some_and(|m|m.my_reactions.contains("👍"))).await;glib::timeout_future(Duration::from_millis(350)).await;
   println!("Local pointer add: elapsed_ms={} spinner_flashed={} body_same={} media_same={} paused={} timestamp_delta={} anchor_delta={:.2}",start.elapsed().as_millis(),flashed.get(),ui.bubbles.borrow()["message-33"]==video_body,descendants(&ui.bubbles.borrow()["message-33"]).contains(&video_view),!player.media.is_playing(),player.media.timestamp()-position,point(&ui,"message-32")-baseline);
   assert_eq!(sent(&mut commands),1,"one actual pointer reaction must enqueue one command");assert!(painted.get().unwrap()<Duration::from_millis(400));println!("ADD first_paint_ms={}",painted.get().unwrap().as_millis());
-  let chip=reaction_button(&ui,"message-33");let painted=feedback(&ui,&chip);pointer(&ui,&chip,"1");wait(||ui.state.borrow().message("message-33").unwrap().my_reactions.is_empty()).await;glib::timeout_future(Duration::from_millis(350)).await;assert_eq!(sent(&mut commands),1);assert!(painted.get().unwrap()<Duration::from_millis(400));println!("REMOVE first_paint_ms={} anchor_delta={:.2}",painted.get().unwrap().as_millis(),point(&ui,"message-32")-baseline);
+   let chip=reaction_button(&ui,"message-33");let painted=feedback(&ui,&chip);pointer(&ui,&chip,"1").await;wait(||ui.state.borrow().message("message-33").unwrap().my_reactions.is_empty()).await;glib::timeout_future(Duration::from_millis(350)).await;assert_eq!(sent(&mut commands),1);assert!(painted.get().unwrap()<Duration::from_millis(400));println!("REMOVE first_paint_ms={} anchor_delta={:.2}",painted.get().unwrap().as_millis(),point(&ui,"message-32")-baseline);
   ui.react("message-33","👍");let chip=reaction_button(&ui,"message-33");glib::timeout_future(Duration::from_millis(60)).await;ui.react("message-33","👍");glib::timeout_future(Duration::from_millis(60)).await;ui.react("message-33","👍");glib::timeout_future(Duration::from_millis(350)).await;assert_eq!(sent(&mut commands),3);assert_eq!(reaction_button(&ui,"message-33"),chip,"rapid reversal must reuse the chip");assert!(ui.state.borrow().message("message-33").unwrap().my_reactions.contains("👍"));println!("RAPID reversal chip identity preserved");
   remote(&ui,"message-33",&["👍"]);glib::timeout_future(Duration::from_millis(350)).await;assert_eq!(reaction_button(&ui,"message-33"),chip);assert!(ui.state.borrow().message("message-33").unwrap().reactions.iter().any(|value|value=="👍 2"));assert!(descendants(&chip).iter().any(|widget|widget.downcast_ref::<gtk::Label>().is_some_and(|label|label.has_css_class("reaction-count")&&label.text()=="2")));assert_eq!(sent(&mut commands),0);println!("REMOTE count update reuses same chip");
   remote(&ui,"message-32",&["❤️"]);glib::timeout_future(Duration::from_millis(350)).await;assert_eq!(ui.bubbles.borrow()["message-32"],image_body);assert_eq!(sent(&mut commands),0);
   let top=ui.scroll.vadjustment().value();let above=ui.state.borrow().current().messages.iter().filter(|message|!matches!(message.id.as_str(),"message-32"|"message-33")).filter_map(|message|{let bounds=ui.bubbles.borrow().get(&message.id)?.compute_bounds(&ui.timeline)?;let end=bounds.y() as f64+bounds.height() as f64;(end<top-5.&&end>top-ui.scroll.vadjustment().page_size()*1.9).then_some(message.id.clone())}).last().expect("cached row above viewport");
   remote(&ui,&above,&["🔥"]);glib::timeout_future(Duration::from_millis(350)).await;ui.selected.borrow_mut().insert("message-32".into());ui.update_selection();glib::timeout_future(Duration::from_millis(350)).await;let anchor=point(&ui,"message-32");remote(&ui,&above,&[]);glib::timeout_future(Duration::from_millis(450)).await;let drift=point(&ui,"message-32")-anchor;assert!(drift.abs()<2.,"delayed exit above viewport moved anchor by {drift}");assert!(ui.selected.borrow().contains("message-32"));let status=descendants(&ui.bubbles.borrow()[&above]).into_iter().find(|widget|widget.has_css_class("message-meta")).unwrap();assert!(!status.parent().is_some_and(|parent|parent.has_css_class("reaction-status")),"timestamp must return from the emptied reaction row");println!("WRAPPED timestamp restored after final reaction removal");println!("REMOTE delayed last-chip exit above viewport anchor_delta={drift:.2} selection_preserved=true");
-  remote(&ui,&above,&["🔥"]);glib::timeout_future(Duration::from_millis(350)).await;let before_wheel=point(&ui,"message-32");remote(&ui,&above,&[]);glib::timeout_future(Duration::from_millis(80)).await;let reaction_spinner=flashed.get();assert!(!reaction_spinner,"reaction phases must not flash history loading");assert_eq!(ui.rendered_rows.borrow().serial,render_serial,"reaction phases must not schedule a full preparation pass");pointer(&ui,&ui.scroll,"5");glib::timeout_future(Duration::from_millis(450)).await;let wheel_delta=point(&ui,"message-32")-before_wheel;assert!(wheel_delta< -2.&&wheel_delta> -400.,"exit animation must preserve real wheel movement: {wheel_delta}");println!("WHEEL during delayed exit anchor_delta={wheel_delta:.2}");
+   remote(&ui,&above,&["🔥"]);glib::timeout_future(Duration::from_millis(350)).await;let before_wheel=point(&ui,"message-32");remote(&ui,&above,&[]);glib::timeout_future(Duration::from_millis(80)).await;let reaction_spinner=flashed.get();assert!(!reaction_spinner,"reaction phases must not flash history loading");assert_eq!(ui.rendered_rows.borrow().serial,render_serial,"reaction phases must not schedule a full preparation pass");pointer(&ui,&ui.scroll,"5").await;glib::timeout_future(Duration::from_millis(450)).await;let wheel_delta=point(&ui,"message-32")-before_wheel;assert!(wheel_delta< -2.&&wheel_delta> -400.,"exit animation must preserve real wheel movement: {wheel_delta}");println!("WHEEL during delayed exit anchor_delta={wheel_delta:.2}");
   let identity=ui.bubbles.borrow()["message-32"]==image_body&&ui.bubbles.borrow()["message-33"]==video_body&&descendants(&ui.bubbles.borrow()["message-32"]).contains(&image_view)&&descendants(&ui.bubbles.borrow()["message-33"]).contains(&video_view);let tokens=std::sync::Arc::ptr_eq(&image_token,&ui.downloads.borrow().token(OWNER,&image).unwrap())&&std::sync::Arc::ptr_eq(&video_token,&ui.downloads.borrow().token(OWNER,&video).unwrap());let same_player=Rc::ptr_eq(&player,&ui.images.borrow_mut().video(&video.key()).unwrap());let ready=matches!(ui.downloads.borrow().status(OWNER,&image),Some(downloads::Status::Ready(_)))&&matches!(ui.downloads.borrow().status(OWNER,&video),Some(downloads::Status::Ready(_)));
   println!("FINAL identity={identity} downloads_same={tokens} ready={ready} player_same={same_player} paused={} timestamp_delta={} spinner_during_reactions={reaction_spinner} spinner_after_intentional_wheel={}",!player.media.is_playing(),player.media.timestamp()-position,flashed.get());
   result.set(identity&&tokens&&ready&&same_player&&!reaction_spinner&&!ui.rendering_messages()&&!player.media.is_playing()&&(player.media.timestamp()-position).abs()<1000);app.quit();

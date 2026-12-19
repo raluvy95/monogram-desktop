@@ -22,7 +22,7 @@
           shellHook = ''
             export XDG_DATA_DIRS="${pkgs.gtk4}/share/gsettings-schemas/${pkgs.gtk4.name}:${pkgs.gsettings-desktop-schemas}/share/gsettings-schemas/${pkgs.gsettings-desktop-schemas.name}:''${NIX_GLYCIN_LOADER_PATHS}:''${XDG_DATA_DIRS:-}"
           '';
-          packages = with pkgs; [ cargo rustc rustfmt clippy pkg-config protobuf sqlite libepoxy python3 gnome-keyring gtk4 libadwaita gobject-introspection xorg-server xdotool imagemagick prosody openssl ];
+          packages = with pkgs; [ cargo rustc rustfmt clippy pkg-config protobuf sqlite libepoxy python3 gnome-keyring gtk4 libadwaita gobject-introspection kdePackages.kwin weston wayland wayland-scanner libxkbcommon imagemagick prosody openssl ];
         }; });
       checks = eachSystem (system: {
         prototype = self.packages.${system}.default.overrideAttrs (_: { doCheck = true; });

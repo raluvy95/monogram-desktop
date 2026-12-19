@@ -72,7 +72,7 @@ fn physical(ui: &Ui, widget: &gtk::Widget, args: &[&str]) {
     physical_at(ui, widget, widget.width() as f32 / 2., widget.height() as f32 / 2., args);
 }
 fn physical_at(ui: &Ui, widget: &gtk::Widget, dx: f32, dy: f32, args: &[&str]) {
-    let out = std::process::Command::new("xdotool")
+    let out = crate::native_input::command()
         .args([
             "search",
             "--onlyvisible",
@@ -91,13 +91,15 @@ fn physical_at(ui: &Ui, widget: &gtk::Widget, dx: f32, dy: f32, args: &[&str]) {
         .to_owned();
     let bounds = widget.compute_bounds(&ui.window).unwrap();
     assert!(bounds.width() > 0. && bounds.height() > 0.);
-    let (tx, ty) = ui.window.surface_transform();
-    let x = (bounds.x() + dx + tx as f32) as i32;
-    let y = (bounds.y() + dy + ty as f32) as i32;
+    if std::env::var_os("MONOGRAM_INPUT_TRACE").is_some() {
+        eprintln!("input target: bounds={bounds:?} offset={dx},{dy}");
+    }
+    let (x, y) = crate::native_input::point(widget, dx, dy);
+    let (x, y) = (x.round() as i32, y.round() as i32);
     let args = args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     let task = std::thread::spawn(move || {
         assert!(
-            std::process::Command::new("xdotool")
+            crate::native_input::command()
                 .args(["mousemove", "--window", &id, &x.to_string(), &y.to_string()])
                 .args(args)
                 .status()
@@ -121,12 +123,12 @@ fn drag_between(ui:&Ui,source:&gtk::Widget,target:&gtk::Widget){
     // AdwDialog scales its contents while opening; screen coordinates need settled bounds.
     wait(||[source,target].iter().all(|widget|widget.is_mapped()&&widget.width()>0&&widget.compute_bounds(&ui.window).is_some_and(|bounds|bounds.width()+1.>=widget.width()as f32&&bounds.height()+1.>=widget.height()as f32)));
 
-    let out=std::process::Command::new("xdotool").args(["search","--onlyvisible","--pid",&std::process::id().to_string(),"--name","Monogram Gesture Fixture"]).output().unwrap();let window=String::from_utf8(out.stdout).unwrap().lines().next().unwrap().to_string();
-    let a=source.compute_bounds(&ui.window).unwrap();let b=target.compute_bounds(&ui.window).unwrap();assert!(a.width()>0.&&a.height()>0.&&b.width()>0.&&b.height()>0.);let(tx,ty)=ui.window.surface_transform();let sx=a.x()+a.width()/2.-tx as f32;let sy=a.y()+a.height()/2.-ty as f32;let ex=b.x()+b.width()/2.-tx as f32;let ey=b.y()+b.height()/2.-ty as f32;
-    let task=std::thread::spawn(move||{let motion=|x:f32,y:f32|{assert!(std::process::Command::new("xdotool").args(["mousemove","--sync","--window",&window,&(x.round() as i32).to_string(),&(y.round() as i32).to_string()]).status().unwrap().success());};motion(sx,sy);std::process::Command::new("xdotool").args(["mousedown","1"]).status().unwrap();std::thread::sleep(Duration::from_millis(100));for n in 1..=8{motion(sx+(ex-sx)*n as f32/8.,sy+(ey-sy)*n as f32/8.);std::thread::sleep(Duration::from_millis(35));}std::thread::sleep(Duration::from_millis(150));std::process::Command::new("xdotool").args(["mouseup","1"]).status().unwrap();});wait(||task.is_finished());task.join().unwrap();
+    let out=crate::native_input::command().args(["search","--onlyvisible","--pid",&std::process::id().to_string(),"--name","Monogram Gesture Fixture"]).output().unwrap();let window=String::from_utf8(out.stdout).unwrap().lines().next().unwrap().to_string();
+    let a=source.compute_bounds(&ui.window).unwrap();let b=target.compute_bounds(&ui.window).unwrap();assert!(a.width()>0.&&a.height()>0.&&b.width()>0.&&b.height()>0.);let(sx,sy)=crate::native_input::point(source,source.width()as f32/2.,source.height()as f32/2.);let(ex,ey)=crate::native_input::point(target,target.width()as f32/2.,target.height()as f32/2.);
+    let task=std::thread::spawn(move||{let motion=|x:f32,y:f32|{assert!(crate::native_input::command().args(["mousemove","--sync","--window",&window,&(x.round() as i32).to_string(),&(y.round() as i32).to_string()]).status().unwrap().success());};motion(sx,sy);assert!(crate::native_input::command().args(["mousedown","1"]).status().unwrap().success());std::thread::sleep(Duration::from_millis(100));for n in 1..=8{motion(sx+(ex-sx)*n as f32/8.,sy+(ey-sy)*n as f32/8.);std::thread::sleep(Duration::from_millis(35));}std::thread::sleep(Duration::from_millis(150));assert!(crate::native_input::command().args(["mouseup","1"]).status().unwrap().success());});wait(||task.is_finished());task.join().unwrap();
 }
 #[test]
-#[ignore = "requires private display, xdotool and Secret Service"]
+#[ignore = "requires private KWin Wayland and Secret Service"]
 fn double_click_defaults_and_preferences_apply_to_real_messages() {
     let ui = app();
     {
@@ -208,7 +210,7 @@ fn double_click_defaults_and_preferences_apply_to_real_messages() {
 }
 
 #[test]
-#[ignore = "requires private display, xdotool and Secret Service"]
+#[ignore = "requires private KWin Wayland and Secret Service"]
 fn message_author_hover_underlines_without_reflow_and_opens_profile() {
     let ui = app();
     {
@@ -266,7 +268,7 @@ fn message_author_hover_underlines_without_reflow_and_opens_profile() {
     ui.window.close();
 }
 #[test]
-#[ignore = "requires private display, xdotool and Secret Service"]
+#[ignore = "requires private KWin Wayland and Secret Service"]
 fn picker_zoom_collapse_pack_editor_and_sticker_pending_bubble() {
     let ui = app();
     let owner = "picker-actions@fixture.invalid";

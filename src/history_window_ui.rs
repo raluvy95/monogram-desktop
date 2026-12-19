@@ -564,7 +564,7 @@ pub(crate) mod tests {
     }
 
     #[gtk::test]
-    #[ignore = "requires private X11, xdotool and D-Bus"]
+    #[ignore = "requires private KWin Wayland and D-Bus"]
     fn live_viewport_keeps_archive_reply_and_incoming_updates() {
         adw::init().unwrap();
         const OWNER: &str = "alice@fixture.invalid";
@@ -725,10 +725,10 @@ pub(crate) mod tests {
                 .is_some_and(|row| row.has_css_class("reply-target"))
         });
         ui.composer.grab_focus();
-        let windows = std::process::Command::new("xdotool").args(["search", "--name", "^Monogram$"]).output().unwrap();
+        let windows = crate::native_input::command().args(["search", "--name", "^Monogram$"]).output().unwrap();
         let window = String::from_utf8(windows.stdout).unwrap().lines().last().unwrap().to_owned();
-        assert!(std::process::Command::new("xdotool").args(["windowfocus", "--sync", &window]).status().unwrap().success());
-        assert!(std::process::Command::new("xdotool").args(["key", "--clearmodifiers", "End"]).status().unwrap().success());
+        assert!(crate::native_input::command().args(["windowfocus", "--sync", &window]).status().unwrap().success());
+        assert!(crate::native_input::command().args(["key", "--clearmodifiers", "End"]).status().unwrap().success());
         wait(&ui, || {
             ui.at_message_end() && !ui.history_window.busy() && ui.message_scroll.borrow().is_none()
         });

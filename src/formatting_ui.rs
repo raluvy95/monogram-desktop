@@ -1023,7 +1023,7 @@ mod native_tests {
         result
     }
     #[test]
-    #[ignore = "requires private X11 display, xdotool, data roots and Secret Service"]
+    #[ignore = "requires private KWin Wayland, data roots and Secret Service"]
     fn mobile_formats_reveal_selection_drafts_and_native_article() {
         let app = adw::Application::builder()
             .application_id("com.negzero.MonogramFormattingTest")
@@ -1100,7 +1100,7 @@ mod native_tests {
             };
             let ((x1, y1), (x2, y2)) = (point(2), point(13));
             gtk::gio::spawn_blocking(move || {
-                let found = std::process::Command::new("xdotool")
+                let found = crate::native_input::command()
                     .args([
                         "search",
                         "--all",
@@ -1119,7 +1119,7 @@ mod native_tests {
                     .unwrap()
                     .to_owned();
                 assert!(
-                    std::process::Command::new("xdotool")
+                    crate::native_input::command()
                         .args([
                             "mousemove",
                             "--sync",
@@ -1200,7 +1200,7 @@ mod native_tests {
             println!("Root {}x{} mapped {} label {}x{} mapped {}",root.width(),root.height(),root.is_mapped(),label.width(),label.height(),label.is_mapped());
             let b=label.compute_bounds(&ui.window).unwrap();let byte=label.text().char_indices().nth(10).unwrap().0;let pos=label.layout().index_to_pos(byte as i32);let(lx,ly)=label.layout_offsets();let x=(b.x() as i32+lx+(pos.x()+pos.width()/2)/gtk::pango::SCALE).to_string();let y=(b.y() as i32+ly+(pos.y()+pos.height()/2)/gtk::pango::SCALE).to_string();
             println!("Spoiler label bounds {b:?}; click {x},{y}; layout {pos:?}");
-            gtk::gio::spawn_blocking(move||{let found=std::process::Command::new("xdotool").args(["search","--all","--onlyvisible","--pid",&std::process::id().to_string(),"--name","^Monogram$"]).output().unwrap();let window=String::from_utf8(found.stdout).unwrap().lines().last().unwrap().to_owned();assert!(std::process::Command::new("xdotool").args(["mousemove","--sync","--window",&window,&x,&y,"click","1"]).status().unwrap().success());}).await.unwrap();
+            gtk::gio::spawn_blocking(move||{let found=crate::native_input::command().args(["search","--all","--onlyvisible","--pid",&std::process::id().to_string(),"--name","^Monogram$"]).output().unwrap();let window=String::from_utf8(found.stdout).unwrap().lines().last().unwrap().to_owned();assert!(crate::native_input::command().args(["mousemove","--sync","--window",&window,&x,&y,"click","1"]).status().unwrap().success());}).await.unwrap();
             glib::timeout_future(Duration::from_millis(100)).await;assert_eq!(state.copy_text(0,18),value,"native spoiler click did not reveal");label.select_region(2,6);assert_eq!(label.selection_bounds(),Some((2,6)));
             glib::timeout_future(Duration::from_millis(900)).await;
             for widget in descendants(&root){if let Some(picture)=widget.downcast_ref::<gtk::Picture>(){if picture.paintable().is_some(){let overlay=picture.ancestor(crate::inline_emoji_ui::InlineOverlay::static_type()).unwrap();let bounds=picture.compute_bounds(&overlay).unwrap();assert!(bounds.y()>=-1. && bounds.y()+bounds.height()<=overlay.height() as f32+1.,"math image escaped its text line: {bounds:?}");}}}

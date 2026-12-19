@@ -374,9 +374,7 @@ mod tests {
                 "motion photos must not autoplay"
             );
             if std::env::var_os("MONOGRAM_MOTION_SCREENSHOTS").is_some() {
-                let _ = std::process::Command::new("import")
-                    .args(["-window", "root", "/tmp/monogram-motion-still.png"])
-                    .status();
+                crate::native_input::capture(&ui.window, std::env::temp_dir().join("monogram-motion-still.png"));
             }
             let start = std::time::Instant::now();
             badge.emit_clicked();
@@ -390,9 +388,7 @@ mod tests {
             })
             .await;
             if std::env::var_os("MONOGRAM_MOTION_SCREENSHOTS").is_some() {
-                let _ = std::process::Command::new("import")
-                    .args(["-window", "root", "/tmp/monogram-motion-playing.png"])
-                    .status();
+                crate::native_input::capture(&ui.window, std::env::temp_dir().join("monogram-motion-playing.png"));
             }
             let stream = picture
                 .paintable()
