@@ -145,7 +145,7 @@ impl<R: io::Read> ReadBytes for BufferedReader<R>
         // At this point there is at least one more byte in the buffer, we
         // checked that above. However, when using regular indexing, the
         // compiler still inserts a bounds check here. It is safe to avoid it.
-        let byte = self.buf[self.pos as usize];
+        let byte = unsafe { *self.buf.get_unchecked(self.pos as usize) };
         self.pos += 1;
         Ok(byte)
     }

@@ -1,0 +1,967 @@
+diff -ruN a/src/error.rs b/src/error.rs
+--- a/src/error.rs	2026-12-19 17:27:45.830084179 +0200
++++ b/src/error.rs	2026-12-19 17:27:45.831923544 +0200
+@@ -49,12 +49,12 @@
+         match *self {
+             Error::IoError(ref err) => err.fmt(formatter),
+             Error::FormatError(reason) => {
+-                try!(formatter.write_str("Ill-formed FLAC stream: "));
++                formatter.write_str("Ill-formed FLAC stream: ")?;
+                 formatter.write_str(reason)
+             }
+             Error::Unsupported(feature) => {
+-                try!(formatter.write_str("A currently unsupported feature of the FLAC format \
+-                                          was encountered: "));
++                formatter.write_str("A currently unsupported feature of the FLAC format \
++                                          was encountered: ")?;
+                 formatter.write_str(feature)
+             }
+         }
+@@ -62,15 +62,7 @@
+ }
+ 
+ impl error::Error for Error {
+-    fn description(&self) -> &str {
+-        match *self {
+-            Error::IoError(ref err) => err.description(),
+-            Error::FormatError(reason) => reason,
+-            Error::Unsupported(_) => "unsupported feature",
+-        }
+-    }
+-
+-    fn cause(&self) -> Option<&error::Error> {
++    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
+         match *self {
+             Error::IoError(ref err) => Some(err),
+             Error::FormatError(_) => None,
+diff -ruN a/src/frame.rs b/src/frame.rs
+--- a/src/frame.rs	2026-12-19 17:27:45.830147704 +0200
++++ b/src/frame.rs	2026-12-19 17:27:45.831944627 +0200
+@@ -7,8 +7,6 @@
+ 
+ //! The `frame` module deals with the frames that make up a FLAC stream.
+ 
+-use std::i32;
+-
+ use crc::{Crc8Reader, Crc16Reader};
+ use error::{Error, Result, fmt_err};
+ use input::{Bitstream, ReadBytes};
+@@ -42,7 +40,7 @@
+ struct FrameHeader {
+     pub block_time: BlockTime,
+     pub block_size: u16,
+-    pub sample_rate: Option<u32>,
++    pub _sample_rate: Option<u32>,
+     pub channel_assignment: ChannelAssignment,
+     pub bits_per_sample: Option<u32>,
+ }
+@@ -64,7 +62,7 @@
+ fn read_var_length_int<R: ReadBytes>(input: &mut R) -> Result<u64> {
+     // The number of consecutive 1s followed by a 0 is the number of additional
+     // bytes to read.
+-    let first = try!(input.read_u8());
++    let first = input.read_u8()?;
+     let mut read_additional = 0u8;
+     let mut mask_data = 0b0111_1111u8;
+     let mut mask_mark = 0b1000_0000u8;
+@@ -91,7 +89,7 @@
+     // significant bits into the correct position.
+     let mut result = ((first & mask_data) as u64) << (6 * read_additional);
+     for i in (0..read_additional as i16).rev() {
+-        let byte = try!(input.read_u8());
++        let byte = input.read_u8()?;
+ 
+         // The two most significant bits _must_ be 10.
+         if byte & 0b1100_0000 != 0b1000_0000 {
+@@ -137,7 +135,7 @@
+     // First are 14 bits frame sync code, a reserved bit, and blocking stategy.
+     // If instead of the two bytes we find the end of the stream, return
+     // `Nothing`, indicating EOF.
+-    let sync_res_block = match try!(crc_input.read_be_u16_or_eof()) {
++    let sync_res_block = match crc_input.read_be_u16_or_eof()? {
+         None => return Ok(None),
+         Some(x) => x,
+     };
+@@ -165,7 +163,7 @@
+     };
+ 
+     // Next are 4 bits block size and 4 bits sample rate.
+-    let bs_sr = try!(crc_input.read_u8());
++    let bs_sr = crc_input.read_u8()?;
+     let mut block_size = 0u16;
+     let mut read_8bit_bs = false;
+     let mut read_16bit_bs = false;
+@@ -211,7 +209,7 @@
+     }
+ 
+     // Next are 4 bits channel assignment, 3 bits sample size, and 1 reserved bit.
+-    let chan_bps_res = try!(crc_input.read_u8());
++    let chan_bps_res = crc_input.read_u8()?;
+ 
+     // The most significant 4 bits determine channel assignment.
+     let channel_assignment = match chan_bps_res >> 4 {
+@@ -244,12 +242,12 @@
+     let block_time = match blocking_strategy {
+         BlockingStrategy::Variable => {
+             // The sample number is encoded in 8-56 bits, at most a 36-bit int.
+-            let sample = try!(read_var_length_int(&mut crc_input));
++            let sample = read_var_length_int(&mut crc_input)?;
+             BlockTime::SampleNumber(sample)
+         }
+         BlockingStrategy::Fixed => {
+             // The frame number is encoded in 8-48 bits, at most a 31-bit int.
+-            let frame = try!(read_var_length_int(&mut crc_input));
++            let frame = read_var_length_int(&mut crc_input)?;
+             // A frame number larger than 31 bits is therefore invalid.
+             if frame > 0x7fffffff {
+                 return fmt_err("invalid frame header, frame number too large");
+@@ -260,7 +258,7 @@
+ 
+     if read_8bit_bs {
+         // 8 bit block size - 1 is stored.
+-        let bs = try!(crc_input.read_u8());
++        let bs = crc_input.read_u8()?;
+         block_size = bs as u16 + 1;
+     }
+     if read_16bit_bs {
+@@ -268,7 +266,7 @@
+         // can be indicated in the streaminfo block is a 16-bit number, so a
+         // value of 0xffff would be invalid because it exceeds the max block
+         // size, though this is not mentioned explicitly in the specification.
+-        let bs = try!(crc_input.read_be_u16());
++        let bs = crc_input.read_be_u16()?;
+         if bs == 0xffff {
+             return fmt_err("invalid block size, exceeds 65535");
+         }
+@@ -276,21 +274,21 @@
+     }
+ 
+     if read_8bit_sr {
+-        let sr = try!(crc_input.read_u8());
++        let sr = crc_input.read_u8()?;
+         sample_rate = Some(sr as u32);
+     }
+     if read_16bit_sr {
+-        let sr = try!(crc_input.read_be_u16());
++        let sr = crc_input.read_be_u16()?;
+         sample_rate = Some(sr as u32);
+     }
+     if read_16bit_sr_ten {
+-        let sr_ten = try!(crc_input.read_be_u16());
++        let sr_ten = crc_input.read_be_u16()?;
+         sample_rate = Some(sr_ten as u32 * 10);
+     }
+ 
+     // Next is an 8-bit CRC that is computed over the entire header so far.
+     let computed_crc = crc_input.crc();
+-    let presumed_crc = try!(crc_input.read_u8());
++    let presumed_crc = crc_input.read_u8()?;
+ 
+     // Do not verify checksum during fuzzing, otherwise malformed input from
+     // fuzzer won't reach the actually interesting code.
+@@ -308,7 +306,7 @@
+     let frame_header = FrameHeader {
+         block_time: block_time,
+         block_size: block_size,
+-        sample_rate: sample_rate,
++        _sample_rate: sample_rate,
+         channel_assignment: channel_assignment,
+         bits_per_sample: bits_per_sample,
+     };
+@@ -566,11 +564,7 @@
+             // sample is less than the block duration, and the buffer size is at
+             // least twice the block duration. (There is an assertion for that
+             // too when the iterator is constructed.)
+-            let samples = unsafe {
+-                let left = *self.buffer.get_unchecked(idx);
+-                let right = *self.buffer.get_unchecked(idx + ch_offset);
+-                (left, right)
+-            };
++            let samples = (self.buffer[idx], self.buffer[idx + ch_offset]);
+ 
+             self.current_sample += 1;
+ 
+@@ -671,7 +665,7 @@
+         // header (so not in the middle of the frame header), return `None`,
+         // indicating EOF.
+         let mut crc_input = Crc16Reader::new(&mut self.input);
+-        let header = match try!(read_frame_header_or_eof(&mut crc_input)) {
++        let header = match read_frame_header_or_eof(&mut crc_input)? {
+             None => return Ok(None),
+             Some(h) => h,
+         };
+@@ -705,25 +699,25 @@
+             match header.channel_assignment {
+                 ChannelAssignment::Independent(n_ch) => {
+                     for ch in 0..n_ch as usize {
+-                        try!(subframe::decode(&mut bitstream,
++                        (subframe::decode(&mut bitstream,
+                                               bps,
+-                                              &mut buffer[ch * bs..(ch + 1) * bs]));
++                                              &mut buffer[ch * bs..(ch + 1) * bs]))?;
+                     }
+                 }
+                 ChannelAssignment::LeftSideStereo => {
+                     // The side channel has one extra bit per sample.
+-                    try!(subframe::decode(&mut bitstream, bps, &mut buffer[..bs]));
+-                    try!(subframe::decode(&mut bitstream,
++                    subframe::decode(&mut bitstream, bps, &mut buffer[..bs])?;
++                    subframe::decode(&mut bitstream,
+                                           bps + 1,
+-                                          &mut buffer[bs..bs * 2]));
++                                          &mut buffer[bs..bs * 2])?;
+ 
+                     // Then decode the side channel into the right channel.
+                     decode_left_side(&mut buffer[..bs * 2]);
+                 }
+                 ChannelAssignment::RightSideStereo => {
+                     // The side channel has one extra bit per sample.
+-                    try!(subframe::decode(&mut bitstream, bps + 1, &mut buffer[..bs]));
+-                    try!(subframe::decode(&mut bitstream, bps, &mut buffer[bs..bs * 2]));
++                    subframe::decode(&mut bitstream, bps + 1, &mut buffer[..bs])?;
++                    subframe::decode(&mut bitstream, bps, &mut buffer[bs..bs * 2])?;
+ 
+                     // Then decode the side channel into the left channel.
+                     decode_right_side(&mut buffer[..bs * 2]);
+@@ -731,10 +725,10 @@
+                 ChannelAssignment::MidSideStereo => {
+                     // Decode mid as the first channel, then side with one
+                     // extra bitp per sample.
+-                    try!(subframe::decode(&mut bitstream, bps, &mut buffer[..bs]));
+-                    try!(subframe::decode(&mut bitstream,
++                    subframe::decode(&mut bitstream, bps, &mut buffer[..bs])?;
++                    subframe::decode(&mut bitstream,
+                                           bps + 1,
+-                                          &mut buffer[bs..bs * 2]));
++                                          &mut buffer[bs..bs * 2])?;
+ 
+                     // Then decode mid-side channel into left-right.
+                     decode_mid_side(&mut buffer[..bs * 2]);
+@@ -751,7 +745,7 @@
+ 
+         // The frame footer is a 16-bit CRC.
+         let computed_crc = crc_input.crc();
+-        let presumed_crc = try!(crc_input.read_be_u16());
++        let presumed_crc = crc_input.read_be_u16()?;
+ 
+         // Do not verify checksum during fuzzing, otherwise malformed input from
+         // the fuzzer won't reach the actually interesting code.
+diff -ruN a/src/input.rs b/src/input.rs
+--- a/src/input.rs	2026-12-19 17:27:45.830218904 +0200
++++ b/src/input.rs	2026-12-19 17:27:45.831975993 +0200
+@@ -85,15 +85,15 @@
+ 
+     /// Reads two bytes and interprets them as a big-endian 16-bit unsigned integer.
+     fn read_be_u16(&mut self) -> io::Result<u16> {
+-        let b0 = try!(self.read_u8()) as u16;
+-        let b1 = try!(self.read_u8()) as u16;
++        let b0 = self.read_u8()? as u16;
++        let b1 = self.read_u8()? as u16;
+         Ok(b0 << 8 | b1)
+     }
+ 
+     /// Reads two bytes and interprets them as a big-endian 16-bit unsigned integer.
+     fn read_be_u16_or_eof(&mut self) -> io::Result<Option<u16>> {
+-        if let Some(b0) = try!(self.read_u8_or_eof()) {
+-            if let Some(b1) = try!(self.read_u8_or_eof()) {
++        if let Some(b0) = self.read_u8_or_eof()? {
++            if let Some(b1) = self.read_u8_or_eof()? {
+                 return Ok(Some((b0 as u16) << 8 | (b1 as u16)));
+             }
+         }
+@@ -102,27 +102,27 @@
+ 
+     /// Reads three bytes and interprets them as a big-endian 24-bit unsigned integer.
+     fn read_be_u24(&mut self) -> io::Result<u32> {
+-        let b0 = try!(self.read_u8()) as u32;
+-        let b1 = try!(self.read_u8()) as u32;
+-        let b2 = try!(self.read_u8()) as u32;
++        let b0 = self.read_u8()? as u32;
++        let b1 = self.read_u8()? as u32;
++        let b2 = self.read_u8()? as u32;
+         Ok(b0 << 16 | b1 << 8 | b2)
+     }
+ 
+     /// Reads four bytes and interprets them as a big-endian 32-bit unsigned integer.
+     fn read_be_u32(&mut self) -> io::Result<u32> {
+-        let b0 = try!(self.read_u8()) as u32;
+-        let b1 = try!(self.read_u8()) as u32;
+-        let b2 = try!(self.read_u8()) as u32;
+-        let b3 = try!(self.read_u8()) as u32;
++        let b0 = self.read_u8()? as u32;
++        let b1 = self.read_u8()? as u32;
++        let b2 = self.read_u8()? as u32;
++        let b3 = self.read_u8()? as u32;
+         Ok(b0 << 24 | b1 << 16 | b2 << 8 | b3)
+     }
+ 
+     /// Reads four bytes and interprets them as a little-endian 32-bit unsigned integer.
+     fn read_le_u32(&mut self) -> io::Result<u32> {
+-        let b0 = try!(self.read_u8()) as u32;
+-        let b1 = try!(self.read_u8()) as u32;
+-        let b2 = try!(self.read_u8()) as u32;
+-        let b3 = try!(self.read_u8()) as u32;
++        let b0 = self.read_u8()? as u32;
++        let b1 = self.read_u8()? as u32;
++        let b2 = self.read_u8()? as u32;
++        let b3 = self.read_u8()? as u32;
+         Ok(b3 << 24 | b2 << 16 | b1 << 8 | b0)
+     }
+ }
+@@ -134,7 +134,7 @@
+         if self.pos == self.num_valid {
+             // The buffer was depleted, replenish it first.
+             self.pos = 0;
+-            self.num_valid = try!(self.inner.read(&mut self.buf)) as u32;
++            self.num_valid = self.inner.read(&mut self.buf)? as u32;
+ 
+             if self.num_valid == 0 {
+                 return Err(io::Error::new(io::ErrorKind::UnexpectedEof,
+@@ -145,7 +145,7 @@
+         // At this point there is at least one more byte in the buffer, we
+         // checked that above. However, when using regular indexing, the
+         // compiler still inserts a bounds check here. It is safe to avoid it.
+-        let byte = unsafe { *self.buf.get_unchecked(self.pos as usize) };
++        let byte = self.buf[self.pos as usize];
+         self.pos += 1;
+         Ok(byte)
+     }
+@@ -154,14 +154,14 @@
+         if self.pos == self.num_valid {
+             // The buffer was depleted, try to replenish it first.
+             self.pos = 0;
+-            self.num_valid = try!(self.inner.read(&mut self.buf)) as u32;
++            self.num_valid = self.inner.read(&mut self.buf)? as u32;
+ 
+             if self.num_valid == 0 {
+                 return Ok(None);
+             }
+         }
+ 
+-        Ok(Some(try!(self.read_u8())))
++        Ok(Some(self.read_u8()?))
+     }
+ 
+     fn read_into(&mut self, buffer: &mut [u8]) -> io::Result<()> {
+@@ -178,7 +178,7 @@
+             if bytes_left > 0 {
+                 // Replenish the buffer if there is more to be read.
+                 self.pos = 0;
+-                self.num_valid = try!(self.inner.read(&mut self.buf)) as u32;
++                self.num_valid = self.inner.read(&mut self.buf)? as u32;
+                 if self.num_valid == 0 {
+                     return Err(io::Error::new(io::ErrorKind::UnexpectedEof,
+                                               "Expected more bytes."))
+@@ -199,7 +199,7 @@
+             if amount > 0 {
+                 // If there is more to skip, refill the buffer first.
+                 self.pos = 0;
+-                self.num_valid = try!(self.inner.read(&mut self.buf)) as u32;
++                self.num_valid = self.inner.read(&mut self.buf)? as u32;
+ 
+                 if self.num_valid == 0 {
+                     return Err(io::Error::new(io::ErrorKind::UnexpectedEof,
+@@ -448,7 +448,7 @@
+ 
+         // If no bits are left, we will need to read the next byte.
+         let result = if self.bits_left == 0 {
+-            let fresh_byte = try!(self.reader.read_u8());
++            let fresh_byte = self.reader.read_u8()?;
+ 
+             // What remains later are the 7 least significant bits.
+             self.data = fresh_byte << 1;
+@@ -495,7 +495,7 @@
+ 
+             // Continue reading bytes until we encounter a one.
+             loop {
+-                let fresh_byte = try!(self.reader.read_u8());
++                let fresh_byte = self.reader.read_u8()?;
+                 let zeros = fresh_byte.leading_zeros();
+                 n = n + zeros;
+                 if zeros < 8 {
+@@ -523,7 +523,7 @@
+             let msb = self.data;
+ 
+             // Read a single byte.
+-            self.data = try!(self.reader.read_u8());
++            self.data = self.reader.read_u8()?;
+ 
+             // From the next byte, we take the additional bits that we need.
+             // Those start at the most significant bit, so we need to shift so
+@@ -570,7 +570,7 @@
+         // Continue reading the next bits, because no matter how many bits were
+         // still left, there were less than 10.
+         let bits_to_read = bits - self.bits_left;
+-        let fresh_byte = try!(self.reader.read_u8()) as u32;
++        let fresh_byte = self.reader.read_u8()? as u32;
+         let lsb = if bits_to_read >= 8 {
+             fresh_byte << (bits_to_read - 8)
+         } else {
+@@ -587,7 +587,7 @@
+             combined
+         } else {
+             // We need to read one more byte to get the final bits.
+-            let fresher_byte = try!(self.reader.read_u8()) as u32;
++            let fresher_byte = self.reader.read_u8()? as u32;
+             let lsb = fresher_byte >> (16 - bits_to_read);
+ 
+             // Update the reader state. The wrapping shift is appropriate for
+@@ -611,12 +611,12 @@
+         // possible, but it avoids duplicating the complexity of `read_leq_u8`.
+ 
+         if bits <= 8 {
+-            let result = try!(self.read_leq_u8(bits));
++            let result = self.read_leq_u8(bits)?;
+             Ok(result as u16)
+         } else {
+             // First read the 8 most significant bits, then read what is left.
+-            let msb = try!(self.read_leq_u8(8)) as u16;
+-            let lsb = try!(self.read_leq_u8(bits - 8)) as u16;
++            let msb = self.read_leq_u8(8)? as u16;
++            let lsb = self.read_leq_u8(bits - 8)? as u16;
+             Ok((msb << (bits - 8)) | lsb)
+         }
+     }
+@@ -631,12 +631,12 @@
+         // possible, but it avoids duplicating the complexity of `read_leq_u8`.
+ 
+         if bits <= 16 {
+-            let result = try!(self.read_leq_u16(bits));
++            let result = self.read_leq_u16(bits)?;
+             Ok(result as u32)
+         } else {
+             // First read the 16 most significant bits, then read what is left.
+-            let msb = try!(self.read_leq_u16(16)) as u32;
+-            let lsb = try!(self.read_leq_u16(bits - 16)) as u32;
++            let msb = self.read_leq_u16(16)? as u32;
++            let lsb = self.read_leq_u16(bits - 16)? as u32;
+             Ok((msb << (bits - 16)) | lsb)
+         }
+     }
+diff -ruN a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs	2026-12-19 17:27:45.830291084 +0200
++++ b/src/lib.rs	2026-12-19 17:27:51.650804767 +0200
+@@ -188,7 +188,7 @@
+     // error message if a file starts like this.
+     const ID3_HEADER: u32 = 0x49_44_33_00;
+ 
+-    let header = try!(input.read_be_u32());
++    let header = input.read_be_u32()?;
+     if header != FLAC_HEADER {
+         if (header & 0xff_ff_ff_00) == ID3_HEADER {
+             fmt_err("stream starts with ID3 header rather than FLAC header")
+@@ -228,7 +228,7 @@
+         let mut opts_current = options;
+ 
+         // A flac stream first of all starts with a stream header.
+-        try!(read_stream_header(&mut buf_reader));
++        read_stream_header(&mut buf_reader)?;
+ 
+         // Start a new scope, because the input reader must be available again
+         // for the frame reader next.
+@@ -237,7 +237,7 @@
+             // dictates that the streaminfo block is the first block. The metadata
+             // block reader will yield at least one element, so the unwrap is safe.
+             let mut metadata_iter = MetadataBlockReader::new(&mut buf_reader);
+-            let streaminfo_block = try!(metadata_iter.next().unwrap());
++            let streaminfo_block = metadata_iter.next().unwrap()?;
+             let streaminfo = match streaminfo_block {
+                 MetadataBlock::StreamInfo(info) => info,
+                 _ => return fmt_err("streaminfo block missing"),
+@@ -247,7 +247,7 @@
+ 
+             // There might be more metadata blocks, read and store them.
+             for block_result in metadata_iter {
+-                match try!(block_result) {
++                match block_result? {
+                     MetadataBlock::VorbisComment(vc) => {
+                         // The Vorbis comment block need not be present, but
+                         // when it is, it must be unique.
+@@ -426,7 +426,7 @@
+     /// `FlacReader` from it. There is no need to wrap the file in a
+     /// `BufReader`, as the `FlacReader` employs buffering already.
+     pub fn open<P: AsRef<path::Path>>(filename: P) -> Result<FlacReader<fs::File>> {
+-        let file = try!(fs::File::open(filename));
++        let file = fs::File::open(filename)?;
+         FlacReader::new(file)
+     }
+ 
+@@ -438,7 +438,7 @@
+     pub fn open_ext<P: AsRef<path::Path>>(filename: P,
+                                           options: FlacReaderOptions)
+                                           -> Result<FlacReader<fs::File>> {
+-        let file = try!(fs::File::open(filename));
++        let file = fs::File::open(filename)?;
+         FlacReader::new_ext(file, options)
+     }
+ }
+diff -ruN a/src/metadata.rs b/src/metadata.rs
+--- a/src/metadata.rs	2026-12-19 17:27:45.830349783 +0200
++++ b/src/metadata.rs	2026-12-19 17:27:45.832098510 +0200
+@@ -193,10 +193,6 @@
+ 
+     #[inline]
+     fn next(&mut self) -> Option<&'a str> {
+-        // This import is actually required on Rust 1.13.
+-        #[allow(unused_imports)]
+-        use std::ascii::AsciiExt;
+-
+         while self.index < self.vorbis_comments.len() {
+             let (ref comment, sep_idx) = self.vorbis_comments[self.index];
+             self.index += 1;
+@@ -212,7 +208,7 @@
+ 
+ #[inline]
+ fn read_metadata_block_header<R: ReadBytes>(input: &mut R) -> Result<MetadataBlockHeader> {
+-    let byte = try!(input.read_u8());
++    let byte = input.read_u8()?;
+ 
+     // The first bit specifies whether this is the last block, the next 7 bits
+     // specify the type of the metadata block to follow.
+@@ -220,7 +216,7 @@
+     let block_type = byte & 0b0111_1111;
+ 
+     // The length field is 24 bits, or 3 bytes.
+-    let length = try!(input.read_be_u24());
++    let length = input.read_be_u24()?;
+ 
+     let header = MetadataBlockHeader {
+         is_last: is_last,
+@@ -243,7 +239,7 @@
+ #[inline]
+ pub fn read_metadata_block_with_header<R: ReadBytes>(input: &mut R)
+                                                      -> Result<MetadataBlock> {
+-  let header = try!(read_metadata_block_header(input));
++  let header = read_metadata_block_header(input)?;
+   read_metadata_block(input, header.block_type, header.length)
+ }
+ 
+@@ -266,18 +262,18 @@
+         0 => {
+             // The streaminfo block has a fixed size of 34 bytes.
+             if length == 34 {
+-                let streaminfo = try!(read_streaminfo_block(input));
++                let streaminfo = read_streaminfo_block(input)?;
+                 Ok(MetadataBlock::StreamInfo(streaminfo))
+             } else {
+                 fmt_err("invalid streaminfo metadata block length")
+             }
+         }
+         1 => {
+-            try!(read_padding_block(input, length));
++            read_padding_block(input, length)?;
+             Ok(MetadataBlock::Padding { length: length })
+         }
+         2 => {
+-            let (id, data) = try!(read_application_block(input, length));
++            let (id, data) = read_application_block(input, length)?;
+             Ok(MetadataBlock::Application {
+                 id: id,
+                 data: data,
+@@ -285,21 +281,21 @@
+         }
+         3 => {
+             // TODO: implement seektable reading. For now, pretend it is padding.
+-            try!(input.skip(length));
++            input.skip(length)?;
+             Ok(MetadataBlock::Padding { length: length })
+         }
+         4 => {
+-            let vorbis_comment = try!(read_vorbis_comment_block(input, length));
++            let vorbis_comment = read_vorbis_comment_block(input, length)?;
+             Ok(MetadataBlock::VorbisComment(vorbis_comment))
+         }
+         5 => {
+             // TODO: implement CUE sheet reading. For now, pretend it is padding.
+-            try!(input.skip(length));
++            input.skip(length)?;
+             Ok(MetadataBlock::Padding { length: length })
+         }
+         6 => {
+             // TODO: implement picture reading. For now, pretend it is padding.
+-            try!(input.skip(length));
++            input.skip(length)?;
+             Ok(MetadataBlock::Padding { length: length })
+         }
+         127 => {
+@@ -312,23 +308,23 @@
+             // one way of handling it, but maybe there should be some kind of
+             // 'strict' mode (configurable at compile time?) so that this can
+             // be an error if desired.
+-            try!(input.skip(length));
++            input.skip(length)?;
+             Ok(MetadataBlock::Reserved)
+         }
+     }
+ }
+ 
+ fn read_streaminfo_block<R: ReadBytes>(input: &mut R) -> Result<StreamInfo> {
+-    let min_block_size = try!(input.read_be_u16());
+-    let max_block_size = try!(input.read_be_u16());
++    let min_block_size = input.read_be_u16()?;
++    let max_block_size = input.read_be_u16()?;
+ 
+     // The frame size fields are 24 bits, or 3 bytes.
+-    let min_frame_size = try!(input.read_be_u24());
+-    let max_frame_size = try!(input.read_be_u24());
++    let min_frame_size = input.read_be_u24()?;
++    let max_frame_size = input.read_be_u24()?;
+ 
+     // Next up are 20 bits that determine the sample rate.
+-    let sample_rate_msb = try!(input.read_be_u16());
+-    let sample_rate_lsb = try!(input.read_u8());
++    let sample_rate_msb = input.read_be_u16()?;
++    let sample_rate_lsb = input.read_u8()?;
+ 
+     // Stitch together the value from the first 16 bits,
+     // and then the 4 most significant bits of the next byte.
+@@ -341,19 +337,19 @@
+     // The final bit is the most significant of bits per sample - 1. Bits per
+     // sample - 1 is 5 bits in total.
+     let bps_msb = n_channels_bps & 1;
+-    let bps_lsb_n_samples = try!(input.read_u8());
++    let bps_lsb_n_samples = input.read_u8()?;
+ 
+     // Stitch together these values, add 1 because # - 1 is stored.
+     let bits_per_sample = (bps_msb << 4 | (bps_lsb_n_samples >> 4)) + 1;
+ 
+     // Number of samples in 36 bits, we have 4 already, 32 to go.
+     let n_samples_msb = bps_lsb_n_samples & 0b0000_1111;
+-    let n_samples_lsb = try!(input.read_be_u32());
++    let n_samples_lsb = input.read_be_u32()?;
+     let n_samples = (n_samples_msb as u64) << 32 | n_samples_lsb as u64;
+ 
+     // Next are 128 bits (16 bytes) of MD5 signature.
+     let mut md5sum = [0u8; 16];
+-    try!(input.read_into(&mut md5sum));
++    input.read_into(&mut md5sum)?;
+ 
+     // Lower bounds can never be larger than upper bounds. Note that 0 indicates
+     // unknown for the frame size. Also, the block size must be at least 16.
+@@ -427,22 +423,18 @@
+     // The Vorbis comment block starts with a length-prefixed "vendor string".
+     // It cannot be larger than the block length - 8, because there are the
+     // 32-bit vendor string length, and comment count.
+-    let vendor_len = try!(input.read_le_u32());
++    let vendor_len = input.read_le_u32()?;
+     if vendor_len > length - 8 { return fmt_err("vendor string too long") }
+-    let mut vendor_bytes = Vec::with_capacity(vendor_len as usize);
+-
+-    // We can safely set the lenght of the vector here; the uninitialized memory
+-    // is not exposed. If `read_into` succeeds, it will have overwritten all
+-    // bytes. If not, an error is returned and the memory is never exposed.
+-    unsafe { vendor_bytes.set_len(vendor_len as usize); }
+-    try!(input.read_into(&mut vendor_bytes));
+-    let vendor = try!(String::from_utf8(vendor_bytes));
++    // Monogram: zero-filled instead of `set_len` on uninitialized memory.
++    let mut vendor_bytes = vec![0u8; vendor_len as usize];
++    input.read_into(&mut vendor_bytes)?;
++    let vendor = String::from_utf8(vendor_bytes)?;
+ 
+     // Next up is the number of comments. Because every comment is at least 4
+     // bytes to indicate its length, there cannot be more comments than the
+     // length of the block divided by 4. This is only an upper bound to ensure
+     // that we don't allocate a big vector, to protect against DoS attacks.
+-    let mut comments_len = try!(input.read_le_u32());
++    let mut comments_len = input.read_le_u32()?;
+     if comments_len >= length / 4 {
+         return fmt_err("too many entries for Vorbis comment block")
+     }
+@@ -453,7 +445,7 @@
+     // For every comment, there is a length-prefixed string of the form
+     // "NAME=value".
+     while bytes_left >= 4 && comments.len() < comments_len as usize {
+-        let comment_len = try!(input.read_le_u32());
++        let comment_len = input.read_le_u32()?;
+         bytes_left -= 4;
+ 
+         if comment_len > bytes_left {
+@@ -469,10 +461,8 @@
+             continue;
+         }
+ 
+-        // For the same reason as above, setting the length is safe here.
+-        let mut comment_bytes = Vec::with_capacity(comment_len as usize);
+-        unsafe { comment_bytes.set_len(comment_len as usize); }
+-        try!(input.read_into(&mut comment_bytes));
++        let mut comment_bytes = vec![0u8; comment_len as usize];
++        input.read_into(&mut comment_bytes)?;
+ 
+         bytes_left -= comment_len;
+ 
+@@ -489,7 +479,7 @@
+                 }
+             }
+ 
+-            let comment = try!(String::from_utf8(comment_bytes));
++            let comment = String::from_utf8(comment_bytes)?;
+             comments.push((comment, sep_index));
+         } else {
+             return fmt_err("Vorbis comment does not contain '='")
+@@ -518,7 +508,7 @@
+     // is not the case, and frankly, when you are going to skip over these
+     // bytes and do nothing with them whatsoever, why waste all those CPU
+     // cycles checking that the padding is valid?
+-    Ok(try!(input.skip(length)))
++    Ok(input.skip(length)?)
+ }
+ 
+ fn read_application_block<R: ReadBytes>(input: &mut R, length: u32) -> Result<(u32, Vec<u8>)> {
+@@ -534,16 +524,12 @@
+         return Err(Error::Unsupported(msg))
+     }
+ 
+-    let id = try!(input.read_be_u32());
++    let id = input.read_be_u32()?;
+ 
+     // Four bytes of the block have been used for the ID, the rest is payload.
+-    // Create a vector of uninitialized memory, and read the block into it. The
+-    // uninitialized memory is never exposed: read_into will either fill the
+-    // buffer completely, or return an err, in which case the memory is not
+-    // exposed.
+-    let mut data = Vec::with_capacity(length as usize - 4);
+-    unsafe { data.set_len(length as usize - 4); }
+-    try!(input.read_into(&mut data));
++    // Monogram: read into a zero-filled buffer (upstream used uninitialized memory).
++    let mut data = vec![0u8; length as usize - 4];
++    input.read_into(&mut data)?;
+ 
+     Ok((id, data))
+ }
+@@ -573,8 +559,8 @@
+ 
+     #[inline]
+     fn read_next(&mut self) -> MetadataBlockResult {
+-        let header = try!(read_metadata_block_header(&mut self.input));
+-        let block = try!(read_metadata_block(&mut self.input, header.block_type, header.length));
++        let header = read_metadata_block_header(&mut self.input)?;
++        let block = read_metadata_block(&mut self.input, header.block_type, header.length)?;
+         self.done = header.is_last;
+         Ok(block)
+     }
+diff -ruN a/src/subframe.rs b/src/subframe.rs
+--- a/src/subframe.rs	2026-12-19 17:27:45.830415714 +0200
++++ b/src/subframe.rs	2026-12-19 17:27:45.832128710 +0200
+@@ -28,12 +28,12 @@
+ 
+ fn read_subframe_header<R: ReadBytes>(input: &mut Bitstream<R>) -> Result<SubframeHeader> {
+     // The first bit must be a 0 padding bit.
+-    if try!(input.read_bit()) {
++    if input.read_bit()? {
+         return fmt_err("invalid subframe header");
+     }
+ 
+     // Next is a 6-bit subframe type.
+-    let sf_type = match try!(input.read_leq_u8(6)) {
++    let sf_type = match input.read_leq_u8(6)? {
+         0 => SubframeType::Constant,
+         1 => SubframeType::Verbatim,
+ 
+@@ -67,13 +67,13 @@
+     };
+ 
+     // Next bits indicates whether there are wasted bits per sample.
+-    let wastes_bits = try!(input.read_bit());
++    let wastes_bits = input.read_bit()?;
+ 
+     // If so, k - 1 zero bits follow, where k is the number of wasted bits.
+     let wasted_bits = if !wastes_bits {
+         0
+     } else {
+-        1 + try!(input.read_unary())
++        1 + input.read_unary()?
+     };
+ 
+     // The spec puts no bounds on the number of wasted bits per sample, but more
+@@ -193,7 +193,7 @@
+     // 24 bits per sample at most, so restricting ourselves to i32 is fine.
+     debug_assert!(32 >= bps);
+ 
+-    let header = try!(read_subframe_header(input));
++    let header = read_subframe_header(input)?;
+ 
+     if header.wasted_bits_per_sample >= bps {
+         return fmt_err("subframe has no non-wasted bits");
+@@ -204,10 +204,10 @@
+     let sf_bps = bps - header.wasted_bits_per_sample;
+ 
+     match header.sf_type {
+-        SubframeType::Constant => try!(decode_constant(input, sf_bps, buffer)),
+-        SubframeType::Verbatim => try!(decode_verbatim(input, sf_bps, buffer)),
+-        SubframeType::Fixed(ord) => try!(decode_fixed(input, sf_bps, ord as u32, buffer)),
+-        SubframeType::Lpc(ord) => try!(decode_lpc(input, sf_bps, ord as u32, buffer)),
++        SubframeType::Constant => decode_constant(input, sf_bps, buffer)?,
++        SubframeType::Verbatim => decode_verbatim(input, sf_bps, buffer)?,
++        SubframeType::Fixed(ord) => decode_fixed(input, sf_bps, ord as u32, buffer)?,
++        SubframeType::Lpc(ord) => decode_lpc(input, sf_bps, ord as u32, buffer)?,
+     }
+ 
+     // Finally, everything must be shifted by 'wasted bits per sample' to
+@@ -238,7 +238,7 @@
+                                  buffer: &mut [i32])
+                                  -> Result<()> {
+     // Residual starts with two bits of coding method.
+-    let partition_type = match try!(input.read_leq_u8(2)) {
++    let partition_type = match input.read_leq_u8(2)? {
+         0b00 => RicePartitionType::Rice,
+         0b01 => RicePartitionType::Rice2,
+         // 10 and 11 are reserved.
+@@ -246,7 +246,7 @@
+     };
+ 
+     // Next are 4 bits partition order.
+-    let order = try!(input.read_leq_u8(4));
++    let order = input.read_leq_u8(4)?;
+ 
+     // There are 2^order partitions. Note: the specification states a 4-bit
+     // partition order, so the order is at most 31, so there could be 2^31
+@@ -283,7 +283,7 @@
+             let mut len = n_samples_per_partition - n_warm_up;
+             for _ in 0..n_partitions {
+                 let slice = &mut buffer[start..start + len as usize];
+-                try!(decode_rice_partition(input, slice));
++                decode_rice_partition(input, slice)?;
+                 start = start + len as usize;
+                 len = n_samples_per_partition;
+             }
+@@ -293,7 +293,7 @@
+             let mut len = n_samples_per_partition - n_warm_up;
+             for _ in 0..n_partitions {
+                 let slice = &mut buffer[start..start + len as usize];
+-                try!(decode_rice2_partition(input, slice));
++                decode_rice2_partition(input, slice)?;
+                 start = start + len as usize;
+                 len = n_samples_per_partition;
+             }
+@@ -311,7 +311,7 @@
+                                        buffer: &mut [i32])
+                                        -> Result<()> {
+     // A Rice partition (not Rice2), starts with a 4-bit Rice parameter.
+-    let rice_param = try!(input.read_leq_u8(4)) as u32;
++    let rice_param = input.read_leq_u8(4)? as u32;
+ 
+     // All ones is an escape code that indicates unencoded binary.
+     if rice_param == 0b1111 {
+@@ -335,14 +335,14 @@
+ 
+     if rice_param <= 8 {
+         for sample in buffer.iter_mut() {
+-            let q = try!(input.read_unary());
+-            let r = try!(input.read_leq_u8(rice_param)) as u32;
++            let q = input.read_unary()?;
++            let r = input.read_leq_u8(rice_param)? as u32;
+             *sample = rice_to_signed((q << rice_param) | r);
+         }
+     } else {
+         for sample in buffer.iter_mut() {
+-            let q = try!(input.read_unary());
+-            let r = try!(input.read_gt_u8_leq_u16(rice_param));
++            let q = input.read_unary()?;
++            let r = input.read_gt_u8_leq_u16(rice_param)?;
+             *sample = rice_to_signed((q << rice_param) | r);
+         }
+     }
+@@ -359,7 +359,7 @@
+                                         buffer: &mut [i32])
+                                         -> Result<()> {
+     // A Rice2 partition, starts with a 5-bit Rice parameter.
+-    let rice_param = try!(input.read_leq_u8(5)) as u32;
++    let rice_param = input.read_leq_u8(5)? as u32;
+ 
+     // All ones is an escape code that indicates unencoded binary.
+     if rice_param == 0b11111 {
+@@ -368,11 +368,11 @@
+ 
+     for sample in buffer.iter_mut() {
+         // First part of the sample is the quotient, unary encoded.
+-        let q = try!(input.read_unary());
++        let q = input.read_unary()?;
+ 
+         // Next is the remainder, in rice_param bits. Because at this
+         // point rice_param is at most 30, we can safely read into a u32.
+-        let r = try!(input.read_leq_u32(rice_param));
++        let r = input.read_leq_u32(rice_param)?;
+         *sample = rice_to_signed((q << rice_param) | r);
+     }
+ 
+@@ -383,7 +383,7 @@
+                                  bps: u32,
+                                  buffer: &mut [i32])
+                                  -> Result<()> {
+-    let sample_u32 = try!(input.read_leq_u32(bps));
++    let sample_u32 = input.read_leq_u32(bps)?;
+     let sample = extend_sign_u32(sample_u32, bps);
+ 
+     for s in buffer {
+@@ -408,7 +408,7 @@
+ 
+     // A verbatim block stores samples without encoding whatsoever.
+     for s in buffer {
+-        *s = extend_sign_u32(try!(input.read_leq_u32(bps)), bps);
++        *s = extend_sign_u32(input.read_leq_u32(bps)?, bps);
+     }
+ 
+     Ok(())
+@@ -501,16 +501,16 @@
+     }
+ 
+     // There are order * bits per sample unencoded warm-up sample bits.
+-    try!(decode_verbatim(input, bps, &mut buffer[..order as usize]));
++    decode_verbatim(input, bps, &mut buffer[..order as usize])?;
+ 
+     // Next up is the residual. We decode into the buffer directly, the
+     // predictor contributions will be added in a second pass. The first
+     // `order` samples have been decoded already, so continue after that.
+-    try!(decode_residual(input,
++    (decode_residual(input,
+                          buffer.len() as u16,
+-                         &mut buffer[order as usize..]));
++                         &mut buffer[order as usize..]))?;
+ 
+-    try!(predict_fixed(order, buffer));
++    predict_fixed(order, buffer)?;
+ 
+     Ok(())
+ }
+@@ -664,10 +664,10 @@
+     }
+ 
+     // There are order * bits per sample unencoded warm-up sample bits.
+-    try!(decode_verbatim(input, bps, &mut buffer[..order as usize]));
++    decode_verbatim(input, bps, &mut buffer[..order as usize])?;
+ 
+     // Next are four bits quantised linear predictor coefficient precision - 1.
+-    let qlp_precision = try!(input.read_leq_u8(4)) as u32 + 1;
++    let qlp_precision = input.read_leq_u8(4)? as u32 + 1;
+ 
+     // The bit pattern 1111 is invalid.
+     if qlp_precision - 1 == 0b1111 {
+@@ -676,7 +676,7 @@
+ 
+     // Next are five bits quantized linear predictor coefficient shift,
+     // in signed two's complement. Read 5 bits and then extend the sign bit.
+-    let qlp_shift_unsig = try!(input.read_leq_u16(5));
++    let qlp_shift_unsig = input.read_leq_u16(5)?;
+     let qlp_shift = extend_sign_u16(qlp_shift_unsig, 5);
+ 
+     // The spec does allow the qlp shift to be negative, but in practice this
+@@ -696,16 +696,16 @@
+     let mut coefficients = [0; 32];
+     for coef in coefficients[..order as usize].iter_mut().rev() {
+         // We can safely read into a u16, qlp_precision is at most 15.
+-        let coef_unsig = try!(input.read_leq_u16(qlp_precision));
++        let coef_unsig = input.read_leq_u16(qlp_precision)?;
+         *coef = extend_sign_u16(coef_unsig, qlp_precision);
+     }
+ 
+     // Next up is the residual. We decode it into the buffer directly, the
+     // predictor contributions will be added in a second pass. The first
+     // `order` samples have been decoded already, so continue after that.
+-    try!(decode_residual(input,
++    (decode_residual(input,
+                          buffer.len() as u16,
+-                         &mut buffer[order as usize..]));
++                         &mut buffer[order as usize..]))?;
+ 
+     // In "subset"-compliant files, the LPC order is at most 12. For LPC
+     // prediction of such files we have a special fast path that takes advantage

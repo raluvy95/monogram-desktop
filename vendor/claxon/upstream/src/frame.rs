@@ -566,7 +566,11 @@ impl<'a> Iterator for StereoSamples<'a> {
             // sample is less than the block duration, and the buffer size is at
             // least twice the block duration. (There is an assertion for that
             // too when the iterator is constructed.)
-            let samples = (self.buffer[idx], self.buffer[idx + ch_offset]);
+            let samples = unsafe {
+                let left = *self.buffer.get_unchecked(idx);
+                let right = *self.buffer.get_unchecked(idx + ch_offset);
+                (left, right)
+            };
 
             self.current_sample += 1;
 

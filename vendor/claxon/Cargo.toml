@@ -11,6 +11,8 @@
 # will likely look very different (and much more reasonable)
 
 [package]
+edition = "2015"
+build = "build.rs"
 name = "claxon"
 version = "0.4.3"
 authors = ["Ruud van Asseldonk <dev@veniogames.com>"]
@@ -22,6 +24,13 @@ keywords = ["flac", "lossless", "audio", "codec"]
 categories = ["compression", "multimedia::encoding", "multimedia::audio"]
 license = "Apache-2.0"
 repository = "https://github.com/ruuda/claxon"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
+
+[lib]
+doctest = false
+
 [dev-dependencies.hound]
 version = "3.0"
 
