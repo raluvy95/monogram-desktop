@@ -3,8 +3,8 @@
 //! Receiving a message can start preparing its audio without a click, so a crafted file must be
 //! refused as early and as cheaply as possible, and what is accepted must be exactly what the
 //! decoders are meant to see. This module reads only the start of the file (never decodes) and
-//! accepts six containers: Ogg (Vorbis or Opus only), MP3, WAV (plain PCM or float), M4A (MP4
-//! audio) and WebM. Everything else is refused: other Ogg codecs and video, MPEG layers I and II,
+//! accepts seven containers: Ogg (Vorbis or Opus only), MP3, WAV (plain PCM or float), native FLAC,
+//! M4A (MP4 audio) and WebM. Everything else is refused: other Ogg codecs (including Ogg FLAC) and video, MPEG layers I and II,
 //! compressed WAV, free-format or absurdly sized headers, and a file whose extension names a
 //! different container than its bytes. The sandboxed helper repeats these checks on the bytes it
 //! actually receives and adds the ones that need decoding (duration, channels, no video track).
@@ -27,6 +27,7 @@ pub enum Container {
     Ogg,
     Mp3,
     Wav,
+    Flac,
     M4a,
     Webm,
 }
@@ -36,6 +37,7 @@ impl Container {
             Self::Ogg => "ogg",
             Self::Mp3 => "mp3",
             Self::Wav => "wav",
+            Self::Flac => "flac",
             Self::M4a => "m4a",
             Self::Webm => "webm",
         }
@@ -73,6 +75,7 @@ pub fn extension_container(name: &str) -> Option<Container> {
         "ogg" | "oga" | "opus" => Container::Ogg,
         "mp3" => Container::Mp3,
         "wav" | "wave" => Container::Wav,
+        "flac" => Container::Flac,
         "m4a" => Container::M4a,
         "webm" => Container::Webm,
         _ => return None,
@@ -120,6 +123,9 @@ pub fn sniff(head: &[u8], file_len: u64) -> Result<Container, Error> {
     } else if head.starts_with(b"RIFF") {
         wav(head, file_len)?;
         Ok(Container::Wav)
+    } else if head.starts_with(b"fLaC") {
+        flac(head, file_len)?;
+        Ok(Container::Flac)
     } else if head.get(4..8) == Some(b"ftyp") {
         m4a(head, file_len)?;
         Ok(Container::M4a)
@@ -256,6 +262,44 @@ fn wav(head: &[u8], file_len: u64) -> Result<(), Error> {
         at = at + 8 + size as usize + (size as usize & 1);
     }
     bad("too many chunks before the data")
+}
+
+// ---- FLAC ------------------------------------------------------------------------------------
+
+/// Native FLAC: `fLaC`, then a STREAMINFO block (34 bytes) that must come first, then metadata
+/// blocks whose sizes must fit the file (a block cannot ask for more than what remains).
+fn flac(head: &[u8], file_len: u64) -> Result<(), Error> {
+    let info = head.get(4..42).ok_or(Error::Malformed("short streaminfo"))?;
+    if info[0] & 0x7f != 0 || info[1..4] != [0, 0, 34] {
+        return bad("streaminfo is not first");
+    }
+    let (min_block, max_block) = (u32::from(u16::from_be_bytes([info[4], info[5]])), u32::from(u16::from_be_bytes([info[6], info[7]])));
+    let rate = u32::from(info[14]) << 12 | u32::from(info[15]) << 4 | u32::from(info[16]) >> 4;
+    let channels = u32::from(info[16] >> 1 & 7) + 1;
+    let bits = (u32::from(info[16] & 1) << 4 | u32::from(info[17] >> 4)) + 1;
+    let samples = u64::from(info[17] & 15) << 32 | u64::from(be32(info, 18).ok_or(Error::Malformed("short streaminfo"))?);
+    if min_block < 16 || min_block > max_block || !rate_ok(rate) || channels > MAX_CHANNELS || !(8..=32).contains(&bits) {
+        return bad("streaminfo values");
+    }
+    // Zero samples means "unknown"; a stated length must be one that is decoded at all.
+    if samples / u64::from(rate) * 1000 > MAX_DURATION_MS {
+        return bad("longer than the limit");
+    }
+    let (mut at, mut last) = (42usize, info[0] & 0x80 != 0);
+    for _ in 0..64 {
+        if last {
+            return Ok(());
+        }
+        let Some(header) = be32(head, at) else { return Ok(()) };
+        let (kind, size) = ((header >> 24 & 0x7f) as u8, u64::from(header & 0xff_ffff));
+        // 1 padding, 2 application, 3 seek table, 4 comments, 5 cue sheet, 6 picture.
+        if !(1..=6).contains(&kind) || at as u64 + 4 + size > file_len {
+            return bad("metadata block");
+        }
+        last = header >> 31 != 0;
+        at += 4 + size as usize;
+    }
+    Ok(())
 }
 
 // ---- MP4 / M4A -------------------------------------------------------------------------------
@@ -525,7 +569,7 @@ mod tests {
     fn empty_oversize_and_unknown_files_are_refused_first() {
         assert_eq!(check("a.mp3", &[], 0), Err(Error::Empty));
         assert_eq!(check("a.mp3", &mp3_frames(3), MAX_FILE_BYTES + 1), Err(Error::TooLarge));
-        for bytes in [&b"GIF89a......"[..], b"\x7fELF\x02\x01\x01\x00", b"MZ\x90\x00", b"%PDF-1.7", b"<html>", b"PK\x03\x04", b"fLaC\x00\x00\x00\x22", b"MThd\x00\x00\x00\x06"] {
+        for bytes in [&b"GIF89a......"[..], b"\x7fELF\x02\x01\x01\x00", b"MZ\x90\x00", b"%PDF-1.7", b"<html>", b"PK\x03\x04", b"MThd\x00\x00\x00\x06"] {
             assert_eq!(ok("a.ogg", bytes), Err(Error::Unsupported), "{bytes:?}");
         }
         assert_eq!(ok("a.mp3", &[0u8; 64]), Err(Error::Unsupported), "silence is not a container");
@@ -617,6 +661,49 @@ mod tests {
         assert!(ok("a.mp3", &bytes).is_err());
     }
 
+    fn flac_file(rate: u32, channels: u32, bits: u32, samples: u64, blocks: &[(u8, u32)]) -> Vec<u8> {
+        let mut out = b"fLaC".to_vec();
+        out.push(if blocks.is_empty() { 0x80 } else { 0 });
+        out.extend_from_slice(&[0, 0, 34, 0x10, 0, 0x10, 0, 0, 0, 0, 0, 0, 0]);
+        let packed = u64::from(rate) << 44 | u64::from(channels - 1) << 41 | u64::from(bits - 1) << 36 | samples;
+        out.extend_from_slice(&packed.to_be_bytes());
+        out.extend_from_slice(&[0; 16]);
+        for (i, (kind, size)) in blocks.iter().enumerate() {
+            let last = if i + 1 == blocks.len() { 0x80 } else { 0 };
+            out.extend_from_slice(&[kind | last, (size >> 16) as u8, (size >> 8) as u8, *size as u8]);
+            out.extend(std::iter::repeat(0).take(*size as usize));
+        }
+        out
+    }
+
+    #[test]
+    fn flac_must_start_with_streaminfo_and_sane_values_and_blocks_that_fit() {
+        assert_eq!(ok("a.flac", &flac_file(44_100, 2, 16, 441_000, &[])), Ok(Container::Flac));
+        assert_eq!(ok("a.flac", &flac_file(48_000, 1, 24, 0, &[(3, 18), (4, 40), (1, 100)])), Ok(Container::Flac));
+        assert_eq!(ok("a.ogg", &flac_file(44_100, 2, 16, 1, &[])), Err(Error::ExtensionMismatch));
+        for (label, bytes) in [
+            ("surround", flac_file(44_100, 6, 16, 1, &[])),
+            ("rate", flac_file(1_000_000, 2, 16, 1, &[])),
+            ("too long", flac_file(44_100, 2, 16, 44_100 * 3600, &[])),
+            ("unknown block", flac_file(44_100, 2, 16, 1, &[(100, 4)])),
+            ("second streaminfo", flac_file(44_100, 2, 16, 1, &[(0, 34)])),
+            ("block past the file", {
+                let mut b = flac_file(44_100, 2, 16, 1, &[(6, 4)]);
+                let at = b.len() - 8;
+                b[at + 1..at + 4].copy_from_slice(&[0xff, 0xff, 0xff]);
+                b
+            }),
+            ("not first", {
+                let mut b = flac_file(44_100, 2, 16, 1, &[]);
+                b[4] = 4;
+                b
+            }),
+            ("short", b"fLaC\x00\x00\x00\x22".to_vec()),
+        ] {
+            assert!(matches!(ok("a.flac", &bytes), Err(Error::Malformed(_))), "{label}");
+        }
+    }
+
     #[test]
     fn mp4_boxes_must_fit_the_file_and_the_brand_must_be_an_audio_one() {
         assert_eq!(ok("a.m4a", &mp4(b"M4A ", &[])), Ok(Container::M4a));
@@ -696,6 +783,7 @@ mod tests {
             ("a.mp3", mp3_frames(3)),
             ("a.m4a", mp4(b"M4A ", &[])),
             ("a.webm", webm_file(b"webm")),
+            ("a.flac", flac_file(44_100, 2, 16, 44_100, &[(3, 18), (4, 12)])),
         ];
         for (name, bytes) in &files {
             for cut in 0..=bytes.len() {
@@ -710,7 +798,7 @@ mod tests {
             }
         }
         // And arbitrary bytes behind each magic number.
-        for magic in [&b"OggS"[..], b"RIFF", b"\x00\x00\x00\x20ftyp", b"\x1a\x45\xdf\xa3", b"ID3", b"\xff\xfb"] {
+        for magic in [&b"OggS"[..], b"RIFF", b"\x00\x00\x00\x20ftyp", b"\x1a\x45\xdf\xa3", b"ID3", b"\xff\xfb", b"fLaC"] {
             for fill in [0x00u8, 0xff, 0x55, 0x80] {
                 let mut bytes = magic.to_vec();
                 bytes.resize(HEAD_BYTES + 100, fill);

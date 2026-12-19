@@ -25,7 +25,7 @@ GTK process.
 2. **Strict check** (`src/audio_check.rs`, pure Rust, no decoding). The first 64 KiB are read and
    the file is refused unless it is exactly one of the accepted shapes:
    - **Ogg:** every stream header is Opus (version 1, one or two channels, mapping family 0) or
-     Vorbis (version 0, one or two channels, 8 to 96 kHz, framing bit set). One stream only: FLAC,
+     Vorbis (version 0, one or two channels, 8 to 96 kHz, framing bit set). One stream only: Ogg FLAC,
      Speex, Theora and any second stream are refused, as is a page that is not a beginning of
      stream, a nonzero first granule position, or a bad page version.
    - **MP3:** Layer III only (Layer I and II, free-format, reserved versions and rates are
@@ -36,6 +36,11 @@ GTK process.
    - **WAV:** plain PCM or IEEE float only (ADPCM, MP3-in-WAV and the rest are refused), one or
      two channels, 8 to 96 kHz, 8/16/24/32 bit, block align and byte rate consistent with the
      rest, and no chunk larger than what remains of the file (the classic huge-allocation trick).
+   - **FLAC:** the native `fLaC` stream only. STREAMINFO must come first with sane values (one or
+     two channels, 8 to 96 kHz, 8 to 32 bit, a stated length within the 30-minute limit), and each
+     metadata block must be a known type that fits the file. Decoding uses the pure-Rust `claxon`
+     crate, vendored in `vendor/claxon` with every `unsafe` block replaced and
+     `#![forbid(unsafe_code)]` (see its `MONOGRAM-NOTICE.md`), inside the helper, so no C FLAC parser or decoder plugin is loaded.
    - **M4A:** the first box is a small `ftyp` with an audio brand; every box size must fit the
      file, 64-bit sizes must not overflow, and no box is smaller than its own header.
    - **WebM:** an EBML header of sane size and limits, `DocType` `webm` (NUL padding allowed;
@@ -115,10 +120,11 @@ and on the button instead of a player. Only one audio plays at a time.
 ## Tests
 
 - `cargo test audio_check`: every container, every refusal, and the exhaustive no-panic checks.
-- `cargo build --bins`, then `cargo test -- --ignored audio_preview_run`: all six containers
-  through the real sandbox, PCM format and seeking, video, FLAC and surround refused, crafted
+- `cargo build --bins`, then `cargo test -- --ignored audio_preview_run`: all seven containers
+  through the real sandbox, PCM format and seeking, video, Ogg FLAC and surround refused, a FLAC whose frames change the
+  channel count refused by the helper, crafted
   files, a 69-minute file with an honest header refused after decoding, cancellation, the filter
-  self-test, and a mutation run that corrupts every fixture 14 ways (84 variants) and requires a
+  self-test, and a mutation run that corrupts every fixture 14 ways (98 variants) and requires a
   result or a refusal each time.
 - `cargo test -- --ignored --test-threads=1 audio_player`: play, progress, pause, resume, seek,
   stop during start (silent `fakesink` in place of a sound card).
@@ -138,7 +144,7 @@ after about 15 seconds; see [SANDBOXED_HELPERS.md](SANDBOXED_HELPERS.md).
 
 Upstream also added `audio_ui.rs`, which plays audio through the media player (decoded in the app
 process, on request). The sandboxed preview in this document is asked first and takes every `audio/*`
-type and its own extensions. `audio_ui.rs` only receives what the preview does not claim: a FLAC or
-raw AAC file that arrives without an audio type. Such a file is therefore not strictly checked or
+type and its own extensions. `audio_ui.rs` only receives what the preview does not claim: raw AAC
+file that arrives without an audio type. Such a file is therefore not strictly checked or
 sandboxed. Removing that fallback would make "unsupported" the answer for them too.
 

@@ -12,7 +12,7 @@
 //!
 //! Output is always that one fixed format, so the player needs no negotiation and no decoder.
 //! The pipelines are explicit (no `decodebin`, no pipeline strings): Ogg is Vorbis or Opus only,
-//! MP3 is Layer III only, WAV is plain PCM or float, M4A and WebM carry exactly one audio stream.
+//! MP3 is Layer III only, WAV is plain PCM or float, FLAC is the native stream only, decoded by the vendored, unsafe-free `claxon`, M4A and WebM carry exactly one audio stream.
 //! The file is re-checked here with the same `audio_check` the main process used, then limits that
 //! need decoding are enforced: at most two channels, 8 to 96 kHz, 30 minutes, no video or second
 //! stream. Exit codes: 2 hardening failed, 3 bad arguments, 4 file refused by the strict check,
@@ -54,6 +54,7 @@ fn container_from_arg(arg: &str) -> Option<Container> {
         "ogg" => Container::Ogg,
         "mp3" => Container::Mp3,
         "wav" => Container::Wav,
+        "flac" => Container::Flac,
         "m4a" => Container::M4a,
         "webm" => Container::Webm,
         _ => return None,
@@ -150,6 +151,67 @@ fn build(container: Container) -> Result<Built, i32> {
     gst::Element::link_many(tail).map_err(|_| 5)?;
 
     match container {
+        Container::Flac => {
+            // Decoded by the vendored `claxon` (`#![forbid(unsafe_code)]`, no C code) and fed to the conversion chain as raw audio, so no
+            // C FLAC parser or decoder is ever loaded.
+            pipeline.remove(&source).map_err(|_| 5)?;
+            let reader = claxon::FlacReader::open(SOURCE).map_err(|_| 4)?;
+            let info = reader.streaminfo();
+            let (rate, channels, bits) = (info.sample_rate, info.channels, info.bits_per_sample);
+            if !(MIN_RATE..=MAX_RATE).contains(&rate) || !(1..=MAX_CHANNELS).contains(&channels) || !(8..=32).contains(&bits) {
+                return Err(4);
+            }
+            let caps = gst::Caps::builder("audio/x-raw")
+                .field("format", "S16LE")
+                .field("rate", rate as i32)
+                .field("channels", channels as i32)
+                .field("layout", "interleaved")
+                .build();
+            let feed = gst_app::AppSrc::builder().caps(&caps).format(gst::Format::Bytes).max_bytes(1 << 20).build();
+            let state = std::sync::Mutex::new((reader, Vec::new()));
+            feed.set_callbacks(
+                gst_app::AppSrcCallbacks::builder()
+                    .need_data(move |source, _| {
+                        let Ok(mut guard) = state.lock() else { return };
+                        let (reader, buffer) = &mut *guard;
+                        let mut blocks = reader.blocks();
+                        let block = blocks.read_next_or_eof(std::mem::take(buffer));
+                        match block {
+                            // A frame may claim another channel count than STREAMINFO: refuse it, or
+                            // the buffer would not match the caps promised to the converter.
+                            Ok(Some(block)) if block.channels() != channels => {
+                                source.post_error_message(gst::error_msg!(gst::CoreError::Failed, ["flac channels changed"]));
+                                let _ = source.end_of_stream();
+                            }
+                            Ok(Some(block)) => {
+                                let mut bytes = Vec::with_capacity(block.len() as usize * 2);
+                                // Interleave, scaling every sample width to 16 bits.
+                                for i in 0..block.duration() {
+                                    for channel in 0..block.channels() {
+                                        let sample = block.sample(channel, i);
+                                        let sample = if bits > 16 { sample >> (bits - 16) } else { sample << (16 - bits) };
+                                        bytes.extend_from_slice(&(sample.clamp(-32768, 32767) as i16).to_le_bytes());
+                                    }
+                                }
+                                *buffer = block.into_buffer();
+                                if source.push_buffer(gst::Buffer::from_slice(bytes)).is_err() {
+                                    let _ = source.end_of_stream();
+                                }
+                            }
+                            Ok(None) => {
+                                let _ = source.end_of_stream();
+                            }
+                            Err(_) => {
+                                source.post_error_message(gst::error_msg!(gst::CoreError::Failed, ["flac decode"]));
+                                let _ = source.end_of_stream();
+                            }
+                        }
+                    })
+                    .build(),
+            );
+            pipeline.add(&feed).map_err(|_| 5)?;
+            feed.link(&convert).map_err(|_| 5)?;
+        }
         Container::Wav | Container::Mp3 => {
             let chain: Vec<gst::Element> = if container == Container::Wav {
                 vec![make_codec("wavparse")?]

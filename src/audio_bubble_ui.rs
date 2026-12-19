@@ -507,6 +507,8 @@ mod tests {
             ("song.mp3", "audio/mpeg", true),
             ("sound.wav", "audio/x-wav", true),
             ("note.m4a", "audio/mp4", true),
+            ("album.flac", "audio/flac", true),
+            ("album.flac", "", true),
             ("recording.webm", "audio/webm", true),
             ("voice.oga", "", true),
             ("song.MP3", "application/octet-stream", true),
@@ -529,7 +531,7 @@ mod tests {
         // `attachment_ui.rs` asks the sandboxed preview first, so a file both would take stays with
         // it; only audio the preview does not claim (a type-less FLAC or AAC) reaches the media player.
         for (name, mime, preview, fallback) in [
-            ("a.flac", "", false, true),
+            ("a.flac", "", true, true),
             ("a.aac", "application/octet-stream", false, true),
             ("a.mp3", "audio/mpeg", true, true),
             ("a.flac", "audio/flac", true, true),
@@ -900,10 +902,9 @@ mod open_in_app_tests {
         assert!(!failure_opens_app("HTTPS download failed", false), "a download failure retries the download");
     }
     #[test]
-    fn flac_is_refused_by_the_preview_check_so_it_needs_the_open_in_app_way_out() {
-        let mut flac = b"fLaC".to_vec();
-        flac.extend_from_slice(&[0; 64]);
-        assert_eq!(crate::audio_check::check("song.flac", &flac, flac.len() as u64), Err(crate::audio_check::Error::Unsupported));
+    fn ogg_flac_is_refused_by_the_preview_check_so_it_needs_the_open_in_app_way_out() {
+        let bytes = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio/tone-flac.ogg")).unwrap();
+        assert_eq!(crate::audio_check::check("song.ogg", &bytes[..bytes.len().min(65536)], bytes.len() as u64), Err(crate::audio_check::Error::Unsupported));
         assert!(failure_opens_app(&crate::audio_check::Error::Unsupported.to_string(), true));
     }
 }

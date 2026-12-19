@@ -387,8 +387,9 @@ mod tests {
         let mp3 = say(Container::Mp3).expect("MP3 needs a decoder");
         assert!(mp3.contains("mpg123") && mp3.contains("FFmpeg"), "{mp3}");
         assert!(say(Container::M4a).is_some_and(|hint| hint.contains("faad") && hint.contains("FFmpeg")));
+        // FLAC is decoded in Rust inside the helper and needs no plugin at all.
         // Ogg, WAV and WebM need no FFmpeg or MP3 decoder.
-        for container in [Container::Ogg, Container::Wav, Container::Webm] {
+        for container in [Container::Ogg, Container::Wav, Container::Flac, Container::Webm] {
             assert_eq!(say(container), None, "{container:?}");
         }
         // The small decoder alone is enough for its own format, not for the other.
@@ -454,6 +455,7 @@ mod tests {
             // MP3 encoders add padding (here about 120 ms) and the decoder reports it faithfully.
             ("tone.mp3", Container::Mp3, 1060),
             ("tone.wav", Container::Wav, 300),
+            ("tone.flac", Container::Flac, 1000),
             ("tone.m4a", Container::M4a, 1000),
             ("tone-opus.webm", Container::Webm, 1000),
         ] {
@@ -515,8 +517,10 @@ mod tests {
         let tone = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio/tone-opus.ogg")).unwrap();
         let mp3 = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio/tone.mp3")).unwrap();
         let wav = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio/tone.wav")).unwrap();
+        let flac = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio/tone.flac")).unwrap();
         let mut cases: Vec<(&str, Vec<u8>)> = vec![
             ("empty.ogg", vec![]),
+            ("truncated.flac", flac[..flac.len() / 3].to_vec()),
             ("text.mp3", b"this is not audio at all".to_vec()),
             ("zeros.wav", vec![0u8; 10_000]),
             ("noise.ogg", (0..20_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 11) as u8).collect()),
@@ -535,6 +539,11 @@ mod tests {
         let mut layer2 = mp3.clone();
         layer2[1] = 0xfd;
         cases.push(("layer2.mp3", layer2));
+        // FLAC metadata intact, then garbage where the frames should be.
+        let frames = flac_frames_start(&flac);
+        let mut hollow_flac = flac[..frames].to_vec();
+        hollow_flac.extend(vec![0xa5u8; 4000]);
+        cases.push(("hollow.flac", hollow_flac));
         // A WAV whose data chunk claims more than the file holds.
         let mut greedy = wav.clone();
         greedy[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -544,6 +553,34 @@ mod tests {
             assert!(result.is_err(), "{name} must not be accepted, got {result:?}");
         }
         assert!(started.elapsed() < Duration::from_secs(60), "crafted files must fail fast");
+    }
+
+    /// Where the first FLAC frame starts: after `fLaC` and every metadata block.
+    fn flac_frames_start(flac: &[u8]) -> usize {
+        let mut at = 4;
+        loop {
+            let last = flac[at] & 0x80 != 0;
+            at += 4 + (usize::from(flac[at + 1]) << 16 | usize::from(flac[at + 2]) << 8 | usize::from(flac[at + 3]));
+            if last {
+                return at;
+            }
+        }
+    }
+
+    /// STREAMINFO says stereo while every frame header says mono (the fixture is mono). The strict
+    /// check cannot see frames, so the file reaches the helper, which must refuse it rather than
+    /// hand the converter buffers that do not match the caps it was promised.
+    #[test]
+    #[ignore = "requires the built helper, GStreamer plugins and real bubblewrap namespaces"]
+    fn a_flac_whose_frames_change_the_channel_count_is_refused_by_the_helper() {
+        let flac = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio/tone.flac")).unwrap();
+        // STREAMINFO byte 16 holds three bits of "channels - 1" (bits 3 to 1).
+        assert_eq!(flac[20] >> 1 & 7, 0, "the fixture is mono");
+        let mut stereo = flac.clone();
+        stereo[20] |= 1 << 1;
+        assert_eq!(audio_check::check("a.flac", &stereo, stereo.len() as u64), Ok(Container::Flac), "passes the strict check");
+        assert!(probe(&temp(&flac), "a.flac", NEVER).is_ok(), "the unmodified file decodes");
+        assert_eq!(probe(&temp(&stereo), "a.flac", NEVER), Err(Error::Failed), "refused by the helper");
     }
 
     /// Corrupt each real fixture in many deterministic ways and push every variant through the
@@ -561,7 +598,7 @@ mod tests {
             state ^= state << 17;
             state
         };
-        for (name, container_name) in [("tone-opus.ogg", "a.ogg"), ("tone-vorbis.oga", "a.oga"), ("tone.mp3", "a.mp3"), ("tone.wav", "a.wav"), ("tone.m4a", "a.m4a"), ("tone-opus.webm", "a.webm")] {
+        for (name, container_name) in [("tone-opus.ogg", "a.ogg"), ("tone-vorbis.oga", "a.oga"), ("tone.mp3", "a.mp3"), ("tone.wav", "a.wav"), ("tone.flac", "a.flac"), ("tone.m4a", "a.m4a"), ("tone-opus.webm", "a.webm")] {
             let original = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio").join(name)).unwrap();
             for round in 0..14u32 {
                 let mut bytes = original.clone();
@@ -607,7 +644,7 @@ mod tests {
             }
         }
         eprintln!("mutation run: {accepted} still decoded, {refused} refused, in {:?}", started.elapsed());
-        assert!(refused > 0 && accepted + refused == 6 * 14);
+        assert!(refused > 0 && accepted + refused == 7 * 14);
         assert!(started.elapsed() < Duration::from_secs(240));
     }
 
