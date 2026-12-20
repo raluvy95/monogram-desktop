@@ -1,5 +1,26 @@
 # Testing
 
+Run `tools/test-xmpp-archive.sh` to test archive recovery after reconnect.
+To run one case, pass its name, for example `tools/test-xmpp-archive.sh room-pq`.
+
+| Conversation | Plaintext | Classic OMEMO 2 | Legacy OMEMO | PQ OMEMO |
+|---|---|---|---|---|
+| Direct | `direct` | `omemo` | `legacy` | `pq` |
+| Members-only room | `room` | Unsupported | `room-legacy` | `room-pq` |
+
+Install Docker Compose, Python 3 and a [headless GTK display](#headless-display)
+(Weston or KWin). Every case except `direct` also needs `gnome-keyring-daemon`
+on `PATH` and D-Bus. Each gets a temporary keyring on a private session bus.
+
+The runner builds `xmpp-test-prosody:latest` if missing. Each scenario
+gets a fresh server on a random loopback port and trusts its temporary CA.
+In the direct test, a second client receives 123 messages while desktop is
+disconnected. The room server sends no history on join. Desktop must fetch
+the missed messages using XMPP Message Archive Management (MAM). The encrypted
+tests check that messages decrypt after reconnect and retain their unread
+counts on replay. The runner removes each container
+and network on exit.
+
 Measured before/after results and rejected experiments are recorded in
 [PERF.md](../PERF.md). The full Nix gate is `nix build .#checks.x86_64-linux.prototype`;
 the ordinary package build does not enable `doCheck`. This gate runs unit tests,

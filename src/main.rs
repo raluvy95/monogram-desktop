@@ -556,6 +556,9 @@ mod picker_actions_native;
 #[cfg(test)]
 #[path = "../tests/room_restore_native.rs"]
 mod room_restore_native;
+#[cfg(test)]
+#[path = "../tests/archive_prosody_native.rs"]
+mod archive_prosody_native;
 
 thread_local! {static OPEN_FILES:std::cell::RefCell<Vec<gtk::gio::File>>=const{std::cell::RefCell::new(Vec::new())};}
 

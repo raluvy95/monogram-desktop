@@ -1,0 +1,24 @@
+# A local Prosody for XMPP integration tests. Run tools/test-xmpp-archive.sh.
+# The port is published on 127.0.0.1 only: nothing outside this machine can reach it.
+services:
+  prosody:
+    build: ./prosody
+    image: xmpp-test-prosody:latest
+    pull_policy: never
+    entrypoint: ["/bin/sh", "/fixture/setup.sh"]
+    ports:
+      - "127.0.0.1::5222"
+    volumes:
+      - ./prosody/prosody.cfg.lua:/etc/prosody/prosody.cfg.lua:ro
+      - ./prosody/setup.sh:/fixture/setup.sh:ro
+    restart: "no"
+    environment:
+      # The container stops itself after this many seconds with no client connected.
+      IDLE_SECONDS: "3600"
+    healthcheck:
+      # Healthy once something listens on 5222 (0A is the LISTEN state, 1466 is 5222 in hex). It opens no
+      # connection, so the check itself never counts as use.
+      test: ["CMD-SHELL", "awk '$$4 == \"0A\" && $$2 ~ /:1466$$/ {found = 1} END {exit !found}' /proc/net/tcp /proc/net/tcp6"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
