@@ -469,6 +469,11 @@ lookup; repeated long-idle acceptance remains unverified. Genuine upload commit/
 latency is separate from key discovery; desktop uses its existing HTTP deadlines,
 while Android has readback confirmation polling.
 
+Desktop now reuses each trusted OMEMO2 session after idle even when another
+device needs a bundle lookup. Queued text sends show a dismissible notice after
+three seconds of encryption checks or encrypted submission. The notice clears
+when the batch finishes or the connection drops. Live long-idle testing is pending.
+
 ### Media refresh and sticker cache (2026-11-29)
 
 Both clients deduplicate verified sticker bytes by SHA-256 within the account's

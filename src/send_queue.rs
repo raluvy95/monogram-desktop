@@ -8,14 +8,28 @@ use crate::{
 use adw::prelude::*;
 use gtk::glib;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::BTreeMap,
     rc::Rc,
 };
 
 #[derive(Default)]
 pub struct Queue {
     loading: bool,
-    peers: HashSet<(u64, String)>,
+    peers: BTreeMap<(u64, String), Option<Rc<crate::slow_notice::SlowNotice>>>,
+    sending: BTreeMap<(String, String), Rc<crate::slow_notice::SlowNotice>>,
+}
+
+impl Queue {
+    pub(crate) fn finish_send(&mut self, peer: &str, wire_id: &str) {
+        self.sending.remove(&(peer.into(), wire_id.into()));
+    }
+
+    pub(crate) fn clear_notices(&mut self) {
+        self.sending.clear();
+        for notice in self.peers.values_mut() {
+            *notice = None;
+        }
+    }
 }
 
 impl crate::storage::Store {
@@ -326,8 +340,18 @@ impl Ui {
         let owner = state.account.clone();
         drop(state);
         let key = (generation, peer.clone());
-        if !self.send_queue.borrow_mut().peers.insert(key.clone()) {
-            return;
+        {
+            let mut queue = self.send_queue.borrow_mut();
+            if queue.peers.contains_key(&key) {
+                return;
+            }
+            // Share one timer across the encryption check and all sends in this batch.
+            let notice = (selected != Some(Mode::Plain) && messages.iter().any(|m| m.upload.is_none()))
+                .then(|| Rc::new(self.notice_if_slow(
+                    "Still sending… The server may be slow to respond.",
+                    crate::slow_notice::SLOW_AFTER,
+                )));
+            queue.peers.insert(key.clone(), notice);
         }
         let result: Option<Result<Mode, String>> = selected.map(Ok);
         let receive = if result.is_none() {
@@ -360,7 +384,7 @@ impl Ui {
                 },
             };
             let Some(ui) = weak.upgrade() else { return };
-            ui.send_queue.borrow_mut().peers.remove(&key);
+            let notice = ui.send_queue.borrow_mut().peers.remove(&key).flatten();
             if ui.generation.get() != generation || ui.state.borrow().account != owner {
                 return;
             }
@@ -412,6 +436,9 @@ impl Ui {
             for message in messages {
                 // Looked up before the stored row is read, so a message removed meanwhile is skipped.
                 let metadata = ui.link_metadata_for_send(&peer, &message, mode).await;
+                if ui.generation.get() != generation || !ui.online.get() {
+                    return;
+                }
                 // A user may remove a queued message while the key check is running.
                 let Some(mut current) =
                     ui.store
@@ -494,6 +521,8 @@ impl Ui {
                     quote,
                 }) {
                     ui.delivery(&peer, &wire_id, "failed");
+                } else if mode.encrypted() && let Some(notice) = &notice {
+                    ui.send_queue.borrow_mut().sending.insert((peer.clone(), wire_id), notice.clone());
                 }
             }
             ui.flush_send_queue();
@@ -952,6 +981,36 @@ mod tests {
         let chat = ui.state.borrow().current().clone();
         ui.store.save_chat_message(OWNER, &chat, Some(&message)).unwrap();
         (ui, message)
+    }
+
+    #[test]
+    #[ignore = "requires a private GTK display and D-Bus"]
+    fn slow_encrypted_send_notice_lasts_until_sent() {
+        let (ui, mut message) = room_with_failed_message("com.negzero.SlowSendFixture", "slow", true);
+        let mut commands = capture(&ui);
+        message.delivery = "queued".into();
+        assert!(ui.store_queued_row(OWNER, ROOM, message.clone()));
+        ui.prepare_queued_peer(ROOM.into(), vec![message]);
+        let reply = drain(&mut commands).into_iter().find_map(|command| match command {
+            Command::ChooseEncryption { reply, .. } => Some(reply),
+            _ => None,
+        }).unwrap();
+        let visible = || shows_text(ui.toast.upcast_ref(), "The server may be slow");
+        settle(250);
+        assert!(!visible());
+        settle(3100);
+        assert!(visible(), "slow encryption check should give feedback");
+        reply.send(Ok(Mode::Legacy)).unwrap();
+        settle(400);
+        let wire = drain(&mut commands).into_iter().find_map(|command| match command {
+            Command::Send { message, .. } => Some(message.wire_id),
+            _ => None,
+        }).unwrap();
+        assert!(visible());
+        ui.delivery(ROOM, &wire, "sent");
+        settle(500);
+        assert!(!visible());
+        ui.window.close();
     }
 
     /// The encryption check for a queued room message failed on one member's keys: the toast offers

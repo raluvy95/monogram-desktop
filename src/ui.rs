@@ -196,6 +196,7 @@ pub(crate) fn repeat_after_gap(gap: Duration, mut run: impl FnMut() -> glib::Con
 }
 
 impl Ui {
+    #[cfg(test)]
     pub fn new(app: &adw::Application, smoke: bool) -> Rc<Self> {
         Self::new_with_window(app, smoke, Self::new_window(app))
     }
@@ -2608,6 +2609,7 @@ impl Ui {
         }
         self.session.borrow_mut().take();
         self.login_secret.borrow_mut().take();
+        self.send_queue.borrow_mut().clear_notices();
         self.generation.set(self.generation.get() + 1);
         self.online.set(false);
         self.crypto.replace(Default::default());
@@ -2844,6 +2846,7 @@ impl Ui {
             } => {
                 self.connection_feedback(owner,online,error,&text);
                 if !online {
+                    self.send_queue.borrow_mut().clear_notices();
                     self.encryption_checks.borrow_mut().clear();
                     self.update_encryption_check();
                     self.encryption_revision
@@ -3628,6 +3631,7 @@ impl Ui {
         saved
     }
     pub fn delivery(self: &Rc<Self>, peer: &str, id: &str, status: &str) {
+        self.send_queue.borrow_mut().finish_send(peer, id);
         let owner = self.state.borrow().account.clone();
         match self.store.action_delivery(&owner, peer, id, status) {
             Ok(true) => {
