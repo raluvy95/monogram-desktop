@@ -122,14 +122,12 @@ impl Star {
         &self.button
     }
     /// Whether the star is (sliding) into view.
+    #[cfg(test)]
     pub fn shown(&self) -> bool {
         match &self.revealer {
             Some(revealer) => revealer.reveals_child(),
             None => self.button.is_visible(),
         }
-    }
-    pub fn state(&self) -> StarState {
-        self.state.get()
     }
     fn update(&self, change: impl FnOnce(&mut StarState)) {
         let mut state = self.state.get();

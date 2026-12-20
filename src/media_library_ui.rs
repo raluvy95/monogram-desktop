@@ -278,6 +278,7 @@ fn show_preview_error(picture: &gtk::Picture, reason: &str) {
 
 type LottieSource=Arc<dyn Fn()->Result<crate::downloads::VerifiedFile,&'static str>+Send+Sync>;
 
+#[cfg(test)]
 fn install_lottie(
     picture: &gtk::Picture,
     spinner: &gtk::Spinner,
@@ -1571,7 +1572,6 @@ pub(crate) struct PackLibraryPage {
     group_anchor: Option<gtk::ToggleButton>,
     external_selector: bool,
     model: gio::ListStore,
-    list: gtk::ListView,
     scroll: gtk::ScrolledWindow,
     favorite_preview: favorite_order::Preview,
     ui: std::rc::Weak<Ui>,
@@ -1728,7 +1728,6 @@ impl PackLibraryPage {
             group_anchor,
             external_selector,
             model,
-            list,
             scroll: scroll.clone(),
             favorite_preview,
             ui,
@@ -3842,8 +3841,8 @@ mod gif_native_tests {
             )
         };
         let (sx, sy) = center(source);
-        let held = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, ty) = center(target);
+        let held = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         if std::env::var_os("MONOGRAM_FAVORITE_CAPTURE").is_some() {
             let window = window.clone();
             let ready = held.clone();
@@ -3894,7 +3893,7 @@ mod gif_native_tests {
         });
         (worker, held)
     }
-    fn physical_key(window: &adw::ApplicationWindow, widget: &gtk::Widget, key: &str) {
+    fn physical_key(widget: &gtk::Widget, key: &str) {
         assert!(widget.grab_focus());
         let window_id = crate::native_input::command()
             .args([
@@ -4062,12 +4061,12 @@ mod gif_native_tests {
                 let mut keyboard = before.clone();
                 keyboard.swap(0, 1);
                 let controls = drag_controls(&page.root.clone().upcast());
-                physical_key(&ui.window, &controls[0], "alt+Right");
+                physical_key(&controls[0], "alt+Right");
                 wait(|| {
                     *page.favorite_keys.borrow() == keyboard && !ui.favorite_reorder_pending.get()
                 });
                 let controls = drag_controls(&page.root.clone().upcast());
-                physical_key(&ui.window, &controls[1], "alt+Left");
+                physical_key(&controls[1], "alt+Left");
                 wait(|| {
                     *page.favorite_keys.borrow() == before && !ui.favorite_reorder_pending.get()
                 });

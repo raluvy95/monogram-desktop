@@ -361,6 +361,7 @@ impl Library {
             snapshot.packs.insert(position.min(snapshot.packs.len()),pack);this.write(&snapshot)
         }).await
     }
+    #[cfg(test)]
     pub async fn apply_sync_order(&self,order:serde_json::Value)->Result<bool>{self.apply_sync_order_at(order,None).await}
     pub async fn apply_sync_order_at(&self, order: serde_json::Value,stamp:Option<u64>) -> Result<bool> {
         let this=self.clone();worker(move||{
@@ -2395,8 +2396,6 @@ impl PackImage {
 pub struct InlineFile {
     pub path: PathBuf,
     pub mime: String,
-    pub width: u32,
-    pub height: u32,
 }
 impl Library {
     pub async fn cache_inline(&self, asset: InlineAsset, job: Job) -> Result<InlineFile> {
@@ -2404,7 +2403,7 @@ impl Library {
         worker(move || {
             this.check(&job)?;
             asset.validate()?;
-            let (w, h) = if asset.mime.starts_with("image/") {
+            if asset.mime.starts_with("image/") {
                 let decoder = PackImage::open_bytes(
                     &glib::Bytes::from_owned(asset.bytes.as_ref().clone()),
                     &job.decoder_cancel,
@@ -2419,11 +2418,9 @@ impl Library {
                 {
                     return Err(Error("Inline emoji dimensions are too large."));
                 }
-                (decoder.width, decoder.height)
             } else {
                 validate_media(&asset.bytes, &asset.mime, 512, 512, Some(&job))?;
-                (512, 512)
-            };
+            }
             let root = this.owner.path.join("inline");
             private_dir(&root)?;
             let path = root.join(format!("{}{}", hash(&asset.bytes), extension(&asset.mime)?));
@@ -2451,8 +2448,6 @@ impl Library {
             Ok(InlineFile {
                 path,
                 mime: asset.mime,
-                width: w,
-                height: h,
             })
         })
         .await

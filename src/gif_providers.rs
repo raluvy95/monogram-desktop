@@ -70,9 +70,6 @@ impl Provider {
             Self::Gifbox => "gifbox-",
         }
     }
-    pub fn of_id(id: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|p| id.starts_with(p.id_prefix()))
-    }
     /// Highest page cursor we follow, so a hostile `next` can never loop forever.
     fn max_depth(self, trending: bool) -> u32 {
         match (self, trending) {

@@ -284,7 +284,6 @@ fn step(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write as _;
 
     #[test]
     #[ignore = "requires a native display, bubblewrap and glycin loaders"]

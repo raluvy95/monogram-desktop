@@ -152,19 +152,10 @@ pub struct Snapshot {
     pub favorites: Vec<GifItem>,
     pub recents: Vec<GifItem>,
 }
-#[derive(Clone, Debug, Default)]
-pub struct Progress {
-    pub stage: String,
-    pub bytes: u64,
-    pub total: Option<u64>,
-    pub active: bool,
-    pub error: Option<String>,
-}
 #[derive(Clone)]
 pub struct Request {
     cancelled: Arc<AtomicBool>,
     changed: Arc<tokio::sync::watch::Sender<bool>>,
-    progress: Arc<Mutex<Progress>>,
     decoder: gio::Cancellable,
 }
 impl Default for Request {
@@ -178,11 +169,6 @@ impl Request {
         Self {
             cancelled: Arc::new(AtomicBool::new(false)),
             changed: Arc::new(changed),
-            progress: Arc::new(Mutex::new(Progress {
-                stage: "Preparing GIF".into(),
-                active: true,
-                ..Default::default()
-            })),
             decoder: gio::Cancellable::new(),
         }
     }
@@ -190,23 +176,6 @@ impl Request {
         self.cancelled.store(true, Ordering::Release);
         self.decoder.cancel();
         self.changed.send_replace(true);
-    }
-    fn update(&self, stage: &str, bytes: u64, total: Option<u64>) {
-        *self.progress.lock().unwrap() = Progress {
-            stage: stage.into(),
-            bytes,
-            total,
-            active: true,
-            error: None,
-        };
-    }
-    fn finish<T>(&self, result: &Result<T>) {
-        let mut p = self.progress.lock().unwrap();
-        p.active = false;
-        p.error = result.as_ref().err().map(ToString::to_string);
-        if result.is_ok() {
-            p.stage = "Complete".into();
-        }
     }
 }
 struct Owner {
@@ -416,20 +385,6 @@ impl Library {
             .filter(|provider| configured.contains(provider))
             .or_else(|| configured.first().copied()))
     }
-    pub async fn set_active_provider(&self, provider: Provider) -> Result<()> {
-        let owner = self.owner.clone();
-        worker(move || {
-            let _gate = owner.gate.lock().unwrap();
-            let db = open_db(&owner)?;
-            meta_set(&db, "provider", provider.service())?;
-            db.execute("DELETE FROM pages", [])
-                .map_err(|_| Error::Storage)?;
-            Ok(())
-        })
-        .await?;
-        self.owner.bump();
-        Ok(())
-    }
     pub async fn save_key(&self, provider: Provider, value: Zeroizing<String>) -> Result<()> {
         let key = Zeroizing::new(value.trim().to_owned());
         if !key.is_empty() && !providers::valid_key(&key) {
@@ -496,10 +451,8 @@ impl Library {
         &self,
         request: Request,
         search: bool,
-        stage: &str,
         work: impl FnOnce(Context) -> F + Send + 'static,
     ) -> Result<T> {
-        request.update(stage, 0, None);
         let context = Context {
             owner: self.owner.clone(),
             request: request.clone(),
@@ -509,12 +462,11 @@ impl Library {
         let task=executor().spawn(async move{context.check()?;tokio::select!{biased;_=cancel.cancellation()=>{cancel.request.cancel();Err(Error::Cancelled)},result=work(context)=>result}});
         let mut guard = Abort {
             abort: task.abort_handle(),
-            request: request.clone(),
+            request,
             finished: false,
         };
         let result = task.await.unwrap_or(Err(Error::Unavailable));
         guard.finished = true;
-        request.finish(&result);
         result
     }
     pub async fn snapshot(&self) -> Result<Snapshot> {
@@ -532,7 +484,7 @@ impl Library {
         cursor: Option<String>,
         request: Request,
     ) -> Result<Page> {
-        self.operation(request, true, "Searching GIFs", move |context| async move {
+        self.operation(request, true, move |context| async move {
             search(context, query, cursor).await
         })
         .await
@@ -541,7 +493,6 @@ impl Library {
         self.operation(
             request,
             false,
-            "Loading GIF preview",
             move |context| async move { preview(context, item).await },
         )
         .await
@@ -550,7 +501,6 @@ impl Library {
         self.operation(
             request,
             false,
-            "Downloading GIF",
             move |context| async move { asset(context, item.original, false).await },
         )
         .await
@@ -573,7 +523,7 @@ impl Library {
         remove_recent: bool,
         request: Request,
     ) -> Result<GifItem> {
-        self.operation(request, false, "Saving GIF", move |context| async move {
+        self.operation(request, false, move |context| async move {
             change_library(context, item, favorite, remove_recent).await
         })
         .await
@@ -629,7 +579,7 @@ impl Library {
         title: String,
         request: Request,
     ) -> Result<GifItem> {
-        self.operation(request, false, "Importing GIF", move |context| async move {
+        self.operation(request, false, move |context| async move {
             import_local(context, path, title).await
         })
         .await
@@ -649,6 +599,7 @@ fn check_owner(owner: &Owner) -> Result<()> {
         .then_some(())
         .ok_or(Error::InvalidAccount)
 }
+#[cfg(test)]
 pub fn valid_key(value: &str) -> bool {
     providers::valid_key(value)
 }
@@ -993,11 +944,6 @@ async fn search(context: Context, query: String, cursor: Option<String>) -> Resu
                 return Err(Error::TooLarge);
             }
             bytes.extend_from_slice(&chunk);
-            context.request.update(
-                "Searching GIFs",
-                bytes.len() as u64,
-                response.content_length(),
-            );
         }
         providers::parse_page(provider, &bytes, trending).ok_or(Error::Unavailable)
     };
@@ -1112,7 +1058,6 @@ fn gif_structure(path: &Path, context: &Context) -> Result<(u32, u32)> {
         .map_err(|_| Error::InvalidAsset)?;
     let (width, height) = gif_dimensions(&header)?;
     let mut count = 13u64;
-    let mut last = std::time::Instant::now();
     fn skip(file: &mut impl Read, length: usize, count: &mut u64) -> Result<()> {
         let mut bytes = [0; 768];
         file.read_exact(&mut bytes[..length])
@@ -1124,7 +1069,6 @@ fn gif_structure(path: &Path, context: &Context) -> Result<(u32, u32)> {
         file: &mut impl Read,
         context: &Context,
         count: &mut u64,
-        last: &mut std::time::Instant,
     ) -> Result<()> {
         loop {
             context.check()?;
@@ -1136,10 +1080,6 @@ fn gif_structure(path: &Path, context: &Context) -> Result<(u32, u32)> {
                 return Ok(());
             }
             skip(file, length[0] as usize, count)?;
-            if last.elapsed() > Duration::from_millis(80) {
-                context.request.update("Checking GIF", *count, None);
-                *last = std::time::Instant::now();
-            }
         }
     }
     if header[10] & 0x80 != 0 {
@@ -1158,7 +1098,7 @@ fn gif_structure(path: &Path, context: &Context) -> Result<(u32, u32)> {
         match tag[0] {
             0x21 => {
                 skip(&mut file, 1, &mut count)?;
-                blocks(&mut file, context, &mut count, &mut last)?;
+                blocks(&mut file, context, &mut count)?;
             }
             0x2c => {
                 let mut image = [0; 9];
@@ -1193,7 +1133,7 @@ fn gif_structure(path: &Path, context: &Context) -> Result<(u32, u32)> {
                 if !(2..=8).contains(&code[0]) {
                     return Err(Error::InvalidAsset);
                 }
-                blocks(&mut file, context, &mut count, &mut last)?;
+                blocks(&mut file, context, &mut count)?;
                 frames += 1;
             }
             0x3b => {
@@ -1257,7 +1197,6 @@ fn digest_file(context: &Context, path: &Path, limit: u64) -> Result<String> {
     let mut hasher = Hasher::new(MessageDigest::sha256()).map_err(|_| Error::Storage)?;
     let mut buffer = [0; 65536];
     let mut total = 0;
-    let mut last = std::time::Instant::now();
     loop {
         context.check()?;
         let n = file.read(&mut buffer).map_err(|_| Error::Storage)?;
@@ -1269,10 +1208,6 @@ fn digest_file(context: &Context, path: &Path, limit: u64) -> Result<String> {
             return Err(Error::TooLarge);
         }
         hasher.update(&buffer[..n]).map_err(|_| Error::Storage)?;
-        if last.elapsed() > Duration::from_millis(80) {
-            context.request.update("Checking GIF", total, Some(size));
-            last = std::time::Instant::now();
-        }
     }
     if total != size {
         return Err(Error::InvalidAsset);
@@ -1288,7 +1223,6 @@ fn finish_file(
     preview: bool,
     decode: bool,
 ) -> Result<GifAsset> {
-    context.request.update("Preparing GIF", size, Some(size));
     let (width, height) = inspect(&part.0, context, decode)?;
     let dir = if preview {
         &context.owner.cache
@@ -1460,7 +1394,6 @@ async fn download(
             let mut hasher = Hasher::new(MessageDigest::sha256()).map_err(|_| Error::Storage)?;
             let mut count = 0;
             let mut complete = false;
-            let mut last = std::time::Instant::now();
             while let Some(chunk) = receive.blocking_recv() {
                 writing.check()?;
                 match chunk {
@@ -1471,18 +1404,6 @@ async fn download(
                         }
                         file.write_all(&bytes).map_err(|_| Error::Storage)?;
                         hasher.update(&bytes).map_err(|_| Error::Storage)?;
-                        if last.elapsed() > Duration::from_millis(80) {
-                            writing.request.update(
-                                if preview {
-                                    "Loading GIF preview"
-                                } else {
-                                    "Downloading GIF"
-                                },
-                                count,
-                                expected,
-                            );
-                            last = std::time::Instant::now();
-                        }
                     }
                     Chunk::Complete => {
                         complete = true;
@@ -1602,7 +1523,6 @@ fn copy_into(
     let mut sha = Hasher::new(MessageDigest::sha256()).map_err(|_| Error::Storage)?;
     let mut buffer = [0; 65536];
     let mut count = 0;
-    let mut last = std::time::Instant::now();
     loop {
         context.check()?;
         let n = input.read(&mut buffer).map_err(|_| Error::Storage)?;
@@ -1615,10 +1535,6 @@ fn copy_into(
         }
         output.write_all(&buffer[..n]).map_err(|_| Error::Storage)?;
         sha.update(&buffer[..n]).map_err(|_| Error::Storage)?;
-        if last.elapsed() > Duration::from_millis(80) {
-            context.request.update("Saving GIF", count, Some(size));
-            last = std::time::Instant::now();
-        }
     }
     drop(output);
     if count != size {

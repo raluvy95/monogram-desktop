@@ -199,7 +199,6 @@ struct SharedQuickRow {
     title: String,
     heading: RefCell<glib::WeakRef<gtk::Label>>,
     heading_opacity: Cell<f64>,
-    emojis: Vec<String>,
     row: gtk::Box,
     buttons: Vec<(String, gtk::Button)>,
     height: i32,
@@ -231,7 +230,6 @@ struct EmojiSurface {
     emoji_label: gtk::Label,
     emoji_scroll: gtk::ScrolledWindow,
     model: gio::ListStore,
-    list: gtk::ListView,
     columns: usize,
     anchors: RefCell<std::collections::BTreeMap<i32, u32>>,
     favorite_keys: RefCell<Vec<String>>,
@@ -244,36 +242,17 @@ struct EmojiSurface {
 }
 
 impl EmojiSurface {
-    fn new(
-        ui: &Rc<Ui>,
-        columns: u32,
-        height: Option<i32>,
-        activate: impl Fn(&Rc<Ui>, &str) + 'static,
-    ) -> Rc<Self> {
-        Self::build(ui, columns, height, false, activate)
-    }
-
-    /// Like `new`, but the catalog list is only built by `ensure_built` (first expansion).
-    fn new_lazy(
-        ui: &Rc<Ui>,
-        columns: u32,
-        height: Option<i32>,
-        activate: impl Fn(&Rc<Ui>, &str) + 'static,
-    ) -> Rc<Self> {
-        Self::build(ui, columns, height, true, activate)
-    }
-
     fn ensure_built(self: &Rc<Self>) {
         if self.lazy.replace(false) {
             self.refresh();
         }
     }
 
-    fn build(
+    /// Build the catalog list only on first expansion via `ensure_built`.
+    fn new_lazy(
         ui: &Rc<Ui>,
         columns: u32,
         height: Option<i32>,
-        lazy: bool,
         activate: impl Fn(&Rc<Ui>, &str) + 'static,
     ) -> Rc<Self> {
         let surface = Rc::new_cyclic(|surface: &Weak<EmojiSurface>| {
@@ -337,7 +316,7 @@ impl EmojiSurface {
             let favorite_preview = favorite_order::Preview::new(&scrolling);
             root.append(&favorite_preview);
             Self {
-                lazy: Cell::new(lazy),
+                lazy: Cell::new(true),
                 stale: Cell::new(false),
                 batched: height.is_none(),
                 refresh_revision: Cell::new(0),
@@ -354,7 +333,6 @@ impl EmojiSurface {
                 emoji_label,
                 emoji_scroll: scrolling,
                 model,
-                list,
                 columns: columns as usize,
                 anchors: RefCell::new(Default::default()),
                 favorite_keys: RefCell::new(Vec::new()),
@@ -387,9 +365,6 @@ impl EmojiSurface {
             }
         });
         surface.populate_categories();
-        if !lazy {
-            surface.refresh();
-        }
         let weak = Rc::downgrade(&surface);
         surface.root.connect_map(move |_| {
             if let Some(surface) = weak.upgrade() {
@@ -1078,7 +1053,7 @@ fn build_rows(
     let searching = !query.trim().is_empty();
     let mut rows: Vec<EmojiRow> = Vec::new();
     let mut anchors = std::collections::BTreeMap::new();
-    let mut push_section = |rows: &mut Vec<EmojiRow>,
+    let push_section = |rows: &mut Vec<EmojiRow>,
                             anchors: &mut std::collections::BTreeMap<i32, u32>,
                             id: i32,
                             title: &str,
@@ -1641,7 +1616,6 @@ impl Ui {
             title: title.to_owned(),
             heading: RefCell::new(glib::WeakRef::new()),
             heading_opacity: Cell::new(0.),
-            emojis,
             row: choices.clone(),
             buttons,
             height: 40,
