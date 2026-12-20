@@ -1339,6 +1339,7 @@ pub fn transfer_progress_ring(
 }
 
 /// Standard model-backed menu, matching Nautilus's PopoverMenu/GMenu pattern.
+#[cfg(test)]
 pub(crate) fn context_menu(items:&[(String,String)], activate:impl Fn(&str)+'static)->gtk::PopoverMenu {
     context_menu_with(items,&[],activate)
 }
@@ -1426,6 +1427,25 @@ pub(crate) fn attach_popover(popup:&gtk::PopoverMenu, parent:&gtk::Widget) {
 pub(crate) fn style_context_button(button:&gtk::Button) {
     button.add_css_class("flat");button.add_css_class("context-menu-row");
     if let Some(label)=button.child().and_downcast::<gtk::Label>() {label.set_xalign(0.);}
+}
+
+#[cfg(test)]
+mod stylesheet_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn stylesheet_parses_without_warnings() {
+        gtk::init().unwrap();
+        let provider = gtk::CssProvider::new();
+        let errors = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let captured = errors.clone();
+        provider.connect_parsing_error(move |_, _, error| {
+            captured.borrow_mut().push(error.to_string());
+        });
+        provider.load_from_path(asset("style.css"));
+        assert!(errors.borrow().is_empty(), "{:?}", errors.borrow());
+    }
 }
 
 #[cfg(test)]
