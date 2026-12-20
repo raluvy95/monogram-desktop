@@ -134,7 +134,7 @@ impl Handle {
         events: mpsc::Sender<Envelope>,
     ) -> Self {
         let (tx, requests) = channel::unbounded_channel();
-        let (incoming, frames) = channel::channel(32);
+        let (incoming, frames) = channel::channel(crate::crypto::INCOMING_CAPACITY);
         let (previews, preview) = channel::channel(150);
         let (stop, stopped) = oneshot::channel();
         let (account, notifications) = (owner.clone(), events.clone());
@@ -944,6 +944,9 @@ impl Worker {
                 .and_then(|header| bundle::positive(header.attr("sid")).ok())
                 == self.local.as_ref().map(|local| local.id)
         {
+            if frame.archive.is_some() {
+                self.archived_duplicate(&frame, room.as_ref(), true);
+            }
             return Ok(());
         }
         let (_, outer, _) = metadata(&self.owner, &frame, room.as_ref())
@@ -1379,9 +1382,36 @@ impl Worker {
             }
         }
     }
+    // Duplicate ciphertext produces no decrypted event. Only acknowledge it
+    // when the original is already durable in this conversation.
+    fn archived_duplicate(&self, frame: &Frame, room: Option<&RoomContext>, own_echo: bool) {
+        let Some((peer, outer, _)) = metadata(&self.owner, frame, room) else { return };
+        let Ok(Some(history)) = self.history() else { return };
+        let id = if own_echo {
+            history.own_wire_id(&self.owner, &peer, &outer.wire_id).ok().flatten()
+        } else {
+            let route = match room {
+                Some(r) => Some((r.sender.author.clone(), r.sender.room.clone())),
+                None => payload::routing(&frame.xml).ok(),
+            };
+            route.and_then(|(sender, destination)| wire::digest(&frame.xml, &sender, &destination).ok())
+                .and_then(|digest| history.known(&self.owner, &peer, outer.own, &[format!("pq:{digest}")]))
+        };
+        if let Some(id) = id {
+            self.emit(BackendEvent::CryptoAliases {
+                peer, own: outer.own, id,
+                aliases: outer.aliases.into_iter().filter(|a| a.starts_with("archive:") || a.starts_with("room-archive:")).collect(),
+                markable_id: String::new(), legacy_sticker: false, legacy_reply: None,
+            });
+        }
+    }
+
     async fn receive(&mut self, frame: Frame, room: Option<RoomContext>) {
         if let Err(error) = self.incoming(frame.clone(), room.clone()).await {
             if matches!(error, Error::Invalid("PQ duplicate message")) {
+                if frame.archive.is_some() {
+                    self.archived_duplicate(&frame, room.as_ref(), false);
+                }
                 return;
             }
             if let Some(event) = unavailable(&self.owner, &frame, room.as_ref(), &describe(&error))

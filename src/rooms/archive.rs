@@ -4,6 +4,7 @@ use crate::{model::new_id, protocol::BackendEvent};
 use std::time::Instant;
 
 pub const NS: &str = "urn:xmpp:mam:2";
+pub const PAGE_SIZE: usize = 50;
 const RSM: &str = "http://jabber.org/protocol/rsm";
 const FORM: &str = "jabber:x:data";
 const FORWARDED: &str = "urn:xmpp:forward:0";
@@ -24,7 +25,7 @@ pub struct ResultStanza<'a> {
 
 impl Page {
     pub fn query(peer: String, room: bool, before: String) -> (String, Element, Self) {
-        Self::range(peer, room, before, None, 50)
+        Self::range(peer, room, before, None, PAGE_SIZE)
     }
     pub fn range(
         peer: String,
@@ -55,7 +56,7 @@ impl Page {
             }
         }
         let mut set = el("set", RSM);
-        set.append_child(value("max", RSM, &max.clamp(1, 50).to_string()));
+        set.append_child(value("max", RSM, &max.clamp(1, PAGE_SIZE).to_string()));
         set.append_child(value("before", RSM, &before));
         let mut query = attr(el("query", NS), "queryid", &id);
         query.append_child(form);
@@ -117,10 +118,10 @@ impl Page {
             .filter(|first| first.children().next().is_none())
             .map(Element::text)
             .unwrap_or_default();
-        let complete = fin.is_some_and(|f| matches!(f.attr("complete"), Some("true" | "1")))
-            || before.is_empty();
+        let complete = fin.is_some_and(|f| matches!(f.attr("complete"), Some("true" | "1")));
         let error = stanza.attr("type") != Some("result")
             || fin.is_none()
+            || (before.is_empty() && !complete)
             || (!before.is_empty()
                 && (!valid_uid(&before) || (before == self.before && !complete)));
         BackendEvent::History {
@@ -155,6 +156,13 @@ mod tests {
 
     const ROOM: &str = "room@conference.example.invalid";
     const OTHER: &str = "trusted@conference.example.invalid";
+
+    #[test]
+    fn missing_cursor_does_not_close_an_incomplete_archive() {
+        let (_, _, page) = Page::query(ROOM.into(), true, String::new());
+        let iq = "<iq xmlns='jabber:client' type='result'><fin xmlns='urn:xmpp:mam:2' complete='false'/></iq>".parse().unwrap();
+        assert!(matches!(page.finish(&iq), BackendEvent::History { error: true, complete: false, .. }));
+    }
 
     fn wrapper(inner_from: &str) -> Element {
         let from = if inner_from.is_empty() { String::new() } else { format!(" from='{inner_from}'") };

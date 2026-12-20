@@ -10,6 +10,8 @@ use adw::prelude::*;
 pub(crate) mod favorite_order;
 #[path = "selection_ui.rs"]
 mod selection_ui;
+#[path = "archive_sync.rs"]
+mod archive_sync;
 use gtk::{gdk, gio, glib};
 use std::{
     cell::{Cell, RefCell},
@@ -155,6 +157,7 @@ pub struct Ui {
     pub typing_input: RefCell<Option<(String, Instant, bool)>>,
     pub history_pages: RefCell<HashMap<String, (String, bool)>>,
     pub history_pending: RefCell<HashSet<String>>,
+    archive_sync: RefCell<archive_sync::ArchiveSync>,
     search_result_keys: RefCell<HashSet<String>>,
     search_history_failed: RefCell<HashSet<String>>,
     /// Latest occupant list per joined room, and the open participants panel, if any.
@@ -509,6 +512,7 @@ impl Ui {
             typing_input: RefCell::new(None),
             history_pages: RefCell::new(HashMap::new()),
             history_pending: RefCell::new(HashSet::new()),
+            archive_sync: Default::default(),
             search_result_keys: RefCell::new(HashSet::new()),
             search_history_failed: RefCell::new(HashSet::new()),
             room_rosters: RefCell::new(HashMap::new()),
@@ -2655,6 +2659,7 @@ impl Ui {
         self.timeline_scope_changed();
         self.history_pages.borrow_mut().clear();
         self.history_pending.borrow_mut().clear();
+        self.archive_sync.take();
         self.typing.borrow_mut().clear();
         self.rebuild_folders();
         self.refresh_chats(None);
@@ -2847,6 +2852,7 @@ impl Ui {
                     self.pq_crypto.borrow_mut().ready = false;
                     self.history_pages.borrow_mut().clear();
                     self.history_pending.borrow_mut().clear();
+                    self.archive_sync.take();
                     self.update_history_spinner();
                 }
                 self.online.set(online);
@@ -2898,6 +2904,7 @@ impl Ui {
                     self.sync_room_bookmarks();
                     self.remember_sign_in(owner);
                     self.load_history(true);
+                    self.queue_history();
                     self.refresh_live_stories(None);
                 } else if error {
                     self.login_secret.borrow_mut().take();
@@ -2926,6 +2933,7 @@ impl Ui {
                 drop(s);
                 self.apply_local_contact_names();
                 self.clear_contact_requests(&resolved);
+                if self.online.get() { self.queue_history(); }
                 self.refresh_contact_access();
                 self.refresh_live_stories(None);
             }
@@ -2984,6 +2992,7 @@ impl Ui {
                     self.sync_participants();
                 }
                 if presence.joined {
+                    self.queue_history();
                     self.release_upload_captions();
                 }
             }
@@ -3115,7 +3124,7 @@ impl Ui {
                 id,
                 aliases,
             } => {
-                if self
+                let saved = self
                     .store
                     .merge_aliases(owner, &peer, own, &id, &aliases)
                     .and_then(|_| {
@@ -3132,14 +3141,15 @@ impl Ui {
                         Ok(())
                     })
                     .and_then(|_| self.store.reconcile_actions(owner, &peer).map(|_| ()))
-                    .is_ok()
-                {
+                    .is_ok();
+                if saved {
                     self.sync_actions(owner, &peer);
                     if self.state.borrow().current().jid == peer {
                         self.render_messages(false);
                     }
                 }
                 // The scoped update above is already durable; do not rewrite the loaded history.
+                self.archive_saved(&peer, &aliases, saved);
                 self.queue_chat_refresh();
                 return;
             }
@@ -3273,24 +3283,18 @@ impl Ui {
                 let title = crate::text_safety::failed_send_toast(&crate::message_failures::safe_detail(&reason));
                 self.notice_send_failure(&peer, vec![own_id], &reason, title);
             }
+            BackendEvent::ArchiveEntry { peer, alias, stamp } => {
+                self.archive_entry(&peer, alias, stamp);
+                return;
+            }
             BackendEvent::History {
                 peer,
                 before,
                 complete,
                 error,
             } => {
-                let search_active=self.pages.visible_child_name().as_deref()==Some("search") && !self.search.text().trim().is_empty();
-                self.history_pending.borrow_mut().remove(&peer);
-                self.update_history_spinner();
-                if error {
-                    if search_active {self.search_history_failed.borrow_mut().insert(peer.clone());}
-                    else {self.notice("Server history unavailable or unsupported");}
-                } else {
-                    self.history_pages
-                        .borrow_mut()
-                        .insert(peer, (before, complete));
-                }
-                if search_active {self.load_search_matches();}
+                self.finish_history(peer, before, complete, error);
+                return;
             }
             BackendEvent::Request(peer) => {
                 self.receive_contact_request(peer);
@@ -3367,6 +3371,7 @@ impl Ui {
             } else {
                 self.notice("Message change could not be saved");
             }
+            self.archive_saved(&peer, &message.aliases, saved);
             return saved;
         }
         let visible = self.state.borrow().current().jid == peer && self.reading_current_chat();
@@ -3516,7 +3521,7 @@ impl Ui {
                 }
             }
             message.unread = false;
-            if !visible && !message.own && !historical {
+            if !visible && !message.own && (!historical || self.missed_message(&peer, &message)) {
                 c.unread += 1;
                 message.unread = true;
             }
@@ -3619,6 +3624,7 @@ impl Ui {
                 .collect();
             eprintln!("Monogram slow message stages: {}", parts.join(" "));
         }
+        self.archive_saved(&peer, &incoming_aliases, saved);
         saved
     }
     pub fn delivery(self: &Rc<Self>, peer: &str, id: &str, status: &str) {
@@ -3753,6 +3759,10 @@ impl Ui {
             Some((before, false)) => before.clone(),
             None => String::new(),
         };
+        if !self.start_history(peer, before.is_empty()) {
+            self.notice("Could not read local history progress");
+            return;
+        }
         if self.command(Command::History {
             peer: peer.into(),
             before,
@@ -3776,6 +3786,123 @@ impl Ui {
 #[cfg(test)]
 mod blade_todo_tests {
     use super::*;
+    #[test]
+    #[ignore = "requires a private GTK display and D-Bus"]
+    fn archive_bridge_continues_across_cached_history() {
+        adw::init().unwrap();
+        let app = adw::Application::builder().application_id("com.negzero.ArchiveBridge")
+            .flags(gio::ApplicationFlags::NON_UNIQUE).build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let ui = Ui::new(&app, true);
+        let owner = "me@example.org";
+        let peer = "bob@example.org";
+        ui.store.save_account(&Account { jid: owner.into(), host: String::new(), port: 5222, direct_tls: false }).unwrap();
+        let chat = Chat { jid: peer.into(), id: "bob".into(), ..Default::default() };
+        *ui.state.borrow_mut() = State::live(owner, vec![chat.clone()]);
+        let message = |n: usize| Message {
+            id: format!("m{n}"), text: format!("message {n}"),
+            timestamp: format!("2026-01-01T00:{:02}:{:02}.000000+00:00", n/60, n%60),
+            aliases: vec![format!("archive:{n}")], ..Default::default()
+        };
+        ui.store.save_chat_message(owner, &chat, Some(&message(1))).unwrap();
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        *ui.session.borrow_mut() = Some(Session::fixture_channel(tx));
+        ui.online.set(true);
+        ui.request_server_history(peer);
+        assert!(matches!(commands.try_recv(), Ok(Command::History {before, ..}) if before.is_empty()));
+        let start = Instant::now();
+        for n in 51..=100 {
+            ui.backend_event(ui.generation.get(), owner, BackendEvent::ArchiveEntry {
+                peer: peer.into(), alias: format!("archive:{n}"), stamp: message(n).timestamp,
+            });
+            ui.backend_event(ui.generation.get(), owner, BackendEvent::Message {
+                peer: peer.into(), message: message(n), historical: true, receipt_to: None,
+            });
+        }
+        eprintln!("50 archived messages: {:?}", start.elapsed());
+        ui.backend_event(ui.generation.get(), owner, BackendEvent::History {
+            peer: peer.into(), before: "51".into(), complete: false, error: false,
+        });
+        assert!(matches!(commands.try_recv(), Ok(Command::History {before, ..}) if before == "51"));
+        let entry = |n| ui.backend_event(ui.generation.get(), owner, BackendEvent::ArchiveEntry {
+            peer: peer.into(), alias: format!("archive:{n}"), stamp: message(n).timestamp,
+        });
+        let save = |n| ui.backend_event(ui.generation.get(), owner, BackendEvent::Message {
+            peer: peer.into(), message: message(n), historical: true, receipt_to: None,
+        });
+        let finish = |before: &str, complete| ui.backend_event(ui.generation.get(), owner, BackendEvent::History {
+            peer: peer.into(), before: before.into(), complete, error: false,
+        });
+        for n in 1..=50 {
+            entry(n);
+            if n != 25 { save(n); }
+        }
+        finish("1", true);
+        assert!(ui.history_pending.borrow().contains(peer));
+        let head = || ui.store.db.query_row("SELECT head FROM archive_coverage WHERE account=? AND peer=?",
+            [owner,peer], |r| r.get::<_, String>(0)).ok();
+        assert_eq!(head(), None);
+        save(25);
+        assert_eq!(head().as_deref(), Some("archive:100"));
+        assert_eq!(ui.store.history(owner, peer, None, 200).len(), 100);
+        let unread = || ui.state.borrow().current().unread;
+        assert_eq!(unread(), 99);
+        ui.history_pages.borrow_mut().clear();
+        ui.request_server_history(peer);
+        assert!(matches!(commands.try_recv(), Ok(Command::History {before, ..}) if before.is_empty()));
+        for n in 99..=101 { entry(n); save(n); }
+        finish("99", false);
+        assert_eq!(head().as_deref(), Some("archive:101"));
+        assert!(commands.try_recv().is_err(), "overlap should stop automatic paging");
+        assert_eq!(unread(), 100);
+        assert_eq!(ui.store.history(owner, peer, None, 200).len(), 101);
+        ui.history_pages.borrow_mut().clear();
+        ui.archive_sync.take();
+        ui.state.borrow_mut().chat_for("other@example.org");
+        ui.queue_history();
+        assert!(matches!(commands.try_recv(), Ok(Command::History {peer: p, ..}) if p == peer));
+        assert!(commands.try_recv().is_err(), "only one background request at a time");
+        entry(101);
+        save(101);
+        ui.store.db.execute_batch("CREATE TRIGGER reject_message BEFORE INSERT ON messages
+            WHEN NEW.id='m102' BEGIN SELECT RAISE(FAIL,'disk full'); END;").unwrap();
+        entry(102);
+        save(102);
+        finish("101", false);
+        assert_eq!(head().as_deref(), Some("archive:101"), "failed save advanced the checkpoint");
+        assert!(matches!(commands.try_recv(), Ok(Command::History {peer: p, ..}) if p == "other@example.org"));
+        ui.store.db.execute_batch("DROP TRIGGER reject_message").unwrap();
+        ui.load_history(true);
+        assert!(matches!(commands.try_recv(), Ok(Command::History {before, ..}) if before.is_empty()));
+        entry(102);
+        save(102);
+        finish("102", true);
+        assert_eq!(head().as_deref(), Some("archive:102"));
+        assert_eq!(ui.store.history(owner, peer, None, 200).len(), 102);
+        // A newly discovered chat has no previous read boundary. Fetch one
+        // page, then let the user browse further without moving the head.
+        let other = "other@example.org";
+        let page = |n, complete| {
+            for event in [
+                BackendEvent::ArchiveEntry { peer: other.into(), alias: format!("archive:{n}"), stamp: message(n).timestamp },
+                BackendEvent::Message { peer: other.into(), message: message(n), historical: true, receipt_to: None },
+                BackendEvent::History { peer: other.into(), before: n.to_string(), complete, error: false },
+            ] {
+                ui.backend_event(ui.generation.get(), owner, event);
+            }
+        };
+        page(20, false);
+        assert!(commands.try_recv().is_err());
+        ui.request_server_history(other);
+        assert!(matches!(commands.try_recv(), Ok(Command::History {before, ..}) if before == "20"));
+        page(10, true);
+        let coverage: (String, String, bool) = ui.store.db.query_row(
+            "SELECT head,oldest,complete FROM archive_coverage WHERE account=? AND peer=?",
+            [owner, other], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        ).unwrap();
+        assert_eq!(coverage, ("archive:20".into(), "10".into(), true));
+        assert_eq!(ui.state.borrow_mut().chat_for(other).unread, 0);
+    }
     #[test]
     fn reaction_notifications_ignore_duplicates_and_removals() {
         let before=Message{reactions:vec!["🔥 1".into()],..Default::default()};

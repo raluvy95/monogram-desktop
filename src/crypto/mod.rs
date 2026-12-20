@@ -13,6 +13,9 @@ pub mod records;
 pub mod service;
 pub mod vault;
 use std::fmt;
+// A whole MAM page can arrive before the first decryption finishes. Keep
+// the existing 32-frame allowance for live traffic alongside that burst.
+const INCOMING_CAPACITY: usize = 32 + crate::rooms::archive::PAGE_SIZE;
 pub type Secret = zeroize::Zeroizing<Vec<u8>>;
 pub type MasterKey = zeroize::Zeroizing<[u8; 32]>;
 /// Whether a room failure shown as text is one member's unusable keys, in either protocol, which the

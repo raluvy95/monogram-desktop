@@ -91,7 +91,7 @@ impl Handle {
         events: mpsc::Sender<Envelope>,
     ) -> Self {
         let (tx, mut rx) = channel::unbounded_channel();
-        let (frames, mut incoming) = channel::channel(32);
+        let (frames, mut incoming) = channel::channel(crate::crypto::INCOMING_CAPACITY);
         let (previews, mut preview_frames) = channel::channel(150);
         let (cancel, stopped) = oneshot::channel();
         let origin = owner.clone();

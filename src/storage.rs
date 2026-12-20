@@ -202,6 +202,10 @@ impl Store {
         store.init_message_failures()?;
         for account in store.accounts(){store.migrate_chat_defaults(&account.jid)?;}
         store.db.execute_batch("CREATE INDEX IF NOT EXISTS queued_outbox ON messages(account,timestamp,id) WHERE json_extract(body,'$.outbox_pending')=1;")?;
+        store.db.execute_batch("CREATE TABLE IF NOT EXISTS archive_coverage(
+            account TEXT NOT NULL REFERENCES accounts(jid) ON DELETE CASCADE,
+            peer TEXT NOT NULL, head TEXT NOT NULL, stamp TEXT NOT NULL,
+            oldest TEXT NOT NULL, complete INTEGER NOT NULL, PRIMARY KEY(account,peer))")?;
         store.db.execute_batch("CREATE TABLE IF NOT EXISTS upload_captions(account TEXT NOT NULL,peer TEXT NOT NULL,id TEXT NOT NULL,parent TEXT NOT NULL,PRIMARY KEY(account,peer,id),FOREIGN KEY(account,peer,id) REFERENCES messages(account,peer,id) ON DELETE CASCADE);CREATE INDEX IF NOT EXISTS upload_caption_parent ON upload_captions(account,peer,parent);")?;
         if let Some(path) = ready_path {
             READY.lock().unwrap().push(path);

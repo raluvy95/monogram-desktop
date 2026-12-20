@@ -706,6 +706,12 @@ pub enum BackendEvent {
         /// Short human-readable cause, shown in the toast. Empty when unknown.
         reason: String,
     },
+    /// Sent before dispatch to a crypto worker; <fin> can precede its reply.
+    ArchiveEntry {
+        peer: String,
+        alias: String,
+        stamp: String,
+    },
     History {
         peer: String,
         before: String,
@@ -1626,6 +1632,7 @@ impl Session {
                                     if page.room {
                                         deliver_room(&rooms,&legacy,&pq,&emit,result.xml,&owner,Some((result.uid,result.stamp)));
                                     } else if normalize(result.xml,&owner,Some((result.uid,result.stamp))).is_some_and(|(peer,_,_)| peer==page.peer)&&!private_room_message(result.xml,&owner,|peer|rooms.known(peer)) {
+                                        track_archive_entry(&emit, result.xml, &page.peer, false, result.uid, result.stamp);
                                         deliver(&crypto,&legacy,&pq,&emit,result.xml,&owner,Some((result.uid,result.stamp)),true,None);
                                     }
                                     continue;
@@ -1861,6 +1868,22 @@ fn preview_metadata(
     deliver(crypto, legacy, pq, emit, xml, owner, Some(archive), true, None);
     Ok(None)
 }
+fn track_archive_entry(
+    emit: &impl Fn(BackendEvent), xml: &Element, peer: &str, room: bool, uid: &str, stamp: &str,
+) {
+    // Key transport advances the crypto session but produces no timeline row.
+    let key_only = [legacy::NS, crate::crypto::pq::NS, "urn:xmpp:omemo:2"].into_iter().any(|ns| {
+        xml.get_child("encrypted", ns).is_some_and(|e| e.get_child("payload", ns).is_none())
+    });
+    if key_only && xml.get_child("reactions", crate::message_actions::REACTIONS).is_none() {
+        return;
+    }
+    let prefix = if room { "room-archive" } else { "archive" };
+    emit(BackendEvent::ArchiveEntry {
+        peer: peer.into(), alias: format!("{prefix}:{uid}"), stamp: stamp.into(),
+    });
+}
+
 fn deliver_room(
     rooms: &crate::rooms::Rooms,
     legacy: &legacy::service::Handle,
@@ -1881,6 +1904,9 @@ fn deliver_room(
     let Some((peer, mut metadata, historical)) = parsed else {
         return;
     };
+    if let Some((uid, stamp)) = archive {
+        track_archive_entry(emit, xml, &peer, true, uid, stamp);
+    }
     if xml.get_child("encrypted", crate::crypto::pq::NS).is_some() {
         if let Ok(sender) = rooms.sender(xml, archive.is_some()) {
             metadata.own = sender.author == owner;

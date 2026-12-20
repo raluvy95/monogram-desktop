@@ -47,7 +47,14 @@ drafts, authorization requests or transport.
   timestamp and ID cursors in both directions. Scrolling to the older edge
   requests another server page after local history runs out. Paging preserves
   the visible message position. The complete local history remains in SQLite
-  for reply jumps, search and selection. This is not an account-wide MAM sync.
+  for reply jumps, search and selection.
+- On reconnect, desktop checks known chats and joined rooms one page at a time.
+  It fetches back to the last saved archive ID. On the first sync it checks
+  for gaps back to the oldest local message, or fetches one page if the chat
+  is empty. Failed pages can replay on reconnect or manual sync. Incoming
+  messages newer than the previous checkpoint (initially the latest local
+  timestamp) count as unread outside the focused chat, without replaying
+  notifications. Conversations known only to the server are not discovered.
 - Outgoing delivery receipts are requested. The visible Delivered state means
   receipt by another client, never that a person read the message. Receipt sender
   and message ID must match the stored conversation. Sending direct receipts is on by default, with an explicit opt-out
