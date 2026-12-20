@@ -673,6 +673,14 @@ impl Worker {
                 {
                     continue;
                 }
+                // One missing session can put the entire device list on this path.
+                // Only fetch bundles for devices that still need one, except on recovery.
+                if !force && native::trust_record(&tx, peer, id)?.is_some()
+                    && native::has_session(&tx, peer, id)?
+                {
+                    result.push(Target { peer: peer.into(), device: id, bundle: None });
+                    continue;
+                }
             }
             let bundle = match self.observe(peer, id, force, conversation).await {
                 Ok(bundle) => bundle,
@@ -1459,12 +1467,17 @@ mod actor_tests {
             let hidden=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));let hide=hidden.clone();
             let missing_contact=std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));let missing=missing_contact.clone();
             let missing_queries=std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));let queried=missing_queries.clone();
+            let established_queries = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let established = established_queries.clone();
             let (network,mut requests)=channel::unbounded_channel();let (events,_)=mpsc::channel();
             let server=tokio::spawn(async move{
                 const PUBSUB:&str="http://jabber.org/protocol/pubsub";
                 while let Some(Command::Iq{to,payload,reply,..})=requests.recv().await {
                     let requested=payload.get_child("items",PUBSUB).unwrap();let node=requested.attr("node").unwrap();let id=requested.children().next().unwrap().attr("id").unwrap();
                     if node==pep::BUNDLES && to==PEER && id=="84" {queried.fetch_add(1,std::sync::atomic::Ordering::Relaxed);}
+                    if node == pep::BUNDLES && to == PEER && id == "83" {
+                        established.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     let payload=if node==pep::DEVICES {
                         let ids=if to==OWNER {vec![81,82,84,85]}else {match missing.load(std::sync::atomic::Ordering::Acquire) {1=>vec![83,84],2=>vec![84],_=>vec![83]}};
                         let mut devices=Element::builder("devices",super::super::NS);
@@ -1492,6 +1505,16 @@ mod actor_tests {
             missing_contact.store(1,std::sync::atomic::Ordering::Release);
             let contact=worker.targets(PEER,false,true,Some(PEER)).await.unwrap().unwrap();
             assert_eq!(contact.iter().map(|target|target.device).collect::<Vec<_>>(),vec![83],"mobile skips stale contact entries while retaining valid recipient devices");
+            let before = established_queries.load(std::sync::atomic::Ordering::Relaxed);
+            let missing_before = missing_queries.load(std::sync::atomic::Ordering::Relaxed);
+            for (time, _) in worker.bundles.values_mut() {
+                *time -= Duration::from_secs(61);
+            }
+            let after_idle = worker.targets(PEER, false, false, Some(PEER)).await.unwrap().unwrap();
+            assert_eq!(after_idle.iter().map(|t| t.device).collect::<Vec<_>>(), [83]);
+            assert_eq!(missing_queries.load(std::sync::atomic::Ordering::Relaxed), missing_before + 1);
+            assert_eq!(established_queries.load(std::sync::atomic::Ordering::Relaxed), before,
+                "a stale sibling must not make an established device wait for its bundle after idle");
             missing_contact.store(2,std::sync::atomic::Ordering::Release);
             assert!(matches!(worker.targets(PEER,false,true,Some(PEER)).await,Err(Error::InvalidBundle(_))),"a required contact with no bundle/session must still fail closed");
             let before=missing_queries.load(std::sync::atomic::Ordering::Relaxed);

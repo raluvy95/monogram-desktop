@@ -155,3 +155,6 @@ usable when an unrelated background metadata refresh fails; metadata failures do
 not revoke the local identity or ratchet. Explicit review and bootstrap/recovery
 can still discover keys. Tests cover a failed background refresh followed by a
 send with zero key IQs, in addition to stalled discovery and empty memory caches.
+For mixed device lists, expiry of the bundle cache only triggers bundle requests
+for devices without a usable pinned session. Forced recovery still refreshes all
+eligible devices.
