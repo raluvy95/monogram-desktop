@@ -54,6 +54,7 @@ pub const INKS: [(&str, [u8; 3]); 6] = [
 ];
 
 /// Line thicknesses by name, in the order the picker lists them.
+#[cfg(test)]
 pub const WEIGHTS: [(&str, Weight); 3] = [("Thin", Weight::Thin), ("Medium", Weight::Medium), ("Thick", Weight::Thick)];
 
 /// Thickest line, in picture pixels (the helper refuses more).

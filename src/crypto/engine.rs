@@ -28,11 +28,13 @@ struct Envelope {
     ciphertext: Option<Vec<u8>>,
 }
 impl Engine {
+    #[cfg(test)]
     pub fn new(mut store: Store, now: u64) -> Result<Self> {
         device::prepare(&mut store, now)?;
         let journal = Journal::new(&mut store)?;
         Ok(Self { store, journal })
     }
+    #[cfg(test)]
     pub fn encrypt(
         &mut self,
         plain: &Element,
@@ -97,6 +99,7 @@ impl Engine {
             Ok(result)
         })
     }
+    #[cfg(test)]
     pub fn receive(&mut self, message: &Element, sent_time: i64) -> Result<Received> {
         self.receive_with_context(message, sent_time, None)
     }

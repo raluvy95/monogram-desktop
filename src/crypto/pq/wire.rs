@@ -42,7 +42,6 @@ pub struct Received {
     pub content: Option<Element>,
     pub fingerprint: String,
     pub token: Token,
-    pub timestamp: i64,
     pub context: Context,
 }
 #[derive(Serialize, Deserialize)]
@@ -129,7 +128,6 @@ fn decode_saved(tx: &Tx<'_>, bytes: &[u8]) -> Result<Received> {
             epoch: saved.epoch,
             digest: saved.digest,
         },
-        timestamp: saved.timestamp,
         context: saved.context,
     })
 }
@@ -579,7 +577,6 @@ pub async fn receive(
         content,
         fingerprint,
         token,
-        timestamp,
         context,
     })
 }

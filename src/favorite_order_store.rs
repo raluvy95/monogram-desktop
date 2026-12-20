@@ -77,6 +77,7 @@ pub(crate) fn read(db: &Connection, kind: Kind) -> rusqlite::Result<Order> {
 pub(crate) fn sort_saved<T>(db:&Connection,kind:Kind,items:&mut [T],key:impl Fn(&T)->String)->rusqlite::Result<()> {
     read(db,kind)?.sort(items,key);Ok(())
 }
+#[cfg(test)]
 pub(crate) fn import_synced_order(db:&Connection,kind:Kind,owner:&str,keys:Vec<String>)->rusqlite::Result<()> {import_synced_order_at(db,kind,owner,keys,None).map(|_|())}
 pub(crate) fn import_synced_order_at(db:&Connection,kind:Kind,owner:&str,keys:Vec<String>,stamp:Option<u64>)->rusqlite::Result<bool> {
     let tx=rusqlite::Transaction::new_unchecked(db,rusqlite::TransactionBehavior::Immediate)?;

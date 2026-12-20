@@ -217,7 +217,7 @@ pub(crate) fn window_focus_changed(ui: &crate::ui::Ui, active: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gtk::{gio, prelude::*};
+    use gtk::gio;
     mod fake {
         use gtk::{gdk::subclass::prelude::*, glib, prelude::*, subclass::prelude::*};
         mod imp {

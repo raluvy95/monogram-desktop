@@ -5,10 +5,7 @@ use crate::{
 };
 use adw::prelude::*;
 use gtk::{gio, glib};
-use std::{
-    rc::Rc,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 #[track_caller]
 fn wait(mut ready: impl FnMut() -> bool) {
     let end = Instant::now() + Duration::from_secs(10);

@@ -265,6 +265,7 @@ impl Bundle {
         }
         Ok(())
     }
+    #[cfg(test)]
     pub fn fingerprint(&self) -> Result<String> {
         fingerprint(&self.identity, &self.pq_identity)
     }

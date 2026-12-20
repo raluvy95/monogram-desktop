@@ -91,9 +91,11 @@ impl Pack {
         let (offset, size) = *self.entries.get(key)?;
         self.data.get(offset..offset + size)
     }
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
+    #[cfg(test)]
     pub fn keys(&self) -> impl Iterator<Item = &str> {
         self.entries.keys().map(String::as_str)
     }
@@ -121,6 +123,7 @@ pub fn key_for(text: &str) -> Option<String> {
     Some(points.iter().map(|c| format!("{:x}", *c as u32)).collect::<Vec<_>>().join("-"))
 }
 
+#[cfg(test)]
 pub fn curated() -> Result<Pack, &'static str> {
     Pack::load(Path::new(&crate::widgets::asset(CURATED)))
 }

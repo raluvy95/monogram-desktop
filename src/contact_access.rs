@@ -4,7 +4,7 @@ use crate::{
     protocol::{BackendEvent, Command, Envelope},
     storage::Store,
 };
-use rusqlite::{OptionalExtension, params};
+use rusqlite::params;
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     sync::{Arc, Mutex, Weak, mpsc},
@@ -173,7 +173,9 @@ impl Store {
         }
         Ok(())
     }
+    #[cfg(test)]
     pub fn contact_allowed(&self, owner: &str, peer: &str) -> rusqlite::Result<bool> {
+        use rusqlite::OptionalExtension;
         self.init_contact_access()?;
         self.db
             .query_row(

@@ -142,7 +142,8 @@ pub fn slid_to_cancel(dx: f64, rtl: bool, distance: f64) -> bool {
 }
 
 /// The desktop's own switch for the microphone (GNOME Settings → Privacy), if there is one.
-fn system_microphone_setting() -> Option<bool> {
+#[cfg(not(test))]
+fn privacy_setting() -> Option<bool> {
     let schema = gio::SettingsSchemaSource::default()?.lookup("org.gnome.desktop.privacy", true)?;
     schema.has_key("disable-microphone").then(|| {
         gio::Settings::new_full(&schema, None::<&gio::SettingsBackend>, None).boolean("disable-microphone")
@@ -185,10 +186,6 @@ fn max_length() -> Duration {
 #[cfg(test)]
 fn privacy_setting() -> Option<bool> {
     TEST_PRIVACY.with(Cell::get).or_else(|| Some(false))
-}
-#[cfg(not(test))]
-fn privacy_setting() -> Option<bool> {
-    system_microphone_setting()
 }
 
 /// One recording, from the press to the end of its file.
@@ -1107,7 +1104,7 @@ mod tests {
     fn let_go(ui: &Rc<Ui>, dx: f64) {
         gesture(ui).emit_by_name::<()>("drag-end", &[&dx, &0.0f64]);
     }
-    fn files(ui: &Rc<Ui>) -> Vec<PathBuf> {
+    fn files(_ui: &Rc<Ui>) -> Vec<PathBuf> {
         let dir = crate::picture_editor_ui::temporary_copies_dir().unwrap();
         std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("voice-"))).collect()
     }

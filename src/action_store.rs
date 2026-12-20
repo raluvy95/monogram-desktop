@@ -374,6 +374,7 @@ impl Store {
             .find(|(m, _)| matches!(m.action, Some(Action::Correct { .. })))?;
         matches!(latest.1.as_str(), "failed" | "uncertain").then_some(latest.0.text)
     }
+    #[cfg(test)]
     pub fn mark_read(&self, a: &str, peer: &str) -> rusqlite::Result<()> {
         let tx = rusqlite::Transaction::new_unchecked(
             &self.db,

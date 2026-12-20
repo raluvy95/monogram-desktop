@@ -226,7 +226,7 @@ impl Ui {
         }
         let soon = glib::DateTime::now_local().and_then(|t| t.add_minutes(10)).ok();
         if let Some(soon) = &soon {
-            calendar.select_day(soon);
+            calendar.set_date(soon);
             hour.set_value(soon.hour() as f64);
             minute.set_value(soon.minute() as f64);
         }

@@ -19,10 +19,12 @@ pub struct MenuSpec {
 }
 
 impl MenuSpec {
+    #[cfg(test)]
     pub fn new(items: Vec<(String, String)>) -> Self {
         Self { items, submenus: Vec::new() }
     }
 
+    #[cfg(test)]
     pub fn with_submenu(mut self, title: &str, entries: Vec<(String, String, String)>) -> Self {
         self.submenus.push((title.to_owned(), entries));
         self

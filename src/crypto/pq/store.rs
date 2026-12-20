@@ -263,6 +263,7 @@ impl Store {
             allow_initialize: true,
         })
     }
+    #[cfg(test)]
     pub fn memory(owner: &str, device: u32) -> Result<Self> {
         Self::open(None, owner, device, MasterKey::new(random()?))
     }

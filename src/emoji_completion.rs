@@ -438,6 +438,7 @@ impl Completion {
     }
 }
 
+#[cfg(test)]
 pub fn attach(view: &gtk::TextView) -> Rc<Completion> {
     attach_with_mentions(view, None, None)
 }

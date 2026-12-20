@@ -195,6 +195,7 @@ impl Pep {
             .ok_or_else(invalid)?;
         Ok(Bundle::parse(&root)?)
     }
+    #[cfg(test)]
     pub async fn discover(&self, peer: &str) -> Result<BTreeMap<u32, Bundle>> {
         let root = self.devices(peer).await?;
         let mut bundles = BTreeMap::new();

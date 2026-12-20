@@ -300,6 +300,7 @@ impl Store {
         )
     }
     pub fn save(&self,s:&State)->rusqlite::Result<()>{self.save_state(s,true)}
+    #[cfg(test)]
     pub(crate)fn save_chat_state(&self,s:&State)->rusqlite::Result<()>{self.save_state(s,false)}
     fn save_state(&self, s: &State,folders_changed:bool) -> rusqlite::Result<()> {
         self.save_state_delta(s, folders_changed, &mut SavedRows::default())

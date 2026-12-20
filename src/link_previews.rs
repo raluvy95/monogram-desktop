@@ -529,6 +529,7 @@ pub fn clickable_urls(
         })
         .collect()
 }
+#[cfg(test)]
 pub fn first_url(body: &str) -> Option<String> {
     url_match(body).map(|(_, url)| url)
 }
@@ -1903,6 +1904,7 @@ impl Store {
         }
         Some(expires)
     }
+    #[cfg(test)]
     pub fn link_preview_fresh(&self, owner: &str, address: &str, now: i64) -> bool {
         let Ok(url) = safe_url(address) else {
             return false;
@@ -1958,6 +1960,7 @@ impl Store {
         Ok(true)
     }
     /// Cancel the account Privacy first; purge its private images with forget() off GTK.
+    #[cfg(test)]
     pub fn clear_link_previews(&self, owner: &str) -> rusqlite::Result<()> {
         self.db
             .execute("DELETE FROM link_previews WHERE account=?", [owner])

@@ -71,6 +71,7 @@ struct Shared {
 pub struct AudioPlayer(Rc<Shared>);
 
 impl AudioPlayer {
+    #[cfg(test)]
     pub fn new(file: File, container: Container, duration_ms: u64) -> Self {
         Self::with_sink(file, container, duration_ms, "autoaudiosink")
     }

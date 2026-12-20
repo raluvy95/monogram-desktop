@@ -144,6 +144,7 @@ impl Device {
         device.store.bind_identity(&fingerprint).await?;
         Ok(device)
     }
+    #[cfg(test)]
     pub fn memory(owner: &str, id: u32) -> Result<Self> {
         let mut store = Store::memory(owner, id)?;
         initialize(&mut store)?;

@@ -7,6 +7,7 @@ use std::ffi::CString;
 
 unsafe extern "C" {
     fn monogram_playback_init() -> i32;
+    #[cfg(test)]
     fn monogram_playback_network_blocked() -> i32;
     #[cfg(test)]
     fn monogram_video_frame_size(stream: *mut gtk::ffi::GtkMediaStream, width: *mut i32, height: *mut i32);

@@ -1306,6 +1306,7 @@ pub struct UploadDraft {
     pub local_sticker: Option<i64>,
 }
 impl UploadDraft {
+    #[cfg(test)]
     pub(crate) fn media_candidate(&self) -> bool {
         crate::file_share::Attachment::image_name(&self.name)
             || crate::file_share::Attachment::video_name(&self.name)

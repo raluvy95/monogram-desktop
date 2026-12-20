@@ -52,6 +52,7 @@ pub enum Request {
     Online(bool),
     DeviceList { peer: String, ids: std::collections::BTreeSet<u32> },
     Enable,
+    #[cfg(test)]
     Probe {
         peer: String,
         reply: oneshot::Sender<Result<bool>>,
@@ -229,6 +230,7 @@ impl From<pep::Error> for PreparationError {
     }
 }
 impl PreparationError {
+    #[cfg(test)]
     fn fallback(&self) -> bool {
         match self {
             Self::NoDevices | Self::Crypto(Error::InvalidBundle(_)) => true,
@@ -594,6 +596,7 @@ impl Worker {
         }
         Ok(())
     }
+    #[cfg(test)]
     async fn probe(&mut self, peer: &str) -> Result<bool> {
         async fn prepare(worker: &mut Worker, peer: &str) -> Prepared<()> {
             if !worker.online {
@@ -966,6 +969,7 @@ impl Worker {
                     self.status(Some(error.into_error().to_string()));
                 }
             }
+            #[cfg(test)]
             Request::Probe { peer, reply } => {
                 if !reply.is_closed() {
                     let _ = reply.send(self.probe(&peer).await);

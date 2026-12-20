@@ -423,6 +423,7 @@ impl CropArea {
             self.queue_draw();
         }
     }
+    #[cfg(test)]
     fn update_drag(&self, dx: f64, dy: f64) {
         self.update_drag_pressed(dx, dy, None);
     }

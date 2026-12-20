@@ -32,7 +32,6 @@ pub(crate) struct CachedTimeline {
 struct PreparedMessages {
     messages: Vec<Message>,
     days: Vec<String>,
-    links: Vec<Vec<crate::link_previews::ClickableUrl>>,
     emoji_only: Vec<bool>,
     formatting:Vec<(crate::formatting::Display,crate::markdown::RichText,Option<crate::markdown::Document>)>,
     scope: (String, String),
@@ -609,19 +608,9 @@ impl Ui {
                     })
                     .collect();
                 let formatting:Vec<_>=messages.iter().map(|m|{let(d,r)=crate::formatting_ui::display(m);(d,r,crate::formatting_ui::article(m))}).collect();
-                let links = messages
-                    .iter()
-                    .map(|message| {
-                        crate::link_previews::clickable_urls(
-                            &message.text,
-                            message.preview_spoilers.as_ref(),
-                        )
-                    })
-                    .collect();
                 PreparedMessages {
                     messages,
                     days,
-                    links,
                     emoji_only,
                     formatting,
                     scope,
@@ -2210,7 +2199,7 @@ mod chat_switch_tests {
 mod hats_tests {
     use super::*;
     use crate::rooms::{hats::Hat, members::Participant};
-    use gtk::{gio, prelude::*};
+    use gtk::gio;
 
     const ROOM: &str = "room@conference.example.org";
 

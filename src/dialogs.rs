@@ -572,6 +572,7 @@ impl Ui {
     /// Pops a context menu up on `parent`. Choosing an item may rebuild the very widget the menu
     /// hangs on (a new folder rebuilds the whole tab bar), so the menu lets go of it as soon as
     /// it is destroyed; see `widgets::attach_popover`.
+    #[cfg(test)]
     pub(crate) fn open_context_menu(self: &Rc<Self>, parent: &gtk::Widget, items: &[(String, String)], submenus: &[(String, Vec<(String, String, String)>)], x: f64, y: f64) -> gtk::PopoverMenu {
         let weak = Rc::downgrade(self);
         let spec = crate::context_menu::MenuSpec { items: items.to_vec(), submenus: submenus.to_vec() };

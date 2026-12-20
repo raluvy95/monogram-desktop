@@ -114,6 +114,7 @@ impl Store {
                 .collect(),
         })
     }
+    #[cfg(test)]
     pub(crate) fn import_synced_emoji_preferences(&self,value:&serde_json::Value)->rusqlite::Result<()> {self.import_synced_emoji_preferences_at(value,None).map(|_|())}
     pub(crate) fn import_synced_emoji_preferences_at(&self,value:&serde_json::Value,stamp:Option<u64>)->rusqlite::Result<bool> {
         let tx=rusqlite::Transaction::new_unchecked(&self.db,rusqlite::TransactionBehavior::Immediate)?;

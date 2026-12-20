@@ -224,6 +224,7 @@ fn metadata(preview: &Preview) -> gtk::Box {
 
 /// Native preview surface. The validated destination is opened only by the
 /// user's click; no player, iframe, or remote image is loaded here.
+#[cfg(test)]
 pub(crate) fn link_preview_card(preview: &Preview) -> gtk::LinkButton {
     link_preview_card_with(preview, None, None)
 }
