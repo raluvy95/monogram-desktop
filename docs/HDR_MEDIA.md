@@ -14,8 +14,9 @@ with the existing128MiB/256-file cache bounds.
 
 Ultra HDR JPEG gain maps are reconstructed by libultrahdr1.4 inside the existing
 network-free, resource-limited media-author sandbox. This is optional: the `hdr`
-Cargo feature (on by default) enables it. If libultrahdr is missing, the build warns
-and still images decode normally without HDR. Build with `--no-default-features`
+Cargo feature (on by default) enables it. If libultrahdr is missing, still images
+decode normally without HDR. `cargo build -vv` reports the fallback when the
+build script runs. Build with `--no-default-features`
 (or Nix `withHdr = false`) to skip the library entirely. The input is a copied verified
 file descriptor; dimensions are checked before decode, output is bounded to4096px,
 EXIF orientation is applied, and derived files are removed with the private scratch

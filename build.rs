@@ -85,13 +85,13 @@ fn main() {
         .cargo_metadata(false)
         .probe("gio-unix-2.0")
         .expect("GIO Unix streams");
-    // The `hdr` feature is on by default. Without libultrahdr, the build warns and links a stub
+    // The `hdr` feature is on by default. Without libultrahdr, the build links a stub
     // that reports "no HDR", so ordinary stills take the normal decode path.
     let hdr = std::env::var_os("CARGO_FEATURE_HDR").is_some().then(|| {
         match pkg_config::Config::new().cargo_metadata(false).atleast_version("1.4").probe("libuhdr") {
             Ok(library) => Some(library),
             Err(error) => {
-                println!("cargo:warning=building without HDR still images: libultrahdr 1.4 not found ({error}; pass --no-default-features to silence this warning)");
+                eprintln!("Using the SDR image fallback: libultrahdr 1.4 unavailable ({error})");
                 None
             }
         }
