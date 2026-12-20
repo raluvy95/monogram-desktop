@@ -47,6 +47,7 @@ impl Directory {
         }
         Ok(Self::new(manage::services(iq, account).await?))
     }
+    #[cfg(test)]
     pub fn for_service(service: &str) -> Result<Self> {
         domain(service)?;
         Ok(Self::new(vec![service.into()]))
@@ -151,6 +152,7 @@ impl Directory {
     }
 }
 
+#[cfg(test)]
 fn domain(value: &str) -> Result<()> {
     let jid = value.parse::<Jid>().map_err(|_| Error::Invalid)?;
     if jid.node().is_some() || jid.resource().is_some() || jid.as_str() != value {

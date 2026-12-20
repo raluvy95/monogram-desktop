@@ -194,6 +194,7 @@ impl Rooms {
             .map(|entry| entry.info().jid.clone())
             .collect()
     }
+    #[cfg(test)]
     pub fn join(&mut self, jid: &str, nick: Option<&str>) -> Result<Element> {
         self.join_with(jid, nick, None, 30)
     }

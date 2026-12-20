@@ -15,7 +15,6 @@ pub struct RoomInvitation {
     pub room: String,
     pub inviter: String,
     pub reason: String,
-    pub kind: Kind,
     pub revision: u64,
     pub secret_id: Option<String>,
     pub password_ready: bool,
@@ -30,21 +29,19 @@ pub struct PendingRequests {
 }
 pub struct InvitationUpdate {
     pub record: RoomInvitation,
+    #[cfg(test)]
     pub replaced_secret: Option<String>,
 }
 fn room_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RoomInvitation> {
     let kind: String = row.get(4)?;
-    let kind = match kind.as_str() {
-        "direct" => Kind::Direct,
-        "mediated" => Kind::Mediated,
-        _ => return Err(rusqlite::Error::InvalidQuery),
-    };
+    if !matches!(kind.as_str(), "direct" | "mediated") {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
     Ok(RoomInvitation {
         owner: row.get(0)?,
         room: row.get(1)?,
         inviter: row.get(2)?,
         reason: row.get(3)?,
-        kind,
         revision: row.get::<_, i64>(5)? as u64,
         secret_id: row.get(6)?,
         password_ready: row.get(7)?,
@@ -217,12 +214,12 @@ impl Store {
                 room: incoming.room.clone(),
                 inviter: incoming.inviter.clone(),
                 reason: incoming.reason.clone(),
-                kind: incoming.kind,
                 revision,
                 secret_id,
                 password_ready: ready,
                 password_error: error,
             },
+            #[cfg(test)]
             replaced_secret,
         }))
     }
