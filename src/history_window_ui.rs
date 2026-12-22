@@ -54,7 +54,8 @@ impl Ui {
             Side::Newer => end - top - height,
         };
         if distance < height * 0.5 {
-            if side == Side::Older && self.history_window.at_end(side) {
+            if side == Side::Older && (self.history_window.at_end(side)
+                || self.state.borrow().current().messages.is_empty()) {
                 let peer = self.state.borrow().current().jid.clone();
                 self.request_server_history(&peer);
             } else {
@@ -507,6 +508,7 @@ pub(crate) mod tests {
         wait(&ui, || {
             ui.at_message_end()
                 && !ui.history_window.busy()
+                && !ui.rendering_messages()
                 && ui.message_scroll.borrow().is_none()
                 && ui.bubbles.borrow().contains_key("busy-719")
         });

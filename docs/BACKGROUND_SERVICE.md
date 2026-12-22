@@ -1,9 +1,18 @@
 # Background service, tray icon and client-server split
 
-**Status: planned. Nothing here is implemented.** Today, closing the window ends the session
-(`connect_close_request` in `src/ui.rs` drops the session and stops uploads), there is no tray icon,
-and the XMPP backend runs inside the GUI process. This document is the requirement list; update the
-status of each item as it ships and keep the row in `FEATURE_PARITY.md` current.
+**Status: Milestone 1 in progress; Milestone 3 partial and unverified; milestones 2, 4 and 5 not implemented.** The GTK process still owns
+the XMPP backend; closing the window ends its session and stops uploads. There is no service or
+tray icon. `src/wire.rs` now provides a versioned in-process command/reply/event adapter with
+handshake checks, and `Session::start_with_rooms` uses it. Its protocol tests and the non-native
+transport test suite pass. This does **not** yet satisfy the full security boundary: an incoming
+protected-room invitation still serializes its room password toward the client, which currently
+stores it in the keyring. Password custody must move to the service before Milestone 1 can be
+declared complete or the adapter can be exposed on a Unix socket. The GTK client now has the
+default-on background preference, explicit Quit/Ctrl+Q, close-to-hide behavior, hide cleanup, and
+durable one-time notice code, but no-host/reopen capability and real GTK notification acceptance
+remain unverified. Secure Unix runtime directory, lock, peer authentication, and newline-delimited
+frame helpers are now tested, including primary-instance/attach behavior, but no service process
+consumes the socket yet.
 
 ## Requirements
 

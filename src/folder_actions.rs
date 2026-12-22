@@ -777,7 +777,7 @@ mod tests {
             assert_eq!(menus.len(), 1, "route {route} opens exactly one menu");
             let (flat, subs) = labels(&menus[0].menu_model().unwrap());
             assert_eq!(flat.len(), 5, "route {route}: {flat:?}");
-            assert_eq!(subs, vec![("Add to Group".to_string(), vec![group.clone()])], "route {route}");
+            assert_eq!(subs, vec![("Add to Group".to_string(), vec![group.clone(), "Add to new group".to_string()])], "route {route}");
             menus[0].popdown();
             settle();
             assert!(open_menus(&row).is_empty(), "route {route} closes");

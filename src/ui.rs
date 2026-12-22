@@ -107,6 +107,7 @@ pub struct Ui {
     pub request_badge: gtk::Label,
     pub session: RefCell<Option<Session>>,
     pub generation: Cell<u64>,
+    quitting: Cell<bool>,
     pub online: Cell<bool>,
     pub crypto: RefCell<crate::crypto::service::Status>,
     pub legacy_crypto: RefCell<crate::crypto::service::Status>,
@@ -158,6 +159,7 @@ pub struct Ui {
     pub history_pages: RefCell<HashMap<String, (String, bool)>>,
     pub history_pending: RefCell<HashSet<String>>,
     archive_sync: RefCell<archive_sync::ArchiveSync>,
+    startup_history_started: Cell<bool>,
     search_result_keys: RefCell<HashSet<String>>,
     search_history_failed: RefCell<HashSet<String>>,
     /// Latest occupant list per joined room, and the open participants panel, if any.
@@ -469,6 +471,7 @@ impl Ui {
             request_badge,
             session: RefCell::new(None),
             generation: Cell::new(0),
+            quitting: Cell::new(false),
             online: Cell::new(false),
             crypto: RefCell::new(Default::default()),
             legacy_crypto: RefCell::new(Default::default()),
@@ -514,6 +517,7 @@ impl Ui {
             history_pages: RefCell::new(HashMap::new()),
             history_pending: RefCell::new(HashSet::new()),
             archive_sync: Default::default(),
+            startup_history_started: Cell::new(false),
             search_result_keys: RefCell::new(HashSet::new()),
             search_history_failed: RefCell::new(HashSet::new()),
             room_rosters: RefCell::new(HashMap::new()),
@@ -802,6 +806,28 @@ impl Ui {
         ui.window.connect_close_request(move |_| {
             if let Some(u) = weak.upgrade() {
                 u.save_draft();
+                if !u.quitting.get()
+                    && u.store.pref("keep-running-in-background", "true") == "true"
+                {
+                    u.images.borrow_mut().clear();
+                    u.avatars.borrow_mut().clear();
+                    if let Some(media) = u.active_media.borrow_mut().take() {
+                        media.close_immediate();
+                    }
+                    if u.store.pref("background-notice-shown", "false") != "true" {
+                        // Persist before presenting either notification so a crash cannot repeat it.
+                        let _ = u.store.set_pref("background-notice-shown", "true");
+                        let message = "Monogram is still running in the background. To quit it, choose Quit from the tray icon or the application menu.";
+                        u.notice(message);
+                        if let Some(app) = u.window.application() {
+                            let notification = gio::Notification::new("Monogram");
+                            notification.set_body(Some(message));
+                            app.send_notification(Some("background-running"), &notification);
+                        }
+                    }
+                    u.window.hide();
+                    return glib::Propagation::Stop;
+                }
                 u.stop_uploads();
                 u.images.borrow_mut().clear();
                 u.avatars.borrow_mut().clear();
@@ -1038,6 +1064,7 @@ impl Ui {
         self.action("accounts", |s| s.accounts_dialog());
         self.action("preferences", |s| s.preferences());
         self.action("about", |s| s.about());
+        self.action("quit", |s| s.quit());
         self.action("device-sync", |s| crate::lan_sync_ui::show(s));
         self.action("shortcuts", |s| s.shortcuts());
         self.action("security", |s| s.security());
@@ -1045,13 +1072,7 @@ impl Ui {
         self.action("participants", |s| s.show_participants());
         self.action("blocked-contacts", |s| s.blocked_contacts());
         self.action("requests", |s| s.requests());
-        self.action("sync-history", |s| {
-            let peer = s.state.borrow().current().jid.clone();
-            if !s.history_pending.borrow().contains(&peer) {
-                s.history_pages.borrow_mut().remove(&peer);
-                s.request_server_history(&peer);
-            }
-        });
+        self.action("sync-history", |s| s.sync_history());
         self.action("contacts", |s| s.contacts());
         self.action("archives", |s| s.archives());
         self.action("saved", |s| s.select_chat("saved"));
@@ -1104,6 +1125,7 @@ impl Ui {
                 ("attach-file", vec!["<Control>o"]),
                 ("preferences", vec!["<Control>comma"]),
                 ("shortcuts", vec!["<Control>question"]),
+                ("quit", vec!["<Control>q"]),
             ] {
                 app.set_accels_for_action(&format!("win.{name}"), &keys)
             }
@@ -1136,6 +1158,7 @@ impl Ui {
             ("Preferences", "preferences"),
             ("Keyboard Shortcuts", "shortcuts"),
             ("About Monogram", "about"),
+            ("Quit", "quit"),
         ] {
             section.append(Some(title), Some(&format!("win.{action}")))
         }
@@ -1933,7 +1956,7 @@ impl Ui {
             }
         } else {
             drop(state);
-            self.load_history(true);
+            self.fetch_latest_history();
         }
     }
     pub fn load_current(self: &Rc<Self>) {
@@ -2900,14 +2923,17 @@ impl Ui {
                 self.update_mode();
                 self.refresh_contact_access();
                 if online {
+                    if !self.startup_history_started.replace(true) {
+                        self.archive_sync.borrow_mut().startup_peer =
+                            Some(self.state.borrow().current().jid.clone());
+                    }
                     self.reconnect_local_retractions();
                     self.flush_send_queue();
                     self.prepare_loaded_link_previews();
                     self.room_sync_retry.borrow_mut().clear();
                     self.sync_room_bookmarks();
                     self.remember_sign_in(owner);
-                    self.load_history(true);
-                    self.queue_history();
+                    self.fetch_latest_history();
                     self.refresh_live_stories(None);
                 } else if error {
                     self.login_secret.borrow_mut().take();
@@ -2936,7 +2962,6 @@ impl Ui {
                 drop(s);
                 self.apply_local_contact_names();
                 self.clear_contact_requests(&resolved);
-                if self.online.get() { self.queue_history(); }
                 self.refresh_contact_access();
                 self.refresh_live_stories(None);
             }
@@ -2989,13 +3014,12 @@ impl Ui {
                 drop(state);
                 if active && self.pages.visible_child_name().as_deref() == Some("chat") {
                     self.show_chat();
-                    if presence.joined {
-                        self.load_history(true);
-                    }
                     self.sync_participants();
                 }
                 if presence.joined {
-                    self.queue_history();
+                    if active {
+                        self.fetch_latest_history();
+                    }
                     self.release_upload_captions();
                 }
             }
@@ -3143,12 +3167,24 @@ impl Ui {
                         }
                         Ok(())
                     })
-                    .and_then(|_| self.store.reconcile_actions(owner, &peer).map(|_| ()))
                     .is_ok();
                 if saved {
-                    self.sync_actions(owner, &peer);
-                    if self.state.borrow().current().jid == peer {
-                        self.render_messages(false);
+                    // Alias arrival is common during decryption. Reconcile only if these
+                    // aliases can resolve a stored action; otherwise avoid rescanning the
+                    // conversation and rebuilding its loaded message window.
+                    let reconciled = self.store.actions_touch(owner, &peer, &id)
+                        && self.store.reconcile_actions(owner, &peer).unwrap_or(false);
+                    if reconciled {
+                        self.sync_actions(owner, &peer);
+                        if self.state.borrow().current().jid == peer {
+                            self.render_messages(false);
+                        }
+                    } else if self.state.borrow().current().jid == peer
+                        && let Some(message) = self.store.message(owner, &peer, &id)
+                        && let Some(loaded) = self.state.borrow_mut().current_mut()
+                            .messages.iter_mut().find(|loaded| loaded.id == id)
+                    {
+                        *loaded = message;
                     }
                 }
                 // The scoped update above is already durable; do not rewrite the loaded history.
@@ -3341,10 +3377,24 @@ impl Ui {
             ) && !message.own
                 && !historical
                 && !visible;
-            let saved = self
-                .store
-                .record_action(owner, &peer, &message, &message.delivery)
+            let recorded = self.store.record_action(owner, &peer, &message, &message.delivery);
+            if historical
+                && matches!(&recorded, Err(rusqlite::Error::InvalidQuery))
+                && self.startup_archive_item(&peer, &message.aliases)
+            {
+                // Validation still rejects the action. Treat only this startup archive
+                // item as handled so it cannot poison the remaining page.
+                eprintln!("Monogram startup history: skipped a rejected message action");
+                self.archive_saved(&peer, &message.aliases, true);
+                return true;
+            }
+            let saved = recorded
                 .and_then(|_| self.store.reconcile_actions(owner, &peer).map(|_| ()))
+                .map_err(|error| {
+                    // SQLite error codes are useful without logging SQL, addresses or content.
+                    eprintln!("Monogram message action save failed: {:?}", error.sqlite_error_code());
+                    error
+                })
                 .is_ok();
             if saved {
                 if !historical && !message.own && !visible && self.preference("notifications",true)
@@ -3730,23 +3780,28 @@ impl Ui {
         self.history.set_visible(busy);
         self.history.set_spinning(busy);
     }
-    pub fn load_history(self: &Rc<Self>, initial: bool) {
+    pub(crate) fn sync_history(&self) {
+        let peer = self.state.borrow().current().jid.clone();
+        self.history_pages.borrow_mut().remove(&peer);
+        self.request_history_page(&peer, true);
+    }
+    fn fetch_latest_history(&self) {
         let state = self.state.borrow();
         if state.account.is_empty() {
             return;
         }
         let peer = state.current().jid.clone();
         drop(state);
-        if initial {
-            if !self.history_pages.borrow().contains_key(&peer) {
-                self.request_server_history(&peer);
-            }
-        } else {
-            self.history_edge(crate::history_window::Side::Older);
+        // Fetch the latest page once per connection, not the rest of the archive.
+        if !self.history_pages.borrow().contains_key(&peer) {
+            self.request_server_history(&peer);
         }
     }
     pub(crate) fn request_server_history(&self, peer: &str) {
-        if !self.online.get() || self.history_pending.borrow().contains(peer) {
+        self.request_history_page(peer, false);
+    }
+    fn request_history_page(&self, peer: &str, catch_up: bool) {
+        if peer.is_empty() || !self.online.get() || self.history_pending.borrow().contains(peer) {
             return;
         }
         if self
@@ -3763,7 +3818,7 @@ impl Ui {
             Some((before, false)) => before.clone(),
             None => String::new(),
         };
-        if !self.start_history(peer, before.is_empty()) {
+        if !self.start_history(peer, before.is_empty(), catch_up) {
             self.notice("Could not read local history progress");
             return;
         }
@@ -3785,11 +3840,134 @@ impl Ui {
             if default { "true" } else { "false" },
         ) == "true"
     }
+    pub fn quit(&self) {
+        self.quitting.set(true);
+        if let Some(app) = self.window.application() {
+            app.quit();
+        }
+    }
 }
 
 #[cfg(test)]
 mod blade_todo_tests {
     use super::*;
+    #[test]
+    #[ignore = "requires a private GTK display and D-Bus"]
+    fn connecting_fetches_selected_chat_latest_page_without_sweeping_or_backfilling() {
+        adw::init().unwrap();
+        let app = adw::Application::builder().application_id("com.negzero.LatestPage")
+            .flags(gio::ApplicationFlags::NON_UNIQUE).build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let ui = Ui::new(&app, true);
+        let (owner, peer) = ("me@example.org", "bob@example.org");
+        ui.store.save_account(&Account { jid: owner.into(), host: String::new(),
+            port: 5222, direct_tls: false }).unwrap();
+        let chat = Chat { jid: peer.into(), id: "bob".into(), ..Default::default() };
+        *ui.state.borrow_mut() = State::live(owner, vec![chat.clone()]);
+        ui.state.borrow_mut().chat_for("other@example.org");
+        ui.store.save_chat_message(owner, &chat, Some(&Message {
+            id: "cached".into(), timestamp: "2026-01-01T00:00:00Z".into(),
+            ..Default::default()
+        })).unwrap();
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        *ui.session.borrow_mut() = Some(Session::fixture_channel(tx));
+        ui.backend_event(ui.generation.get(), owner, BackendEvent::Status {
+            online: true, error: false, text: "Connected".into(),
+        });
+        let requests: Vec<_> = std::iter::from_fn(|| commands.try_recv().ok())
+            .filter_map(|c| match c { Command::History {peer, before} => Some((peer, before)), _ => None })
+            .collect();
+        assert_eq!(requests, vec![(peer.into(), String::new())],
+            "connection must fetch the selected chat, not every conversation");
+        ui.resume_current_chat();
+        assert!(!std::iter::from_fn(|| commands.try_recv().ok())
+            .any(|c| matches!(c, Command::History {..})), "do not duplicate the pending page");
+        let rejected = Message {
+            id: "invalid-action".into(), sender: "unrelated@example.org".into(),
+            aliases: vec!["archive:invalid".into()],
+            action: Some(crate::message_actions::Action::Correct { target: "cached".into() }),
+            ..Default::default()
+        };
+        ui.backend_event(ui.generation.get(), owner, BackendEvent::ArchiveEntry {
+            peer: peer.into(), alias: "archive:invalid".into(), stamp: rejected.timestamp.clone(),
+        });
+        assert!(ui.receive_message(owner, peer.into(), rejected.clone(), true, None),
+            "startup should discard a rejected archived action without failing the page");
+        let count: i64 = ui.store.db.query_row("SELECT count(*) FROM action_events", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0, "discarded actions must never be applied");
+        assert!(!ui.receive_message(owner, peer.into(), rejected.clone(), false, None),
+            "live actions must keep normal error handling");
+        let received = Message { id: "newest".into(), text: "new message".into(),
+            timestamp: "2026-01-02T00:00:00Z".into(),
+            aliases: vec!["archive:newest".into()], ..Default::default() };
+        ui.backend_event(ui.generation.get(), owner, BackendEvent::ArchiveEntry {
+            peer: peer.into(), alias: "archive:newest".into(), stamp: received.timestamp.clone(),
+        });
+        assert!(ui.receive_message(owner, peer.into(), received, true, None));
+        assert_eq!(ui.store.message(owner, peer, "newest").unwrap().text, "new message");
+        ui.backend_event(ui.generation.get(), owner, BackendEvent::History {
+            peer: peer.into(), before: "older".into(), complete: false, error: false,
+        });
+        assert!(!ui.history_pending.borrow().contains(peer));
+        assert_eq!(ui.history_pages.borrow().get(peer).unwrap().0, "older");
+        assert!(!std::iter::from_fn(|| commands.try_recv().ok())
+            .any(|c| matches!(c, Command::History {..})), "older pages require scrolling");
+        ui.request_server_history(peer);
+        assert!(matches!(commands.try_recv(),
+            Ok(Command::History {peer: p, before}) if p == peer && before == "older"));
+        ui.backend_event(ui.generation.get(), owner, BackendEvent::ArchiveEntry {
+            peer: peer.into(), alias: "archive:invalid".into(), stamp: rejected.timestamp.clone(),
+        });
+        assert!(!ui.receive_message(owner, peer.into(), rejected, true, None),
+            "scroll-requested archive pages must keep normal error handling");
+        ui.backend_event(ui.generation.get(), owner, BackendEvent::Status {
+            online: false, error: false, text: "Disconnected".into(),
+        });
+        ui.backend_event(ui.generation.get(), owner, BackendEvent::Status {
+            online: true, error: false, text: "Connected".into(),
+        });
+        let rejected = Message {
+            sender: "unrelated@example.org".into(), aliases: vec!["archive:reconnect".into()],
+            action: Some(crate::message_actions::Action::Correct { target: "cached".into() }),
+            ..Default::default()
+        };
+        ui.archive_entry(peer, "archive:reconnect".into(), rejected.timestamp.clone());
+        assert!(!ui.receive_message(owner, peer.into(), rejected, true, None),
+            "reconnecting later is not startup");
+    }
+    #[test]
+    #[ignore = "requires a private GTK display and D-Bus"]
+    fn startup_archive_database_failures_are_not_ignored() {
+        adw::init().unwrap();
+        let app = adw::Application::builder().application_id("com.negzero.StartupSaveFailure")
+            .flags(gio::ApplicationFlags::NON_UNIQUE).build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let ui = Ui::new(&app, true);
+        let (owner, peer) = ("me@example.org", "bob@example.org");
+        ui.store.save_account(&Account { jid: owner.into(), host: String::new(),
+            port: 5222, direct_tls: false }).unwrap();
+        *ui.state.borrow_mut() = State::live(owner, vec![
+            Chat { jid: peer.into(), id: "bob".into(), ..Default::default() }
+        ]);
+        let (tx, _commands) = tokio::sync::mpsc::unbounded_channel();
+        *ui.session.borrow_mut() = Some(Session::fixture_channel(tx));
+        ui.backend_event(ui.generation.get(), owner, BackendEvent::Status {
+            online: true, error: false, text: "Connected".into(),
+        });
+        ui.store.db.execute_batch("CREATE TRIGGER reject_action BEFORE INSERT ON action_events
+            BEGIN SELECT RAISE(FAIL,'disk full'); END;").unwrap();
+        let action = Message {
+            sender: peer.into(), aliases: vec!["archive:failed".into()],
+            action: Some(crate::message_actions::Action::Correct { target: "original".into() }),
+            ..Default::default()
+        };
+        ui.archive_entry(peer, "archive:failed".into(), action.timestamp.clone());
+        assert!(!ui.receive_message(owner, peer.into(), action, true, None));
+        ui.finish_history(peer.into(), "failed".into(), true, false);
+        assert!(!ui.history_pending.borrow().contains(peer));
+        let count: i64 = ui.store.db.query_row("SELECT count(*) FROM archive_coverage", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0, "a real save failure must not advance the checkpoint");
+    }
     #[test]
     #[ignore = "requires a private GTK display and D-Bus"]
     fn archive_bridge_continues_across_cached_history() {
@@ -3812,7 +3990,7 @@ mod blade_todo_tests {
         let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
         *ui.session.borrow_mut() = Some(Session::fixture_channel(tx));
         ui.online.set(true);
-        ui.request_server_history(peer);
+        ui.sync_history();
         assert!(matches!(commands.try_recv(), Ok(Command::History {before, ..}) if before.is_empty()));
         let start = Instant::now();
         for n in 51..=100 {
@@ -3827,7 +4005,8 @@ mod blade_todo_tests {
         ui.backend_event(ui.generation.get(), owner, BackendEvent::History {
             peer: peer.into(), before: "51".into(), complete: false, error: false,
         });
-        assert!(matches!(commands.try_recv(), Ok(Command::History {before, ..}) if before == "51"));
+        assert!(matches!(commands.try_recv(), Ok(Command::History {before, ..}) if before == "51"),
+            "explicit sync should continue across a gap");
         let entry = |n| ui.backend_event(ui.generation.get(), owner, BackendEvent::ArchiveEntry {
             peer: peer.into(), alias: format!("archive:{n}"), stamp: message(n).timestamp,
         });
@@ -3863,9 +4042,9 @@ mod blade_todo_tests {
         ui.history_pages.borrow_mut().clear();
         ui.archive_sync.take();
         ui.state.borrow_mut().chat_for("other@example.org");
-        ui.queue_history();
+        ui.request_server_history(peer);
         assert!(matches!(commands.try_recv(), Ok(Command::History {peer: p, ..}) if p == peer));
-        assert!(commands.try_recv().is_err(), "only one background request at a time");
+        assert!(commands.try_recv().is_err());
         entry(101);
         save(101);
         ui.store.db.execute_batch("CREATE TRIGGER reject_message BEFORE INSERT ON messages
@@ -3874,9 +4053,9 @@ mod blade_todo_tests {
         save(102);
         finish("101", false);
         assert_eq!(head().as_deref(), Some("archive:101"), "failed save advanced the checkpoint");
-        assert!(matches!(commands.try_recv(), Ok(Command::History {peer: p, ..}) if p == "other@example.org"));
+        assert!(commands.try_recv().is_err(), "must not sweep other chats");
         ui.store.db.execute_batch("DROP TRIGGER reject_message").unwrap();
-        ui.load_history(true);
+        ui.request_server_history(peer);
         assert!(matches!(commands.try_recv(), Ok(Command::History {before, ..}) if before.is_empty()));
         entry(102);
         save(102);
@@ -3895,6 +4074,8 @@ mod blade_todo_tests {
                 ui.backend_event(ui.generation.get(), owner, event);
             }
         };
+        ui.request_server_history(other);
+        assert!(matches!(commands.try_recv(), Ok(Command::History {peer: p, ..}) if p == other));
         page(20, false);
         assert!(commands.try_recv().is_err());
         ui.request_server_history(other);
@@ -3906,6 +4087,20 @@ mod blade_todo_tests {
         ).unwrap();
         assert_eq!(coverage, ("archive:20".into(), "10".into(), true));
         assert_eq!(ui.state.borrow_mut().chat_for(other).unread, 0);
+        // An alias replay must not replace unrelated in-memory messages.
+        let mut pending = message(103);
+        pending.text = "pending send".into();
+        ui.state.borrow_mut().chat_for(peer).messages = vec![message(1), pending];
+        ui.backend_event(ui.generation.get(), owner, BackendEvent::CryptoAliases {
+            peer: peer.into(), id: "m1".into(), own: false,
+            aliases: vec!["origin:restored".into()], markable_id: String::new(),
+            legacy_sticker: false, legacy_reply: None,
+        });
+        let state = ui.state.borrow();
+        let rows = &state.current().messages;
+        assert!(rows[0].aliases.iter().any(|a| a == "origin:restored"));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].text, "pending send");
     }
     #[test]
     fn reaction_notifications_ignore_duplicates_and_removals() {
@@ -4133,7 +4328,13 @@ mod folder_empty_tests {
         assert!(ui.chat_stack.is_transition_running(),"empty destinations still slide");settle(300);assert!(empty.height()>100);
         ui.set_folder("All");assert!(ui.chat_stack.is_transition_running(),"leaving an empty folder still slides");settle(300);
         ui.search.set_text("no-such-conversation-fixture");ui.refresh_chats(Some(true));
-        let empty=ui.chat_stack.visible_child().unwrap().downcast::<adw::StatusPage>().unwrap();assert_eq!(empty.title(),"No Results");settle(300);
+        let empty=ui.chat_stack.visible_child().unwrap().downcast::<adw::StatusPage>().unwrap();assert_eq!(empty.title(),"No Results");
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(3);
+        while ui.chat_stack.is_transition_running() && std::time::Instant::now()<deadline {
+            context.iteration(false);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        settle(30);
         assert_eq!(ui.chat_stack.pages().n_items(),1,"old transition pages are released");
         ui.preferences();settle(100);
         fn descendants(widget:&gtk::Widget,out:&mut Vec<gtk::Widget>){out.push(widget.clone());let mut child=widget.first_child();while let Some(w)=child {child=w.next_sibling();descendants(&w,out);}}

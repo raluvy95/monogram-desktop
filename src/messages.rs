@@ -9,6 +9,7 @@ use std::{
     rc::Rc,
     time::Duration,
 };
+const EDIT_MIN_CONTENT_HEIGHT: i32 = 24;
 #[derive(Default)]
 pub(crate) struct RenderedRows {
     scope: (String, String),
@@ -459,6 +460,12 @@ impl Ui {
         self.queue_message_scroll(position);
         true
     }
+    pub(crate) fn invalidate_link_preview_rows(self: &Rc<Self>) {
+        self.recent_timelines.borrow_mut().clear();
+        self.rendered_rows.borrow_mut().rows.clear();
+        self.render_messages(false);
+    }
+
     pub(crate) fn refresh_link_preview_rows(self: &Rc<Self>, url: &str) {
         let ids: Vec<_> = self
             .state
@@ -1098,7 +1105,10 @@ impl Ui {
                                 if let Some(inline)=inline.as_ref(){bubble.append(inline);}else{crate::formatting_ui::FormattedLabel::new(&l,rich.clone());bubble.append(&l);}
                                 bubble.append(&crate::preview_video::card(self, &preview));
                             }
-                        }else if let Some(inline)=inline{bubble.append(&inline);}else{bubble.append(&MessageText::with_rich(&l,&meta,rich.clone()));}
+                        }else{
+                            if let Some(inline)=inline{bubble.append(&inline);}else{bubble.append(&MessageText::with_rich(&l,&meta,rich.clone()));}
+                            if let Some(prompt)=self.link_preview_consent_prompt(&m){bubble.append(&prompt);}
+                        }
                         }
                     }
                 }
@@ -1729,13 +1739,19 @@ impl Ui {
         let live = !self.state.borrow().account.is_empty();
         // Restoring focus from the search field must not select the message.
         let mut selections = Vec::new();
+        let mut selected_text: Option<String> = None;
         let mut pending = vec![parent.clone().upcast::<gtk::Widget>()];
         while let Some(widget) = pending.pop() {
             if let Some(label) = widget
                 .downcast_ref::<gtk::Label>()
                 .filter(|label| label.is_selectable())
             {
-                selections.push((label.downgrade(), label.selection_bounds().unwrap_or((0, 0))));
+                let bounds = label.selection_bounds().unwrap_or((0, 0));
+                if bounds.0 != bounds.1 && selected_text.is_none() {
+                    let (start, end) = (bounds.0.min(bounds.1).max(0) as usize, bounds.0.max(bounds.1).max(0) as usize);
+                    selected_text = Some(label.text().chars().skip(start).take(end - start).collect());
+                }
+                selections.push((label.downgrade(), bounds));
             }
             let mut child = widget.first_child();
             while let Some(widget) = child {
@@ -1801,6 +1817,11 @@ impl Ui {
         if !message.own && !live {
             choices.push(("dialog-warning-symbolic", "Report", "report"))
         }
+        if selected_text.as_deref().is_some_and(|text| !text.trim().is_empty())
+            || !message.content_text().trim().is_empty()
+        {
+            choices.push(("find-location-symbolic", "Translate", "translate"));
+        }
         choices.push(("info-outline-symbolic", "Message Details", "details"));
         for (icon, title, action) in choices {
             let b = gtk::Button::new();
@@ -1811,7 +1832,7 @@ impl Ui {
             l.set_hexpand(true);
             line.append(&l);
             b.set_child(Some(&line));
-            self.menu_callback(&b, &pop, id, action);
+            self.menu_callback(&b, &pop, id, action, selected_text.clone());
             items.append(&b)
         }
         action_menu.append(&items);
@@ -1827,7 +1848,7 @@ impl Ui {
             ("mail-forward-symbolic", "Forward", "forward"),
         ] {
             let b = icon_button(icon, title);
-            self.menu_callback(&b, &pop, id, action);
+            self.menu_callback(&b, &pop, id, action, selected_text.clone());
             tools.append(&b)
         }
         action_menu.append(&tools);
@@ -1858,6 +1879,7 @@ impl Ui {
         pop: &gtk::Popover,
         id: &str,
         action: &'static str,
+        selected_text: Option<String>,
     ) {
         let weak = Rc::downgrade(self);
         let p = pop.downgrade();
@@ -1905,6 +1927,15 @@ impl Ui {
                     "retry" => ui.retry(&id),
                     "details" => ui.message_details(&m),
                     "report" => ui.notice("Local preview — no report was sent"),
+                    "translate" => {
+                        let text = selected_text.clone().unwrap_or_else(|| m.content_text());
+                        let provider = crate::translation::Provider::from_pref(
+                            &ui.store.pref(crate::translation::PREF_KEY, "libretranslate"),
+                        );
+                        if let Err(error) = crate::translation::launch(provider, &text) {
+                            ui.notice(error);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1937,6 +1968,11 @@ impl Ui {
         else {
             return;
         };
+        let editing_size = (bubble.width(), bubble.height());
+        bubble
+            .parent()
+            .and_downcast::<MessageBubbleLimit>()
+            .map(|limit| limit.set_editing_size(editing_size.0, editing_size.1));
         clear(&bubble);bubble.add_css_class("message-editing");bubble.remove_css_class("emoji-only");
         let editor = gtk::TextView::builder()
             .wrap_mode(gtk::WrapMode::WordChar)
@@ -1956,7 +1992,7 @@ impl Ui {
         editor.buffer().set_text(&initial.body);
         crate::formatting_ui::restore_editor_formatting(&editor,&edit_spoiler,Some(&initial));
         let scroll = scroll(&editor);
-        scroll.set_min_content_height(60);
+        scroll.set_min_content_height(EDIT_MIN_CONTENT_HEIGHT);
         bubble.append(&scroll);
         let actions = bx(false, 6);
         actions.set_halign(gtk::Align::End);
@@ -2035,6 +2071,11 @@ impl Ui {
 #[cfg(test)]
 mod action_command_tests {
     use super::*;
+
+    #[test]
+    fn edit_editor_uses_single_line_minimum_height() {
+        assert_eq!(EDIT_MIN_CONTENT_HEIGHT, 24);
+    }
 
     #[test]
     fn action_commands_preserve_body_and_match_exact_prefixes() {

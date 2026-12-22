@@ -301,6 +301,9 @@
 .message-bubble.document-bubble { padding: 8px 10px 6px; }
 .document-attachment { margin-bottom: 6px; }
 .document-attachment button { padding: 4px 8px; min-height: 24px; }
+/* Compact media cards need an inset and a timestamp lane below their controls.
+ * Keep this on the row so it disappears when the card yields to a preview. */
+.media-bubble .download-card { padding: 8px 8px 2em; margin-bottom: 0; }
 
 .emoji-completion-popover > contents { border-radius: 18px; padding: 6px; }
 .emoji-completion-list { background: transparent; border-radius: 12px; }

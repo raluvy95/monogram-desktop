@@ -13,7 +13,7 @@ const SID: &str = "urn:xmpp:sid:0";
 const DELAY: &str = "urn:xmpp:delay";
 const STANZAS: &str = "urn:ietf:params:xml:ns:xmpp-stanzas";
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Presence {
     pub jid: String,
     pub joined: bool,

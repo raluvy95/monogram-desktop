@@ -568,7 +568,7 @@ fn outgoing_content(peer: &str, message: &Message, quote: &str) -> Element {
     crate::packs::decorate_inline(&mut root, message);
     root
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum BackendEvent {
     StoriesChanged { owner: String },
     Read {
@@ -1128,20 +1128,63 @@ impl Session {
         events: mpsc::Sender<Envelope>,
         choices: Vec<crate::rooms::LocalBookmark>,
     ) -> Self {
-        let (tx, mut rx) = channel::unbounded_channel();
+        let (tx, rx) = channel::unbounded_channel();
         let (cancel, stopped) = tokio::sync::oneshot::channel();
-        let network = tx.clone();
         thread::Builder::new().name("monogram-xmpp".into()).spawn(move||{
             let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build().expect("network runtime");
-            runtime.block_on(async move{ tokio::select! { _ = stopped => {}, _ = async move {
-                let owner=config.jid.clone();let emit=|e|{let _=events.send((generation,owner.clone(),e));};
+            runtime.block_on(async move {
+                let (backend_tx, mut backend_rx) = channel::unbounded_channel();
+                let (client_wire_tx, client_wire_rx) = channel::unbounded_channel::<String>();
+                let (service_wire_tx, service_wire_rx) = channel::unbounded_channel::<String>();
+                let network = backend_tx.clone();
+                let (service_events_tx, service_events_rx) = mpsc::channel::<Envelope>();
+                let (stop_events, stop_events_rx) = mpsc::channel::<()>();
+                let event_wire_tx = service_wire_tx.clone();
+                let event_pump = thread::Builder::new().name("monogram-wire-events".into()).spawn(move|| {
+                    let forward = |(generation, owner, event)| {
+                        if let Ok(text) = crate::wire::encode_event(generation, owner, event) {
+                            let _ = event_wire_tx.send(text);
+                        }
+                    };
+                    loop {
+                        match service_events_rx.recv_timeout(Duration::from_millis(10)) {
+                            Ok(event) => forward(event),
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        }
+                        if stop_events_rx.try_recv().is_ok() {
+                            while let Ok(event) = service_events_rx.try_recv() {
+                                forward(event);
+                            }
+                            break;
+                        }
+                    }
+                }).expect("wire event thread");
+                let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+                let client_bridge = tokio::spawn(crate::wire::run_client_bridge(
+                    rx,
+                    client_wire_tx,
+                    service_wire_rx,
+                    events,
+                    Some(ready_tx),
+                ));
+                let service_bridge = tokio::spawn(crate::wire::run_service_bridge(
+                    backend_tx.clone(),
+                    client_wire_rx,
+                    service_wire_tx,
+                ));
+                if ready_rx.await.is_err() {
+                    return;
+                }
+                tokio::select! { _ = stopped => {}, _ = async move {
+                let owner=config.jid.clone();let emit=|e|{let _=service_events_tx.send((generation,owner.clone(),e));};
                 let Ok(_jid)=bare(&config.jid)else{emit(BackendEvent::Status{online:false,error:true,text:"Invalid XMPP address".into()});return};
                 let mut client = Client::new(config, password);
-                let crypto=modern::Handle::start(owner.clone(),generation,network.clone(),events.clone());
-                let legacy=legacy::service::Handle::start(owner.clone(),generation,network.clone(),events.clone());
-                let pq=pq::Handle::start(owner.clone(),generation,network.clone(),events.clone());
-                let contacts=crate::contact_access::Manager::new(owner.clone(),generation,events.clone()).await;
-                let blocking=crate::blocking::Manager::new(owner.clone(),generation,events.clone()).await;
+                let crypto=modern::Handle::start(owner.clone(),generation,network.clone(),service_events_tx.clone());
+                let legacy=legacy::service::Handle::start(owner.clone(),generation,network.clone(),service_events_tx.clone());
+                let pq=pq::Handle::start(owner.clone(),generation,network.clone(),service_events_tx.clone());
+                let contacts=crate::contact_access::Manager::new(owner.clone(),generation,service_events_tx.clone()).await;
+                let blocking=crate::blocking::Manager::new(owner.clone(),generation,service_events_tx.clone()).await;
                 let _blocking_lifecycle=blocking.lifecycle();
                 let mut contact_queries=HashMap::<String,(u64,std::time::Instant,u64)>::new();
                 let mut displayed_policy=crate::read_markers::load_policy(&owner).await;
@@ -1160,7 +1203,7 @@ impl Session {
                 let mut crypto_ready=false;let mut legacy_ready=false;let mut pq_ready=false;let mut online=false;let mut mam:HashMap<String,archive::Page>=HashMap::new();let mut timer=tokio::time::interval(Duration::from_secs(1));let mut handshake=std::time::Instant::now();
                 emit(BackendEvent::Status{online:false,error:false,text:"Connecting…".into()});
                 loop{tokio::select!{
-                    command=rx.recv()=>{match command{
+                    command=backend_rx.recv()=>{match command{
                         None=>break,
                         Some(Command::StoriesFetch{peer,reply})=>{
                             if !online{let _=reply.send(Err(crate::stories::Error::Request(crate::iq::Error::Closed)));continue}
@@ -1732,7 +1775,13 @@ impl Session {
                 }}
                 preview_epoch.send_modify(|epoch|*epoch=epoch.wrapping_add(1));for (_,job) in preview_jobs.drain(){finish_preview_history(&mut preview_active,job,false);}preview_active.clear();contacts.disconnect();blocking.disconnect();contact_queries.clear();room_jobs.disconnect();iq.disconnect();
                 let _=tokio::time::timeout(Duration::from_secs(2),client.send_end()).await;
-            } => {} } });
+            } => {} }
+                let _ = stop_events.send(());
+                let _ = tokio::task::spawn_blocking(move || event_pump.join()).await;
+                service_bridge.abort();
+                let _ = service_bridge.await;
+                let _ = client_bridge.await;
+            });
         }).expect("network thread");
         Self {
             tx,

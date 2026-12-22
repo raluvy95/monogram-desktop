@@ -288,10 +288,13 @@ mod tests {
         let message=Message{id:"wide-reply".into(),text:"i did".into(),own:true,reply:"ralu · btw install github-cli...".into(),reply_id:original.id.clone(),..Default::default()};
         ui.state.borrow_mut().account.clear();
         ui.state.borrow_mut().current_mut().group=false;ui.state.borrow_mut().current_mut().messages=vec![original.clone(),message];
-        ui.window.set_default_size(1400,800);ui.window.present();ui.render_messages(true);
-        let context=glib::MainContext::default();let deadline=Instant::now()+Duration::from_millis(350);while Instant::now()<deadline{context.iteration(false);std::thread::sleep(Duration::from_millis(1));}
+        ui.window.set_default_size(1400,800);ui.window.present();ui.render_messages_at(crate::messages::ScrollTarget::Bottom);
+        let context=glib::MainContext::default();let deadline=Instant::now()+Duration::from_secs(3);while !ui.bubbles.borrow().contains_key("wide-reply") && Instant::now()<deadline{context.iteration(false);std::thread::sleep(Duration::from_millis(1));}
         fn quote(widget:&gtk::Widget)->Option<gtk::Label>{if let Some(label)=widget.downcast_ref::<gtk::Label>().filter(|w|w.has_css_class("reply-preview")){return Some(label.clone());}let mut c=widget.first_child();while let Some(w)=c{c=w.next_sibling();if let Some(found)=quote(&w){return Some(found);}}None}
-        let bubble=ui.bubbles.borrow().get("wide-reply").unwrap().clone();let snippet=quote(&bubble).unwrap();let contents=snippet.parent().unwrap().parent().unwrap();let row=contents.parent().unwrap();
+        let bubble=ui.bubbles.borrow().get("wide-reply").expect("reply rendered").clone();let snippet=quote(&bubble).expect("reply snippet exists");
+        let deadline=Instant::now()+Duration::from_secs(3);
+        while !snippet.text().contains("(as known as gh)") && Instant::now()<deadline {context.iteration(false);std::thread::sleep(Duration::from_millis(1));}
+        let contents=snippet.parent().unwrap().parent().unwrap();let row=contents.parent().unwrap();
         eprintln!("Reply quote: text={}px, content={}px, row={}px",snippet.width(),contents.width(),row.width());
         assert!(snippet.width()>=row.width()-2,"Quote left {}px unused",row.width()-snippet.width());
         assert!(snippet.layout().line_count()<=2);

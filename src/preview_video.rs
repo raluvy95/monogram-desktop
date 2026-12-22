@@ -6,9 +6,10 @@
 //! hands the final address to the player, which streams it: no copy on disk, and playback starts
 //! at once. The player still refuses every network address it finds *inside* a media file.
 use crate::{
+    link_preview_sources::{Action, Rules},
     link_preview_ui::link_preview_card_with,
-    link_previews::{Media, Preview, Thumbnail, safe_url},
-    platform_media::{platform_media_host, resolve_stream},
+    link_previews::{Media, Permit, Preview, Thumbnail, safe_url},
+    platform_media::{platform_media_host, resolve_stream_with_sources},
     ui::Ui,
     video_ui::Playback,
 };
@@ -28,6 +29,11 @@ fn streamable(media: &Media) -> Option<Url> {
     platform_media_host(url.host_str()?).then_some(url)
 }
 
+/// An explicit Play action does not grant consent to a blocked or unapproved source.
+fn source_allowed(rules: &Rules, url: &Url) -> bool {
+    rules.action(url.as_str()) == Action::Allow
+}
+
 /// The preview card: its large picture opens in the picture viewer when clicked, and a play
 /// button sits under it when its video can be streamed.
 pub(crate) fn card(ui: &Rc<Ui>, preview: &Preview) -> gtk::Widget {
@@ -39,7 +45,10 @@ pub(crate) fn card(ui: &Rc<Ui>, preview: &Preview) -> gtk::Widget {
             }
         })
     };
-    let owner = ui.state.borrow().account.clone();
+    let (owner, peer) = {
+        let state = ui.state.borrow();
+        (state.account.clone(), state.current().jid.clone())
+    };
     let card = link_preview_card_with(preview, Some(view), Some(&owner));
     let Some((media, url)) = preview
         .media
@@ -48,6 +57,9 @@ pub(crate) fn card(ui: &Rc<Ui>, preview: &Preview) -> gtk::Widget {
     else {
         return card.upcast();
     };
+    if !source_allowed(&Rules::load(&ui.store, &owner), &url) {
+        return card.upcast();
+    }
     let column = gtk::Box::new(gtk::Orientation::Vertical, 4);
     column.append(&card);
     let label = adw::ButtonContent::builder()
@@ -75,20 +87,48 @@ pub(crate) fn card(ui: &Rc<Ui>, preview: &Preview) -> gtk::Widget {
         .round()
         .clamp(120., 480.) as i32;
     let (stage, label) = (stage.downgrade(), label.downgrade());
+    let weak = Rc::downgrade(ui);
     play.connect_clicked(move |button| {
+        let Some(ui) = weak.upgrade().filter(|ui| {
+            let state = ui.state.borrow();
+            state.account == owner && state.current().jid == peer
+        }) else {
+            return;
+        };
+        let rules = Rules::load(&ui.store, &owner);
+        if !source_allowed(&rules, &url) {
+            button.set_visible(false);
+            return;
+        }
+        let Some(permit) = ui.link_preview_media_permit() else { return };
         button.set_sensitive(false);
         if let Some(label) = label.upgrade() {
             label.set_label("Loading…");
         }
         let (button, stage, label, url) = (button.downgrade(), stage.clone(), label.clone(), url.clone());
+        let (weak, owner, peer) = (weak.clone(), owner.clone(), peer.clone());
         glib::spawn_future_local(async move {
-            let player = open(url).await;
+            let resolved = open(url.clone(), permit).await;
+            let Some(ui) = weak.upgrade().filter(|ui| {
+                let state = ui.state.borrow();
+                state.account == owner && state.current().jid == peer
+            }) else {
+                return;
+            };
             // The message may have scrolled away or been removed while the address was resolved.
             let (Some(button), Some(stage), Some(label)) = (button.upgrade(), stage.upgrade(), label.upgrade())
             else {
                 return;
             };
-            let Some(player) = player else {
+            let rules = Rules::load(&ui.store, &owner);
+            if !source_allowed(&rules, &url)
+                || resolved.as_ref().is_some_and(|resolved| !source_allowed(&rules, resolved))
+            {
+                button.set_sensitive(true);
+                button.set_visible(false);
+                return;
+            }
+            let Some(player) = resolved.and_then(|resolved| Playback::streaming(resolved.as_str())) else {
                 label.set_label("Video unavailable. Try again");
                 button.set_sensitive(true);
                 return;
@@ -111,18 +151,18 @@ pub(crate) fn card(ui: &Rc<Ui>, preview: &Preview) -> gtk::Widget {
     column.upcast()
 }
 
-/// Resolves `url` with this app's own address checks and starts the player on the result.
-async fn open(url: Url) -> Option<Rc<Playback>> {
+/// Resolves `url` under a revocable source permit; the caller rechecks rules before playback.
+async fn open(url: Url, permit: Permit) -> Option<Url> {
     let (reply, receive) = tokio::sync::oneshot::channel();
     crate::link_preview_logic::executor().spawn(async move {
-        let _ = reply.send(resolve_stream(&url).await);
+        let _ = reply.send(resolve_stream_with_sources(&url, &permit).await);
     });
     let resolved = receive.await.ok().flatten()?;
     // Clapper must be set up on a worker before the first player is made.
     if !gtk::gio::spawn_blocking(crate::video_ui::initialize).await.ok()? {
         return None;
     }
-    Playback::streaming(resolved.as_str())
+    Some(resolved)
 }
 
 #[cfg(test)]
@@ -131,6 +171,20 @@ mod tests {
 
     fn media(url: &str, mime: &str) -> Media {
         Media { url: url.into(), mime: mime.into(), width: 720, height: 850 }
+    }
+
+    #[test]
+    fn playback_source_requires_allow_even_for_cached_platform_media() {
+        use crate::link_preview_sources::{Action, Rules};
+        let video = Url::parse("https://video.twimg.com/a.mp4").unwrap();
+        let mut rules = Rules::default();
+        assert!(source_allowed(&rules, &video));
+        rules.set("video.twimg.com", Action::Block).unwrap();
+        assert!(!source_allowed(&rules, &video));
+        rules.set("video.twimg.com", Action::Ask).unwrap();
+        assert!(!source_allowed(&rules, &video));
+        let unknown = Url::parse("https://unknown.example/a.mp4").unwrap();
+        assert!(!source_allowed(&Rules::default(), &unknown));
     }
 
     #[test]
@@ -162,7 +216,7 @@ mod tests {
         });
         let url = Url::parse("https://video.twimg.com/amplify_video/2129503281559068673/vid/avc1/720x850/AqZu5gV2gu_TNxgg.mp4?tag=29").unwrap();
         let resolved = crate::link_preview_logic::executor()
-            .block_on(resolve_stream(&url))
+            .block_on(crate::platform_media::resolve_stream(&url))
             .expect("the address resolves on X's own servers");
         let player = Playback::streaming(resolved.as_str()).expect("a player for the stream");
         player.media.set_muted(true);

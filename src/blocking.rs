@@ -19,7 +19,7 @@ const MAX: usize = 10_000;
 const BYTES: usize = 2 * 1024 * 1024;
 static CACHE_IO: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
 type Result<T> = std::result::Result<T, String>;
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Snapshot {
     pub jids: Option<Vec<String>>,
     pub fresh: bool,

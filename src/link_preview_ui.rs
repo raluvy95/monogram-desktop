@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use crate::{
+    link_preview_sources::{Action, Rules},
     link_previews::{Kind, Preview, Thumbnail},
+    model::Message,
     ui::Ui,
     widgets::*,
 };
 use adw::prelude::*;
 use gtk::{gio, glib};
-use std::{cell::Cell, rc::Rc};
+use std::{cell::{Cell, RefCell}, rc::Rc};
 
 const ARTICLE_THUMBNAIL: i32 = 88;
 const LARGE_THUMBNAIL_WIDTH: i32 = 320;
@@ -442,7 +444,213 @@ fn consent(
     dialog.present(Some(&ui.window));
 }
 
+fn consent_prompt_allowed(candidate: bool, action: Action, permissions: (bool, bool), encrypted: bool) -> bool {
+    candidate && action == Action::Ask && permissions.0 && (!encrypted || permissions.1)
+}
+
+fn consent_prompt_widgets(host: &str) -> (gtk::Box, gtk::Button, gtk::Button) {
+    let prompt = bx(true, 6);
+    let host = crate::text_safety::visible(host, 253);
+    let question = gtk::Label::new(Some(&format!("Load a preview from {host}?")));
+    question.set_xalign(0.);
+    question.set_wrap(true);
+    question.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    question.set_max_width_chars(40);
+    prompt.append(&question);
+    let actions = bx(false, 6);
+    let hide = gtk::Button::with_label("Keep Hidden");
+    let load = gtk::Button::with_label("Load Preview");
+    actions.append(&hide);
+    actions.append(&load);
+    prompt.append(&actions);
+    (prompt, load, hide)
+}
+
+const SOURCE_ACTIONS: [Action; 3] = [Action::Allow, Action::Ask, Action::Block];
+
+fn source_preferences_group() -> adw::PreferencesGroup {
+    adw::PreferencesGroup::builder()
+        .title("Sources")
+        .description("Allow permits automatic previews when link previews are enabled. Ask requires your approval for each message. Block hides previews. Unlisted websites use Ask.\n\nFetching a preview contacts the website and any allowed image hosts directly. Those hosts can see your IP address and the URL requested from them.")
+        .build()
+}
+
+fn source_combo_row(domain: &str, action: Action) -> adw::ComboRow {
+    adw::ComboRow::builder()
+        .title(domain)
+        .use_markup(false)
+        .model(&gtk::StringList::new(&["Allow", "Ask", "Block"]))
+        .selected(SOURCE_ACTIONS.iter().position(|choice| *choice == action).unwrap_or(1) as u32)
+        .build()
+}
+
+/// Rebuild only this dialog's source rows after an add, removal or defaults reset.
+/// Each callback reloads the durable rules, so another open dialog cannot be overwritten.
+fn refresh_source_rows(
+    ui: &Rc<Ui>,
+    owner: &str,
+    group: &adw::PreferencesGroup,
+    rows: &Rc<RefCell<Vec<adw::ComboRow>>>,
+) {
+    for row in rows.borrow_mut().drain(..) {
+        group.remove(&row);
+    }
+    for (domain, action) in Rules::load(&ui.store, owner).entries() {
+        let row = source_combo_row(&domain, action);
+        let changing = Rc::new(Cell::new(false));
+        let previous = Rc::new(Cell::new(row.selected()));
+        let weak = Rc::downgrade(ui);
+        let account = owner.to_owned();
+        let source = domain.clone();
+        row.connect_selected_notify(move |row| {
+            if changing.get() {
+                return;
+            }
+            let Some(ui) = weak.upgrade().filter(|ui| ui.state.borrow().account == account) else {
+                return;
+            };
+            let mut rules = Rules::load(&ui.store, &account);
+            let action = SOURCE_ACTIONS.get(row.selected() as usize).copied().unwrap_or(Action::Ask);
+            let result = rules.set(&source, action).and_then(|()| ui.set_link_preview_sources(rules));
+            if let Err(error) = result {
+                changing.set(true);
+                row.set_selected(previous.get());
+                changing.set(false);
+                ui.notice(&error);
+            } else {
+                previous.set(row.selected());
+            }
+        });
+        let remove = gtk::Button::from_icon_name("list-remove-symbolic");
+        remove.set_tooltip_text(Some("Remove Source"));
+        remove.update_property(&[gtk::accessible::Property::Label("Remove Source")]);
+        remove.set_valign(gtk::Align::Center);
+        row.add_suffix(&remove);
+        let weak = Rc::downgrade(ui);
+        let account = owner.to_owned();
+        let (weak_group, weak_rows) = (group.downgrade(), Rc::downgrade(rows));
+        remove.connect_clicked(move |_| {
+            let Some(ui) = weak.upgrade().filter(|ui| ui.state.borrow().account == account) else {
+                return;
+            };
+            let mut rules = Rules::load(&ui.store, &account);
+            rules.remove(&domain);
+            match ui.set_link_preview_sources(rules) {
+                Ok(()) => {
+                    if let (Some(group), Some(rows)) = (weak_group.upgrade(), weak_rows.upgrade()) {
+                        refresh_source_rows(&ui, &account, &group, &rows);
+                    }
+                }
+                Err(error) => ui.notice(&error),
+            }
+        });
+        group.add(&row);
+        rows.borrow_mut().push(row);
+    }
+}
+
 impl Ui {
+    pub(crate) fn link_preview_consent_prompt(self: &Rc<Self>, message: &Message) -> Option<gtk::Box> {
+        let url = crate::link_previews::candidate(message)?;
+        if !consent_prompt_allowed(
+            true,
+            self.link_preview_source_action(message),
+            self.link_preview_permissions(),
+            message.encrypted,
+        ) {
+            return None;
+        }
+        let url = crate::link_previews::safe_url(&url).ok()?;
+        let (prompt, load, hide) = consent_prompt_widgets(url.host_str()?);
+        let (owner, peer) = {
+            let state = self.state.borrow();
+            (state.account.clone(), state.current().jid.clone())
+        };
+        for (button, allow) in [(load, true), (hide, false)] {
+            let weak = Rc::downgrade(self);
+            let (owner, peer, message) = (owner.clone(), peer.clone(), message.clone());
+            button.connect_clicked(move |_| {
+                let Some(ui) = weak.upgrade().filter(|ui| {
+                    let state = ui.state.borrow();
+                    state.account == owner && state.current().jid == peer
+                }) else {
+                    return;
+                };
+                if let Err(error) = ui.set_link_preview_message_consent(&message, allow) {
+                    ui.notice(&error);
+                }
+            });
+        }
+        Some(prompt)
+    }
+
+    fn link_preview_sources_dialog(self: &Rc<Self>) {
+        let owner = self.state.borrow().account.clone();
+        if owner.is_empty() {
+            return;
+        }
+        let page = adw::PreferencesPage::new();
+        let sources = source_preferences_group();
+        let rows = Rc::new(RefCell::new(Vec::new()));
+        refresh_source_rows(self, &owner, &sources, &rows);
+        page.add(&sources);
+
+        let controls = adw::PreferencesGroup::builder()
+            .description("Unknown sources ask before loading. Add a domain to choose its behavior.")
+            .build();
+        let domain = adw::EntryRow::builder().title("Domain").build();
+        let add = gtk::Button::with_label("Add");
+        add.set_valign(gtk::Align::Center);
+        domain.add_suffix(&add);
+        controls.add(&domain);
+        let defaults = adw::ActionRow::builder().title("Built-in Defaults").build();
+        let restore = gtk::Button::with_label("Restore Defaults");
+        restore.set_valign(gtk::Align::Center);
+        defaults.add_suffix(&restore);
+        controls.add(&defaults);
+        page.add(&controls);
+
+        let weak = Rc::downgrade(self);
+        let account = owner.clone();
+        let (group, saved_rows, entry) = (sources.downgrade(), rows.clone(), domain.downgrade());
+        add.connect_clicked(move |_| {
+            let Some(ui) = weak.upgrade().filter(|ui| ui.state.borrow().account == account) else {
+                return;
+            };
+            let Some(entry) = entry.upgrade() else { return };
+            let mut rules = Rules::load(&ui.store, &account);
+            let result = rules.set(entry.text().as_str(), Action::Ask)
+                .and_then(|()| ui.set_link_preview_sources(rules));
+            match result {
+                Ok(()) => {
+                    entry.set_text("");
+                    if let Some(group) = group.upgrade() {
+                        refresh_source_rows(&ui, &account, &group, &saved_rows);
+                    }
+                }
+                Err(error) => ui.notice(&error),
+            }
+        });
+        let weak = Rc::downgrade(self);
+        let group = sources.downgrade();
+        restore.connect_clicked(move |_| {
+            let Some(ui) = weak.upgrade().filter(|ui| ui.state.borrow().account == owner) else {
+                return;
+            };
+            match ui.set_link_preview_sources(Rules::default()) {
+                Ok(()) => {
+                    if let Some(group) = group.upgrade() {
+                        refresh_source_rows(&ui, &owner, &group, &rows);
+                    }
+                }
+                Err(error) => ui.notice(&error),
+            }
+        });
+        // PreferencesPage provides its own scrolling; dialog supplies the native
+        // HeaderBar and ToolbarView and routes notices into the active dialog.
+        self.dialog("Preview Sources", &page, 560, 600);
+    }
+
     /// Account-scoped controls. Registration is intentionally deferred until
     /// the root worker lands the cache-backed permission hooks.
     pub(crate) fn link_preview_preferences(self: &Rc<Self>) -> adw::PreferencesGroup {
@@ -450,7 +658,7 @@ impl Ui {
         let group = adw::PreferencesGroup::builder()
             .title("Link Previews")
             .description(
-                "Off by default. When on, this device looks up links itself and attaches the preview to messages you send, so the people you write to see it without contacting the site. Previews that arrive with a message are always shown.",
+                "Off by default. When on, this device looks up permitted links itself and attaches previews to messages you send. Source rules also control previews that arrive with a message.",
             )
             .build();
         let automatic = adw::SwitchRow::builder()
@@ -470,6 +678,18 @@ impl Ui {
 
         let generation = self.generation.get();
         let owner = self.state.borrow().account.clone();
+        let source_owner = owner.clone();
+        let sources = crate::components::NavRow::new(
+            "network-server-symbolic",
+            "Sources",
+            Some("Choose which sites may load previews; unknown sources ask first"),
+        );
+        let weak = Rc::downgrade(self);
+        sources.connect_activated(move |_| {
+            if let Some(ui) = weak.upgrade().filter(|ui| ui.state.borrow().account == source_owner) {
+                ui.link_preview_sources_dialog();
+            }
+        });
         let enhanced_account = owner.clone();
         let enhanced_row = adw::SwitchRow::builder()
             .title("Enhanced Preview")
@@ -589,7 +809,7 @@ impl Ui {
             set_switch(row, &enhanced_changing, false);
             let dialog = adw::AlertDialog::builder()
                 .heading("Enable Enhanced Preview?")
-                .body("For X and Instagram posts this device loads the full-size picture from their media servers, which can see your IP address and when you read the message. To find the video of an X post it also asks fxtwitter.com (FxEmbed), a third-party service, which sees the post's address and your IP address. Videos play only when you press play. This applies only to messages from the moment you turn it on; earlier ones keep the preview they have.")
+                .body("For X and Instagram posts this device loads the full-size picture from their media servers, which can see your IP address and when you read the message. Finding an X post's video also requires allowing d.fxtwitter.com in Sources. That third-party service (FxEmbed) sees the post's address and your IP address. Videos play only when you press play. This applies only to messages from the moment you turn it on; earlier ones keep the preview they have.")
                 .build();
             dialog.add_responses(&[("cancel", "Cancel"), ("enable", "Enable")]);
             dialog.set_default_response(Some("cancel"));
@@ -607,6 +827,7 @@ impl Ui {
 
         group.add(&automatic);
         group.add(&encrypted_row);
+        group.add(&sources);
         group.add(&enhanced_row);
         group
     }
@@ -619,6 +840,188 @@ mod tests {
         inline_emoji_ui::InlineMessageText,
         packs::{InlineAsset, InlineEmoji, InlineRange},
     };
+
+    #[test]
+    fn consent_requires_a_candidate_ask_and_both_applicable_permissions() {
+        use crate::link_preview_sources::Action;
+        assert!(consent_prompt_allowed(true, Action::Ask, (true, false), false));
+        assert!(consent_prompt_allowed(true, Action::Ask, (true, true), true));
+        assert!(!consent_prompt_allowed(false, Action::Ask, (true, true), false));
+        assert!(!consent_prompt_allowed(true, Action::Allow, (true, true), false));
+        assert!(!consent_prompt_allowed(true, Action::Block, (true, true), false));
+        assert!(!consent_prompt_allowed(true, Action::Ask, (false, true), false));
+        assert!(!consent_prompt_allowed(true, Action::Ask, (true, false), true));
+    }
+
+    #[test]
+    fn an_unknown_source_needs_inline_consent() {
+        let action = crate::link_preview_sources::Rules::default().action("https://unknown.example/post");
+        assert!(consent_prompt_allowed(true, action, (true, true), false));
+    }
+
+    #[test]
+    #[ignore = "requires private GTK display"]
+    fn native_consent_names_the_host_and_exposes_both_choices() {
+        gtk::init().unwrap();
+        let (prompt, load, hide) = consent_prompt_widgets("unknown.example");
+        let mut found = Vec::new();
+        labels(prompt.upcast_ref(), &mut found);
+        assert!(found.iter().any(|label| label.text() == "Load a preview from unknown.example?"));
+        assert!(found.iter().all(|label| !label.uses_markup()));
+        assert_eq!(load.label().as_deref(), Some("Load Preview"));
+        assert_eq!(hide.label().as_deref(), Some("Keep Hidden"));
+        assert!(load.is_focusable() && hide.is_focusable());
+    }
+
+    #[test]
+    #[ignore = "requires private GTK display"]
+    fn source_settings_explain_unknown_sources_and_ip_exposure() {
+        adw::init().unwrap();
+        let group = source_preferences_group();
+        assert!(group.description().is_some_and(|description| description.contains("IP address")));
+        let row = source_combo_row("unknown.example", crate::link_preview_sources::Action::Ask);
+        assert_eq!(row.selected(), 1);
+        let model = row.model().unwrap().downcast::<gtk::StringList>().unwrap();
+        assert_eq!(model.n_items(), 3);
+        assert_eq!(model.string(0).as_deref(), Some("Allow"));
+        assert_eq!(model.string(1).as_deref(), Some("Ask"));
+        assert_eq!(model.string(2).as_deref(), Some("Block"));
+        assert_eq!(source_combo_row("youtube.com", crate::link_preview_sources::Action::Allow).selected(), 0);
+        assert_eq!(source_combo_row("blocked.example", crate::link_preview_sources::Action::Block).selected(), 2);
+    }
+
+    #[test]
+    #[ignore = "requires private GTK display"]
+    fn native_preferences_expose_and_open_the_sources_row() {
+        adw::init().unwrap();
+        let app = adw::Application::builder()
+            .application_id("com.negzero.PreviewSourcesNavigationFixture")
+            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gtk::gio::Cancellable>).unwrap();
+        let ui = Ui::new(&app, true);
+        ui.state.borrow_mut().account = "preview-navigation@example.invalid".into();
+        ui.window.present();
+        let page = adw::PreferencesPage::new();
+        let group = ui.link_preview_preferences();
+        page.add(&group);
+        let (preferences, _) = ui.dialog("Privacy", &page, 600, 700);
+        fn sources_row(widget: &gtk::Widget) -> Option<crate::components::NavRow> {
+            if let Some(row) = widget.downcast_ref::<crate::components::NavRow>()
+                && row.title() == "Sources"
+            {
+                return Some(row.clone());
+            }
+            let mut child = widget.first_child();
+            while let Some(widget) = child {
+                child = widget.next_sibling();
+                if let Some(row) = sources_row(&widget) {
+                    return Some(row);
+                }
+            }
+            None
+        }
+        let sources = sources_row(group.upcast_ref()).expect("Sources is in the actual Link Previews group");
+        assert!(sources.is_visible() && sources.is_activatable());
+        sources.emit_by_name::<()>("activated", &[]);
+        let dialog = ui.window.visible_dialog().expect("Sources opens a dialog");
+        assert_eq!(dialog.title(), "Preview Sources");
+        let mut found = Vec::new();
+        labels(dialog.child().unwrap().upcast_ref(), &mut found);
+        assert!(found.iter().any(|label| label.text().contains("IP address")));
+        dialog.force_close();
+        preferences.force_close();
+        ui.window.close();
+    }
+
+    #[test]
+    #[ignore = "requires private GTK display"]
+    fn native_message_consent_is_scoped_and_source_blocks_revoke_it() {
+        adw::init().unwrap();
+        let app = adw::Application::builder()
+            .application_id("com.negzero.PreviewConsentFixture")
+            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gtk::gio::Cancellable>).unwrap();
+        let ui = Ui::new(&app, true);
+        ui.state.borrow_mut().account = "preview-consent@example.invalid".into();
+        let owner = ui.state.borrow().account.clone();
+        ui.store.set_pref(&format!("link-previews-enabled:{owner}"), "true").unwrap();
+        let first = Message {
+            id: "preview-consent-first".into(),
+            text: "https://unknown.example/post".into(),
+            kind: "text".into(),
+            ..Message::default()
+        };
+        let second = Message { id: "preview-consent-second".into(), ..first.clone() };
+        ui.state.borrow_mut().current_mut().messages = vec![first.clone(), second.clone()];
+        fn choice(prompt: &gtk::Box, name: &str) -> gtk::Button {
+            let actions = prompt.last_child().unwrap();
+            let mut child = actions.first_child();
+            while let Some(widget) = child {
+                child = widget.next_sibling();
+                if let Ok(button) = widget.downcast::<gtk::Button>()
+                    && button.label().as_deref() == Some(name)
+                {
+                    return button;
+                }
+            }
+            panic!("missing consent action {name}");
+        }
+        let prompt = ui.link_preview_consent_prompt(&first).expect("unknown source asks");
+        choice(&prompt, "Load Preview").emit_clicked();
+        assert_eq!(ui.link_preview_source_action(&first), Action::Allow);
+        assert!(ui.link_preview_consent_prompt(&first).is_none());
+        assert_eq!(ui.link_preview_source_action(&second), Action::Ask, "approval is not URL-wide");
+        let prompt = ui.link_preview_consent_prompt(&second).unwrap();
+        choice(&prompt, "Keep Hidden").emit_clicked();
+        assert_eq!(ui.link_preview_source_action(&second), Action::Block);
+        assert!(ui.link_preview_consent_prompt(&second).is_none());
+        let edited = Message { text: "https://unknown.example/edited".into(), ..first.clone() };
+        assert_eq!(ui.link_preview_source_action(&edited), Action::Ask);
+        let media_permit = ui.link_preview_media_permit().expect("explicit playback has a revocable source permit");
+        let mut rules = Rules::load(&ui.store, &owner);
+        rules.set("unknown.example", Action::Block).unwrap();
+        ui.set_link_preview_sources(rules).unwrap();
+        assert!(!media_permit.allowed(), "changing sources cancels in-flight video resolution");
+        assert_eq!(ui.link_preview_source_action(&first), Action::Block, "source blocks override old approval");
+        assert!(ui.link_preview_for_message(&first).is_none());
+        ui.state.borrow_mut().account = "another-preview-account@example.invalid".into();
+        assert_eq!(ui.link_preview_source_action(&first), Action::Ask, "consent is account-scoped");
+        choice(&prompt, "Load Preview").emit_clicked();
+        assert_eq!(ui.link_preview_source_action(&second), Action::Ask, "a stale callback cannot approve another account");
+        ui.window.close();
+    }
+
+    #[test]
+    #[ignore = "requires private GTK display"]
+    fn native_source_rows_save_and_roll_back_on_storage_failure() {
+        adw::init().unwrap();
+        let app = adw::Application::builder()
+            .application_id("com.negzero.PreviewSourcesFixture")
+            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gtk::gio::Cancellable>).unwrap();
+        let ui = Ui::new(&app, true);
+        let owner = "preview-sources@example.invalid";
+        ui.state.borrow_mut().account = owner.into();
+        let group = source_preferences_group();
+        let rows = Rc::new(RefCell::new(Vec::new()));
+        refresh_source_rows(&ui, owner, &group, &rows);
+        let youtube = rows.borrow().iter().find(|row| row.title() == "youtube.com").unwrap().clone();
+        youtube.set_selected(2);
+        assert_eq!(Rules::load(&ui.store, owner).action("https://youtube.com/watch?v=test"), Action::Block);
+        ui.store.db.pragma_update(None, "query_only", true).unwrap();
+        youtube.set_selected(0);
+        assert_eq!(youtube.selected(), 2, "a failed save restores the last durable choice");
+        assert_eq!(Rules::load(&ui.store, owner).action("https://youtube.com/watch?v=test"), Action::Block);
+        ui.store.db.pragma_update(None, "query_only", false).unwrap();
+        ui.state.borrow_mut().account = "different-preview-owner@example.invalid".into();
+        youtube.set_selected(1);
+        assert_eq!(Rules::load(&ui.store, owner).action("https://youtube.com/watch?v=test"), Action::Block);
+        assert_eq!(Rules::load(&ui.store, "different-preview-owner@example.invalid").action("https://youtube.com/"), Action::Allow);
+        ui.window.close();
+    }
 
     #[test]
     fn youtube_card_height_does_not_depend_on_the_thumbnail_shape() {

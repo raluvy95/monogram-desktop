@@ -13,7 +13,7 @@ const OWNER: &str = "http://jabber.org/protocol/pubsub#owner";
 const FORM: &str = "jabber:x:data";
 const MAX_BOOKMARKS: usize = 1024;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BookmarkInfo {
     pub jid: String,
     pub name: String,

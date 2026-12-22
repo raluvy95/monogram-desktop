@@ -1571,6 +1571,58 @@ impl Ui {
         });
         appearance.add(&emoji);
         general.add(&appearance);
+        let behavior = adw::PreferencesGroup::builder().title("Behavior").build();
+        let background = adw::SwitchRow::builder()
+            .title("Keep running in the background when closed")
+            .subtitle("Keep accounts connected and messages arriving after the window is closed")
+            .active(self.store.pref("keep-running-in-background", "true") == "true")
+            .build();
+        let weak = Rc::downgrade(self);
+        background.connect_active_notify(move |row| {
+            if let Some(ui) = weak.upgrade() {
+                let _ = ui.store.set_pref(
+                    "keep-running-in-background",
+                    if row.is_active() { "true" } else { "false" },
+                );
+            }
+        });
+        behavior.add(&background);
+        general.add(&behavior);
+        let translation = adw::PreferencesGroup::builder()
+            .title("Translation")
+            .description("Choose the website opened when translating text")
+            .build();
+        let providers = [
+            crate::translation::Provider::LibreTranslate.title(),
+            crate::translation::Provider::Google.title(),
+        ];
+        let provider = adw::ComboRow::builder()
+            .title("Translation provider")
+            .model(&gtk::StringList::new(&providers))
+            .build();
+        provider.set_selected(
+            match crate::translation::Provider::from_pref(
+                &self.store.pref(crate::translation::PREF_KEY, "libretranslate"),
+            ) {
+                crate::translation::Provider::Google => 1,
+                crate::translation::Provider::LibreTranslate => 0,
+            },
+        );
+        let weak = Rc::downgrade(self);
+        provider.connect_selected_notify(move |row| {
+            if let Some(ui) = weak.upgrade() {
+                let provider = if row.selected() == 1 {
+                    crate::translation::Provider::Google
+                } else {
+                    crate::translation::Provider::LibreTranslate
+                };
+                let _ = ui
+                    .store
+                    .set_pref(crate::translation::PREF_KEY, provider.pref_value());
+            }
+        });
+        translation.add(&provider);
+        general.add(&translation);
         let downloads=adw::PreferencesGroup::builder().title("Automatic Downloads").description("Download files from contacts and joined groups while viewing the conversation.").build();
         let enabled=adw::SwitchRow::builder().title("Automatically download media").subtitle("Photos, videos, audio and stickers").active(self.auto_download_enabled.get()).build();
         let size=adw::SpinRow::with_range(1.,4000.,1.);size.set_title("Maximum file size");size.set_subtitle("MB per file");size.set_value((self.auto_download_limit.get()/1024/1024) as f64);size.set_sensitive(enabled.is_active());
@@ -2059,7 +2111,6 @@ impl Ui {
                             vec![
                                 "Render Markdown articles",
                                 "Show partial spoilers",
-                                "Translate selected text",
                             ],
                         ),
                         (

@@ -14,7 +14,7 @@ pub use bookmarks::{
 pub use manage::Password;
 pub use muc::{Presence, Rooms};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct LocalBookmark {
     pub info: BookmarkInfo,
     pub revision: u64,
@@ -50,7 +50,7 @@ pub fn fix_for(reason: &str) -> Option<Fix> {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Error {
     Invalid,
     Request(iq::Error),

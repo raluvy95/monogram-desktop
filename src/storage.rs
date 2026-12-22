@@ -103,6 +103,11 @@ impl Store {
     pub fn init_link_previews(&self) -> rusqlite::Result<()> {
         self.db.execute_batch("CREATE TABLE IF NOT EXISTS link_previews(account TEXT NOT NULL REFERENCES accounts(jid) ON DELETE CASCADE,url TEXT NOT NULL,expires INTEGER NOT NULL,body TEXT,PRIMARY KEY(account,url));CREATE INDEX IF NOT EXISTS link_previews_expiry ON link_previews(account,expires);")
     }
+    pub(crate) fn init_scheduled(&self) -> rusqlite::Result<()> {
+        self.db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS scheduled_messages(id INTEGER PRIMARY KEY AUTOINCREMENT,account TEXT NOT NULL,peer TEXT NOT NULL,body TEXT NOT NULL,formatting TEXT NOT NULL DEFAULT '',due INTEGER NOT NULL,occurrence INTEGER NOT NULL,repeat INTEGER NOT NULL DEFAULT 0,attempts INTEGER NOT NULL DEFAULT 0);CREATE INDEX IF NOT EXISTS scheduled_due ON scheduled_messages(account,due);",
+        )
+    }
     #[cfg(test)]
     pub(crate) fn on_disk_under(&self, root: &std::path::Path) -> bool {
         self.db.path().is_some_and(|path| std::path::Path::new(path).starts_with(root))
@@ -1010,6 +1015,7 @@ impl Store {
         for key in [
             format!("link-previews-enabled:{a}"),
             format!("link-previews-encrypted:{a}"),
+            format!("link-previews-sources:{a}"),
             format!("blocked-jids:{a}"),
         ] {
             tx.execute("DELETE FROM preferences WHERE key=?", [key])?;
@@ -1018,6 +1024,10 @@ impl Store {
         tx.execute(
             "DELETE FROM preferences WHERE substr(key,1,length(?1))=?1",
             [trust_prefix],
+        )?;
+        tx.execute(
+            "DELETE FROM preferences WHERE substr(key,1,length(?1))=?1",
+            [format!("link-preview-consent:{a}\n")],
         )?;
         let reactions_prefix = format!("plain-reactions:{a}\n");
         self.db.execute(
@@ -1063,6 +1073,24 @@ pub fn same_source(old: &Message, new: &Message) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn forgetting_account_removes_preview_sources_and_message_consent_only_for_that_owner() {
+        let store = Store::open(true).unwrap();
+        let owner = "preview@fixture.invalid";
+        let other = "other@fixture.invalid";
+        for account in [owner, other] {
+            store.save_account(&Account {
+                jid: account.into(), host: String::new(), port: 5222, direct_tls: false,
+            }).unwrap();
+            store.set_pref(&format!("link-previews-sources:{account}"), "rules").unwrap();
+            store.set_pref(&format!("link-preview-consent:{account}\nmessage"), "allow").unwrap();
+        }
+        store.forget(owner).unwrap();
+        assert_eq!(store.pref(&format!("link-previews-sources:{owner}"), "missing"), "missing");
+        assert_eq!(store.pref(&format!("link-preview-consent:{owner}\nmessage"), "missing"), "missing");
+        assert_eq!(store.pref(&format!("link-previews-sources:{other}"), "missing"), "rules");
+        assert_eq!(store.pref(&format!("link-preview-consent:{other}\nmessage"), "missing"), "allow");
+    }
     #[test]
     #[ignore = "benchmark: run with --ignored --nocapture"]
     fn bench_persist_cost() {

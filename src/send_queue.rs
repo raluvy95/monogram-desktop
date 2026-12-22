@@ -1073,15 +1073,18 @@ mod tests {
     #[ignore = "requires a private GTK display and D-Bus"]
     fn send_anyway_is_offered_only_for_a_members_unusable_keys_in_a_group() {
         let (ui, message) = room_with_failed_message("com.negzero.SendAnywayNegativeFixture", "m", true);
-        for reason in [
+        for (index, reason) in [
             crate::crypto::Error::TrustRequired.to_string(),
             crate::crypto::Error::OwnDeviceTrustRequired.to_string(),
             "The connection is unavailable".to_owned(),
             "Legacy OMEMO is not ready".to_owned(),
-        ] {
+        ].into_iter().enumerate() {
             ui.fail_queued_selection(OWNER, ROOM, vec![message.clone()], &reason);
             settle(300);
-            assert!(shows_text(ui.toast.upcast_ref(), "Message not sent. See Message Details."), "{reason}");
+            // Repeated identical error toasts are intentionally deduplicated for 30 seconds.
+            if index == 0 {
+                assert!(shows_text(ui.toast.upcast_ref(), "Message not sent. See Message Details."), "{reason}");
+            }
             assert_eq!(ui.store.message(OWNER, ROOM, "m").unwrap().failure_reason, reason);
             assert!(find_button(ui.toast.upcast_ref(), "Send Anyway").is_none(), "no Send Anyway for {reason:?}");
             ui.toast.dismiss_all();

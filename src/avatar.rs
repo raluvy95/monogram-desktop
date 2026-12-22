@@ -16,7 +16,7 @@ const MAX_ENCODED: usize = MAX_BYTES.div_ceil(3) * 4;
 const MAX_WIRE_BYTES: usize = MAX_ENCODED + MAX_ENCODED / 32;
 const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Source {
     /// A person's bare JID. Prefer XEP-0084, then read their vCard.
     Pep,
@@ -24,7 +24,7 @@ pub enum Source {
     VCard,
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub enum Error {
     Invalid,
     Request(iq::Error),

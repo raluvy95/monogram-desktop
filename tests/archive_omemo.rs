@@ -129,7 +129,7 @@ fn catches_up(mode: Mode, namespace: &str, fingerprint_len: usize) {
         ready(&rx, mode);
         ui.session.replace(Some(desktop));
         ui.online.set(true);
-        ui.load_history(true);
+        ui.sync_history();
         let deadline = Instant::now() + Duration::from_secs(90);
         let (mut pages, mut decrypted, mut replayed) = (0, 0, 0);
         while ui.history_pending.borrow().contains(PEER) {

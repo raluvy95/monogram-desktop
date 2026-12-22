@@ -130,6 +130,7 @@ pub struct Permit {
     epoch: u64,
     encrypted: bool,
     cancelled: Arc<tokio::sync::watch::Sender<bool>>,
+    sources: Option<(crate::link_preview_sources::Rules, Option<String>)>,
 }
 impl Privacy {
     pub fn new(owner: &str, enabled: bool, encrypted: bool) -> Self {
@@ -164,11 +165,32 @@ impl Privacy {
             epoch: self.0.state.load(Ordering::Acquire),
             encrypted,
             cancelled: Arc::new(cancelled),
+            sources: None,
         };
         permit.allowed().then_some(permit)
     }
 }
 impl Permit {
+    pub(crate) fn with_sources(mut self, rules: crate::link_preview_sources::Rules, approved_url: Option<&str>) -> Self {
+        let approved_host = approved_url
+            .filter(|url| rules.action(url) == crate::link_preview_sources::Action::Ask)
+            .and_then(|url| safe_url(url).ok())
+            .and_then(|url| url.host_str().map(str::to_owned));
+        self.sources = Some((rules, approved_host));
+        self
+    }
+    pub(crate) fn check_url(&self, url: &Url) -> Result<()> {
+        use crate::link_preview_sources::Action;
+        self.check()?;
+        if let Some((rules, approved_host)) = &self.sources {
+            match rules.action(url.as_str()) {
+                Action::Allow => {}
+                Action::Ask if approved_host.as_deref().is_some_and(|host| Some(host) == url.host_str()) => {}
+                _ => return Err("Preview source not permitted"),
+            }
+        }
+        Ok(())
+    }
     pub fn owner(&self) -> &str {
         &self.policy.owner
     }
@@ -185,7 +207,7 @@ impl Permit {
     pub(crate) fn check(&self) -> Result<()> {
         self.allowed().then_some(()).ok_or("Preview cancelled")
     }
-    async fn cancellation(&self) {
+    pub(crate) async fn cancellation(&self) {
         let mut policy = self.policy.changed.subscribe();
         let mut job = self.cancelled.subscribe();
         while self.allowed() {
@@ -609,7 +631,7 @@ fn accept_for(url: &Url) -> &'static str {
 async fn request(address: &str, limit: usize, mode: Body, permit: &Permit, bot: bool) -> Result<Response> {
     let mut url = safe_url(address)?;
     for redirects in 0..=4 {
-        permit.check()?;
+        permit.check_url(&url)?;
         let host = url
             .host_str()
             .ok_or("Invalid preview URL")?
@@ -1397,7 +1419,7 @@ impl Drop for DecodeCancel {
 /// cancels worker decoding; caller must also fence message identity before display.
 /// `enhanced` is the user's separate Enhanced preview choice (see `platform_page`).
 pub async fn fetch(address: &str, permit: &Permit, enhanced: bool) -> Result<Preview> {
-    permit.check()?;
+    permit.check_url(&safe_url(address)?)?;
     let cancel = DecodeCancel(gio::Cancellable::new());
     tokio::select! {
         biased;
@@ -1407,6 +1429,7 @@ pub async fn fetch(address: &str, permit: &Permit, enhanced: bool) -> Result<Pre
 }
 async fn fetch_inner(address: &str, permit: &Permit, cancel: &gio::Cancellable, enhanced: bool) -> Result<Preview> {
     let original = safe_url(address)?;
+    permit.check_url(&original)?;
     let mut page_url = original.clone();
     let youtube = youtube_video_id(&original);
     // Enhanced preview also asks where an X post's video file is, at the same time, so the
@@ -1971,6 +1994,42 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn source_approval_is_same_host_only_and_never_overrides_blocks() {
+        use crate::link_preview_sources::{Action, Rules};
+        let privacy = Privacy::new("alice", true, true);
+        let mut rules = Rules::default();
+        rules.set("blocked.example", Action::Block).unwrap();
+        let permit = privacy.ticket(false).unwrap()
+            .with_sources(rules.clone(), Some("https://unknown.example/original"));
+        for url in ["https://unknown.example/original", "https://unknown.example/next",
+            "https://pbs.twimg.com/photo.jpg"] {
+            assert!(permit.check_url(&Url::parse(url).unwrap()).is_ok(), "{url}");
+        }
+        for url in ["https://sub.unknown.example/redirect", "https://other.example/redirect",
+            "https://thumbnail.example/a.jpg", "https://blocked.example/"] {
+            assert!(permit.check_url(&Url::parse(url).unwrap()).is_err(), "{url}");
+        }
+        let blocked = privacy.ticket(false).unwrap()
+            .with_sources(rules, Some("https://blocked.example/"));
+        assert!(blocked.check_url(&Url::parse("https://blocked.example/").unwrap()).is_err());
+        privacy.cancel();
+        assert!(permit.check_url(&Url::parse("https://unknown.example/").unwrap()).is_err());
+    }
+
+    #[tokio::test]
+    async fn unknown_and_blocked_sources_are_rejected_before_dns() {
+        use crate::link_preview_sources::{Action, Rules};
+        let privacy = Privacy::new("alice", true, true);
+        let mut rules = Rules::default();
+        rules.set("blocked.invalid", Action::Block).unwrap();
+        let permit = privacy.ticket(false).unwrap().with_sources(rules, None);
+        for url in ["https://unknown.invalid/", "https://blocked.invalid/"] {
+            let error = request(url, 100, Body::Strict, &permit, false).await.err().unwrap();
+            assert_eq!(error, "Preview source not permitted");
+            assert_eq!(fetch(url, &permit, true).await.err().unwrap(), "Preview source not permitted");
+        }
+    }
     #[test]
     fn title_only_metadata_does_not_create_empty_cards() {
         assert!(!useful_metadata(&metadata("<title>Blade0</title>")));

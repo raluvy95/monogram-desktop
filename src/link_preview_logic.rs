@@ -1,5 +1,6 @@
 //! Account-owned preview jobs; GTK keeps cached cards while optional I/O runs off-thread.
 use crate::{
+    link_preview_sources::{Action, Rules},
     link_previews::{self, Permit, Preview, Privacy},
     link_metadata::LinkMetadata,
     model::{Chat, Message},
@@ -49,6 +50,9 @@ pub struct Jobs {
     permissions: (bool, bool),
     saving: bool,
     policy: Option<Privacy>,
+    /// Explicit video playback is independent of automatic embeds, but source/account
+    /// changes must revoke its requests as well.
+    media_policy: Option<Privacy>,
     epoch: u64,
     next: u64,
     clock: u64,
@@ -210,6 +214,9 @@ impl Jobs {
         if let Some(policy) = self.policy.take() {
             policy.cancel();
         }
+        if let Some(policy) = self.media_policy.take() {
+            policy.cancel();
+        }
         SETTINGS_SERIAL.fetch_add(1, Ordering::AcqRel);
         self.cancel_history();
         self.history_attempts.clear();
@@ -239,6 +246,7 @@ impl Jobs {
             self.owner = owner.into();
             self.permissions = permissions;
             self.policy = Some(Privacy::new(owner, permissions.0, permissions.1));
+            self.media_policy = Some(Privacy::new(owner, true, true));
         }
     }
 }
@@ -301,11 +309,49 @@ fn effective_permissions(
         (previous.0 && wanted.0, previous.1 && wanted.1)
     }
 }
+fn message_consent_key(owner: &str, peer: &str, id: &str, identity: &str, url: &str) -> String {
+    // JSON keeps separators in untrusted IDs/URLs from making two scopes collide.
+    format!(
+        "link-preview-consent:{owner}\n{}",
+        serde_json::to_string(&(peer, id, identity, url)).expect("string tuple")
+    )
+}
+fn message_identity(message: &Message) -> String {
+    serde_json::to_string(&(message.own, &message.sender, &message.author)).expect("message identity")
+}
+fn message_consent(store: &Store, owner: &str, peer: &str, id: &str, identity: &str, url: &str) -> Option<bool> {
+    match store.pref(&message_consent_key(owner, peer, id, identity, url), "").as_str() {
+        "allow" => Some(true),
+        "deny" => Some(false),
+        _ => None,
+    }
+}
+fn effective_source_action(action: Action, consent: Option<bool>) -> Action {
+    match (action, consent) {
+        (Action::Block, _) | (_, Some(false)) => Action::Block,
+        (Action::Ask, Some(true)) => Action::Allow,
+        (action, _) => action,
+    }
+}
+fn source_display_allowed(action: Action) -> bool {
+    action == Action::Allow
+}
+fn history_source_allowed(action: Action) -> bool {
+    // This asks the account's XMPP archive for missing context, never the website.
+    action != Action::Block
+}
+fn outgoing_source_allowed(rules: &Rules, url: &str) -> bool {
+    rules.action(url) == Action::Allow
+}
 /// Whether a chat may start network preview fetches without the user asking. Fetching a link
 /// reveals the user's IP and read time to the link host, so strangers never qualify; encryption
-/// is not trust because anyone can encrypt. Cached previews are still shown regardless.
+/// is not trust because anyone can encrypt. Source rules also gate cached previews.
 fn automatic_preview_allowed(own: bool, chat: &Chat) -> bool {
     own || chat.contact || chat.group && chat.room_joined
+}
+fn message_fetch_allowed(own: bool, chat: &Chat, source: Action, consent: Option<bool>) -> bool {
+    effective_source_action(source, consent) == Action::Allow
+        && (automatic_preview_allowed(own, chat) || consent == Some(true))
 }
 pub(crate) fn executor() -> &'static tokio::runtime::Runtime {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
@@ -319,7 +365,7 @@ pub(crate) fn executor() -> &'static tokio::runtime::Runtime {
     })
 }
 /// Previews that make this device contact a website are off until the user turns them on.
-/// Showing metadata a sender attached needs no request, so it is always on.
+/// Sender metadata and cached cards need no request, but source and message consent still apply.
 fn permissions(store: &Store, owner: &str) -> (bool, bool) {
     (
         store.pref(&format!("link-previews-enabled:{owner}"), "false") == "true",
@@ -480,6 +526,79 @@ async fn load(job: &Job) -> Option<Entry> {
     Some(cached)
 }
 impl Ui {
+    pub(crate) fn link_preview_media_permit(&self) -> Option<Permit> {
+        let owner = self.state.borrow().account.clone();
+        if owner.is_empty() {
+            return None;
+        }
+        let permissions = self.link_preview_permissions();
+        let rules = Rules::load(&self.store, &owner);
+        let mut jobs = self.link_preview_jobs.borrow_mut();
+        jobs.initialise(&owner, permissions);
+        jobs.media_policy.as_ref()?.ticket(false)
+            .map(|permit| permit.with_sources(rules, None))
+    }
+
+    pub(crate) fn link_preview_source_action(&self, message: &Message) -> Action {
+        let Some(url) = link_previews::candidate(message) else {
+            return Action::Block;
+        };
+        let state = self.state.borrow();
+        if state.account.is_empty() {
+            return Action::Block;
+        }
+        let consent = message_consent(
+            &self.store, &state.account, &state.current().jid, &message.id,
+            &message_identity(message), &url,
+        );
+        effective_source_action(Rules::load(&self.store, &state.account).action(&url), consent)
+    }
+    pub(crate) fn set_link_preview_message_consent(
+        self: &Rc<Self>, message: &Message, allow: bool,
+    ) -> Result<(), String> {
+        let url = link_previews::candidate(message).ok_or("This message has no preview link")?;
+        let (owner, peer) = {
+            let state = self.state.borrow();
+            // A callback from a row that was replaced or edited must not authorize its replacement.
+            if !state.current().messages.iter().any(|row| {
+                row.id == message.id && message_identity(row) == message_identity(message)
+                    && link_previews::candidate(row).as_deref() == Some(url.as_str())
+            }) {
+                return Err("This message changed".into());
+            }
+            (state.account.clone(), state.current().jid.clone())
+        };
+        if owner.is_empty() || self.link_preview_jobs.borrow().saving {
+            return Err("Link preview settings are unavailable".into());
+        }
+        self.store.set_pref(
+            &message_consent_key(&owner, &peer, &message.id, &message_identity(message), &url),
+            if allow { "allow" } else { "deny" },
+        ).map_err(|_| "Link preview consent could not be saved")?;
+        self.reset_link_preview_sources();
+        Ok(())
+    }
+    pub(crate) fn set_link_preview_sources(self: &Rc<Self>, rules: Rules) -> Result<(), String> {
+        let owner = self.state.borrow().account.clone();
+        if owner.is_empty() || self.link_preview_jobs.borrow().saving {
+            return Err("Link preview settings are unavailable".into());
+        }
+        let result = rules.save(&self.store, &owner);
+        // Even a failed save must not leave work/display state carrying old permits.
+        self.reset_link_preview_sources();
+        result
+    }
+    fn reset_link_preview_sources(self: &Rc<Self>) {
+        let owner = self.state.borrow().account.clone();
+        let permissions = self.link_preview_permissions();
+        {
+            let mut jobs = self.link_preview_jobs.borrow_mut();
+            jobs.cancel();
+            jobs.initialise(&owner, permissions);
+        }
+        self.invalidate_link_preview_rows();
+        self.prepare_link_previews();
+    }
     pub fn link_preview_permissions(&self) -> (bool, bool) {
         let owner = self.state.borrow().account.clone();
         let jobs = self.link_preview_jobs.borrow();
@@ -574,6 +693,11 @@ impl Ui {
             return None;
         }
         let permissions = self.link_preview_permissions();
+        if !source_display_allowed(self.link_preview_source_action(message)) {
+            return None;
+        }
+        let rules = Rules::load(&self.store, &owner);
+        let approved_url = (rules.action(&url) == Action::Ask).then_some(url.as_str());
         let visible = self
             .bubbles
             .borrow()
@@ -593,7 +717,12 @@ impl Ui {
         let network_allowed = {
             let state = self.state.borrow();
             let chat = state.current();
-            automatic_preview_allowed(message.own || chat.jid == owner, chat)
+            let consent = message_consent(
+                &self.store, &owner, &chat.jid, &message.id, &message_identity(message), &url,
+            );
+            message_fetch_allowed(
+                message.own || chat.jid == owner, chat, rules.action(&url), consent,
+            )
         };
         let cached = {
             let mut jobs = self.link_preview_jobs.borrow_mut();
@@ -609,7 +738,8 @@ impl Ui {
                         .as_ref()
                         .and_then(|policy| policy.ticket(message.encrypted))
                 })
-                .flatten();
+                .flatten()
+                .map(|permit| permit.with_sources(rules.clone(), approved_url));
             let upgrade = jobs.take_upgrade(
                 &owner,
                 &url,
@@ -711,9 +841,6 @@ impl Ui {
         mode: crate::encryption_policy::Mode,
     ) -> Option<LinkMetadata> {
         use crate::encryption_policy::Mode;
-        if message.link_metadata.is_some() {
-            return message.link_metadata.clone();
-        }
         if mode == Mode::Legacy {
             return None;
         }
@@ -721,6 +848,16 @@ impl Ui {
         let (enabled, encrypted) = self.link_preview_permissions();
         if !enabled || mode.encrypted() && !encrypted {
             return None;
+        }
+        let owner = self.state.borrow().account.clone();
+        if owner.is_empty()
+            || !outgoing_source_allowed(&Rules::load(&self.store, &owner), &url)
+            || message_consent(&self.store, &owner, peer, &message.id, &message_identity(message), &url) == Some(false)
+        {
+            return None;
+        }
+        if let Some(metadata) = message.link_metadata.as_ref().filter(|metadata| metadata.url == url) {
+            return Some(metadata.clone());
         }
         if mode.encrypted() {
             let group = self
@@ -734,16 +871,25 @@ impl Ui {
                 return None;
             }
         }
-        let owner = self.state.borrow().account.clone();
+        if self.state.borrow().account != owner {
+            return None;
+        }
+        let rules = Rules::load(&self.store, &owner);
+        if !outgoing_source_allowed(&rules, &url)
+            || message_consent(&self.store, &owner, peer, &message.id, &message_identity(message), &url) == Some(false)
+        {
+            return None;
+        }
         let permit = {
             let mut jobs = self.link_preview_jobs.borrow_mut();
             jobs.initialise(&owner, (enabled, encrypted));
             jobs.policy.as_ref().and_then(|policy| policy.ticket(mode.encrypted()))
-        }?;
+        }?.with_sources(rules, None);
+        let work_permit = permit.clone();
         let (reply, receive) = tokio::sync::oneshot::channel();
         executor().spawn(async move {
             let result = async {
-                let preview = tokio::time::timeout(SEND_LOOKUP, link_previews::fetch(&url, &permit, false))
+                let preview = tokio::time::timeout(SEND_LOOKUP, link_previews::fetch(&url, &work_permit, false))
                     .await
                     .ok()?
                     .ok()?;
@@ -757,10 +903,14 @@ impl Ui {
             .await;
             let _ = reply.send(result);
         });
-        receive.await.ok().flatten()
+        let metadata = receive.await.ok().flatten();
+        if !permit.allowed() || self.state.borrow().account != owner {
+            return None;
+        }
+        metadata
     }
-    /// The card for metadata that came with the message. Never fetches anything, so it does not
-    /// depend on the preview settings, and never reuses another message's card.
+    /// The card for metadata that came with the message. The caller applies preview/source
+    /// settings first. Never fetches anything or reuses another message's card.
     fn embedded_link_preview(
         self: &Rc<Self>,
         owner: &str,
@@ -944,6 +1094,9 @@ impl Ui {
         let mut probe = message.clone();
         probe.preview_spoilers = Some(crate::spoilers::Context::clear());
         if link_previews::candidate(&probe).is_none() {
+            return;
+        }
+        if !history_source_allowed(self.link_preview_source_action(&probe)) {
             return;
         }
         let Ok(time) = chrono::DateTime::parse_from_rfc3339(&message.timestamp)
@@ -1164,6 +1317,111 @@ impl Ui {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unknown_sources_can_recover_spoiler_context_without_authorizing_http() {
+        let message = Message {
+            id: "historical-link".into(),
+            text: "https://unknown.example/post".into(),
+            kind: "text".into(),
+            preview_spoilers: None,
+            ..Message::default()
+        };
+        assert!(link_previews::candidate(&message).is_none());
+        let mut probe = message;
+        probe.preview_spoilers = Some(crate::spoilers::Context::clear());
+        let url = link_previews::candidate(&probe).unwrap();
+        let rules = Rules::default();
+        assert!(history_source_allowed(rules.action(&url)), "server metadata recovery must not require permission to contact the website");
+        assert!(!history_source_allowed(Action::Block));
+        let policy = Privacy::new("owner@example.org", true, true);
+        let permit = policy.ticket(false).unwrap().with_sources(rules, None);
+        assert!(permit.check_url(&link_previews::safe_url(&url).unwrap()).is_err());
+    }
+    #[test]
+    fn consent_is_bound_to_account_peer_message_and_candidate_url() {
+        let store = Store::open(true).unwrap();
+        let key = message_consent_key("a", "peer", "m1", "sender", "https://example.org/a");
+        store.set_pref(&key, "allow").unwrap();
+        assert_eq!(message_consent(&store, "a", "peer", "m1", "sender", "https://example.org/a"), Some(true));
+        for (owner, peer, id, sender, url) in [
+            ("b", "peer", "m1", "sender", "https://example.org/a"),
+            ("a", "other", "m1", "sender", "https://example.org/a"),
+            ("a", "peer", "m2", "sender", "https://example.org/a"),
+            ("a", "peer", "m1", "other", "https://example.org/a"),
+            ("a", "peer", "m1", "sender", "https://example.org/edited"),
+        ] {
+            assert_eq!(message_consent(&store, owner, peer, id, sender, url), None);
+        }
+        assert_ne!(message_consent_key("a", "b:c", "m", "s", "u"), message_consent_key("a", "b", "c:m", "s", "u"));
+        assert!(key.starts_with("link-preview-consent:a\n"));
+        let incoming = Message { sender: "sender".into(), ..Message::default() };
+        let outgoing = Message { own: true, ..incoming.clone() };
+        assert_ne!(message_identity(&incoming), message_identity(&outgoing));
+    }
+
+    #[test]
+    fn source_decision_never_lets_consent_override_block_or_denial() {
+        use crate::link_preview_sources::Action;
+        assert_eq!(effective_source_action(Action::Ask, None), Action::Ask);
+        assert_eq!(effective_source_action(Action::Ask, Some(true)), Action::Allow);
+        assert_eq!(effective_source_action(Action::Block, Some(true)), Action::Block);
+        assert_eq!(effective_source_action(Action::Ask, Some(false)), Action::Block);
+        assert_eq!(effective_source_action(Action::Allow, Some(false)), Action::Block);
+    }
+
+    #[test]
+    fn source_display_is_independent_of_network_permissions() {
+        for (permissions, encrypted, may_fetch) in [
+            ((false, false), false, false),
+            ((false, true), true, false),
+            ((true, false), true, false),
+            ((true, true), true, true),
+        ] {
+            let policy = Privacy::new("owner@example.org", permissions.0, permissions.1);
+            assert!(source_display_allowed(Action::Allow), "local allowed cards need no network permission");
+            assert!(!source_display_allowed(Action::Ask));
+            assert!(!source_display_allowed(Action::Block));
+            assert_eq!(policy.ticket(encrypted).is_some(), may_fetch);
+        }
+    }
+
+    #[test]
+    fn explicit_message_consent_allows_manual_stranger_fetch_only() {
+        let stranger = Chat::default();
+        assert!(!message_fetch_allowed(false, &stranger, Action::Ask, None));
+        assert!(!message_fetch_allowed(false, &stranger, Action::Ask, Some(false)));
+        assert!(!message_fetch_allowed(false, &stranger, Action::Allow, None));
+        assert!(message_fetch_allowed(false, &stranger, Action::Ask, Some(true)));
+        assert!(!message_fetch_allowed(false, &stranger, Action::Block, Some(true)));
+        assert!(!automatic_preview_allowed(false, &stranger), "manual consent does not change automatic trust");
+        let contact = Chat { contact: true, ..Chat::default() };
+        assert!(message_fetch_allowed(false, &contact, Action::Allow, None));
+        assert!(!message_fetch_allowed(false, &contact, Action::Ask, None));
+        assert!(!message_fetch_allowed(false, &contact, Action::Allow, Some(false)));
+    }
+
+    #[test]
+    fn a_denial_survives_reload_and_unknown_outgoing_sources_are_not_eligible() {
+        use crate::link_preview_sources::{Action, Rules};
+        let store = Store::open(true).unwrap();
+        store.set_pref(&message_consent_key("a", "peer", "m", "sender", "https://example.org/a"), "deny").unwrap();
+        let consent = message_consent(&store, "a", "peer", "m", "sender", "https://example.org/a");
+        assert_eq!(effective_source_action(Action::Ask, consent), Action::Block);
+        assert_eq!(
+            effective_source_action(Action::Ask, message_consent(&store, "a", "peer", "other", "sender", "https://example.org/a")),
+            Action::Ask,
+            "denying one row does not deny another row with the same URL",
+        );
+        store.set_pref(&message_consent_key("a", "peer", "m", "sender", "https://example.org/a"), "allow").unwrap();
+        assert_eq!(
+            effective_source_action(Action::Ask, message_consent(&store, "a", "peer", "other", "sender", "https://example.org/a")),
+            Action::Ask,
+            "a cached card approved for one row remains gated in an unapproved row",
+        );
+        assert!(!outgoing_source_allowed(&Rules::default(), "https://unlisted-preview-source.invalid/a"));
+        assert!(outgoing_source_allowed(&Rules::default(), "https://github.com/example/project"));
+    }
+
     #[test]
     fn a_new_account_starts_with_website_previews_off() {
         let store = Store::open(true).unwrap();

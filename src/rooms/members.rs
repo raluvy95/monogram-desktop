@@ -6,7 +6,7 @@ const ADMIN: &str = "http://jabber.org/protocol/muc#admin";
 const DISCO: &str = "http://jabber.org/protocol/disco#info";
 pub(super) const MAX_MEMBERS: usize = 4096;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Affiliation {
     Member,
     Admin,
@@ -23,7 +23,7 @@ impl Affiliation {
 }
 
 /// A complete server response, not proof that membership is still current.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MemberSnapshot {
     pub room: String,
     pub affiliations: BTreeMap<String, Affiliation>,
@@ -63,7 +63,7 @@ pub const OFFLINE_ROLE: &str = "offline";
 
 /// One room occupant as shown in the participants list. Built from presence only, so it is
 /// available in public rooms too; `jid` is set only when the room discloses real addresses.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Participant {
     pub nick: String,
     pub jid: Option<String>,

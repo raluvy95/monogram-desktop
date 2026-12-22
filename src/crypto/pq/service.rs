@@ -29,7 +29,7 @@ use std::{
 use tokio::sync::{mpsc as channel, oneshot};
 use tokio_xmpp::{jid::Jid, minidom::Element};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Review {
     pub peer: String,
     pub device: u32,

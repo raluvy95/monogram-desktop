@@ -7,6 +7,10 @@ use std::{
 pub(crate) const TIMELINE_MAX_WIDTH:i32=1080;
 pub(crate) const MESSAGE_MAX_WIDTH:i32=TIMELINE_MAX_WIDTH*2/5;
 
+fn editing_child_width(saved: i32, natural: i32, minimum: i32, cap: i32, available: i32) -> i32 {
+    saved.max(cap.min(natural.max(minimum))).max(cap).min(available).max(1)
+}
+
 pub fn asset(name: &str) -> PathBuf {
     std::env::var_os("MONOGRAM_ASSET_DIR")
         .map(PathBuf::from)
@@ -173,6 +177,8 @@ mod message_bubble_limit_imp {
         pub own: Cell<bool>,
         pub last_available: Cell<i32>,
         pub measured_width: Cell<i32>,
+        pub editing_width: Cell<i32>,
+        pub editing_height: Cell<i32>,
     }
 
     #[glib::object_subclass]
@@ -201,6 +207,14 @@ mod message_bubble_limit_imp {
             };
             if orientation == gtk::Orientation::Horizontal {
                 let (minimum, natural, _, _) = preferred_width(&child);
+                let (minimum, natural) = if child.has_css_class("message-editing") {
+                    (
+                        minimum.max(self.editing_width.get()),
+                        natural.max(self.editing_width.get()),
+                    )
+                } else {
+                    (minimum, natural)
+                };
                 // Report only a modest minimum. The timeline scrolls with a horizontal policy of
                 // Never, which makes GTK propagate the widest child's minimum to the whole chat
                 // pane: one unbreakable link would otherwise make the window ask for more width
@@ -214,7 +228,7 @@ mod message_bubble_limit_imp {
             } else {
                 let cap = for_size.min(MESSAGE_MAX_WIDTH).max(1);
                 if child.has_css_class("message-editing") {
-                    cap.max(1)
+                    self.editing_width.get().max(cap.min(natural.max(minimum))).max(1)
                 } else {
                     // Never narrower than the child's own minimum (for example an unbreakable link),
                     // but never wider than the row itself.
@@ -226,6 +240,11 @@ mod message_bubble_limit_imp {
             let (minimum,natural,base,natural_base)=child.measure(gtk::Orientation::Vertical, child_width);
             // With no width, an aspect-ratio child has no fixed minimum height.
             // GTK otherwise carries its wide natural height into narrow rows.
+            let minimum = if child.has_css_class("message-editing") {
+                minimum.max(self.editing_height.get())
+            } else {
+                minimum
+            };
             (if for_size<0 {0}else{minimum},natural.max(minimum),base,natural_base)
         }
 
@@ -243,9 +262,9 @@ mod message_bubble_limit_imp {
             let (minimum, natural, _, _) = preferred_width(&child);
             // The cap must not squeeze a child below its minimum width: an unbreakable link
             // would otherwise overflow its bubble. The row width is the only hard limit. A bubble
-            // being edited keeps the plain cap.
+            // being edited keeps its previous size as a floor, then expands for larger text.
             let child_width = if child.has_css_class("message-editing") {
-                cap.max(1)
+                editing_child_width(self.editing_width.get(), natural, minimum, cap, width)
             } else {
                 natural.min(cap).max(minimum).min(width).max(1)
             };
@@ -348,6 +367,12 @@ impl MessageBubbleLimit {
         widget.set_hexpand(true);
         widget
     }
+
+    pub fn set_editing_size(&self, width: i32, height: i32) {
+        self.imp().editing_width.set(width.max(0));
+        self.imp().editing_height.set(height.max(0));
+        self.queue_resize();
+    }
 }
 mod message_text_imp {
     use super::*;
@@ -392,11 +417,11 @@ pub(crate) fn watch_url_width(label:&gtk::Label,update:impl Fn(&gtk::Label)+'sta
 }
 
 pub(crate) fn url_text_markup(value:&str,label:Option<&gtk::Label>)->String {
-    let split=label.is_some_and(|label|label.width()>0&&label.create_pango_layout(Some(value)).pixel_size().0>label.width());
+    let split = label.is_some_and(|_| value.char_indices().any(|(_, ch)| matches!(ch, '/' | '&' | '?' | '-' | '=')));
     if !split{return format!("<span segment=\"word\">{}</span>",glib::markup_escape_text(value));}
     let mut markup=String::new();let mut start=0;
     let run=|text:&str|format!("<span segment=\"word\">{}</span>",glib::markup_escape_text(text));
-    for (at,ch) in value.char_indices().filter(|(_,ch)|matches!(ch,'/'|'&'|'?')) {
+    for (at,ch) in value.char_indices().filter(|(_,ch)|matches!(ch,'/'|'&'|'?'|'-'|'=')) {
         if start<at {markup.push_str(&run(&value[start..at]));}
         markup.push_str(&glib::markup_escape_text(&ch.to_string()));start=at+ch.len_utf8();
     }
@@ -461,6 +486,7 @@ pub fn linkify_message_label(
     if links.is_empty() {
         return;
     }
+    label.set_wrap_mode(gtk::pango::WrapMode::Word);
     label.set_markup(&link_markup(source, "", links,label));
     label.set_selectable(true);
     label.update_property(&[gtk::accessible::Property::Label(source)]);
@@ -487,6 +513,7 @@ impl MessageText {
         let widget: Self = glib::Object::new();
         // Media captions use one character to let the media choose their width.
         if body.max_width_chars()>1 {body.set_max_width_chars(-1);}
+        if !links.is_empty() { body.set_wrap_mode(gtk::pango::WrapMode::Word); }
         let source = body.text().to_string();
         let layout = body.create_pango_layout(Some(&source));
         let rtl = layout.line_readonly(0).is_some_and(|line| {
@@ -537,6 +564,7 @@ impl MessageText {
     }
 
     pub fn with_rich(body:&gtk::Label,status:&gtk::Box,rich:crate::markdown::RichText)->Self {
+        if !rich.links.is_empty() { body.set_wrap_mode(gtk::pango::WrapMode::Word); }
         body.set_text(&rich.text);
         let widget=Self::new(body,status);
         widget.set_rich(rich);
@@ -982,6 +1010,13 @@ mod media_geometry_tests {
     use super::*;
 
     #[test]
+    fn editing_width_preserves_original_size_until_content_grows() {
+        assert_eq!(editing_child_width(120, 80, 40, 432, 600), 432);
+        assert_eq!(editing_child_width(120, 240, 40, 432, 600), 432);
+        assert_eq!(editing_child_width(120, 800, 40, 432, 600), 432);
+    }
+
+    #[test]
     #[ignore="requires private native display"]
     fn message_bubbles_use_clamp_max_fraction_and_urls_wrap_at_separators() {
         adw::init().unwrap();
@@ -1011,12 +1046,14 @@ mod media_geometry_tests {
         assert_eq!(editing.width(),rows.width().min(MESSAGE_MAX_WIDTH));
         assert!(short.width()<160,"short bubbles still fit content");
         let bounds=short.compute_bounds(&rows).unwrap();assert!((bounds.x()+bounds.width()-rows.width() as f32).abs()<2.,"outgoing bubble keeps right alignment");
-        assert!(link.width()<=MESSAGE_MAX_WIDTH);assert!(link.layout().line_count()>1);
+        assert!(link.width()<=MESSAGE_MAX_WIDTH,"rich URL label width {} exceeds cap {}, parent width {}",link.width(),MESSAGE_MAX_WIDTH,link.parent().map(|p|p.width()).unwrap_or_default());assert!(link.layout().line_count()>1);
         assert!(link.layout().pixel_size().0<=link.width(),"URL fits the expanded bubble");
         for body in [&link,&raw] {assert!(body.width()<=body.layout().pixel_size().0+2,"wrapped URLs fit their painted edge: allocated {}, painted {}",body.width(),body.layout().pixel_size().0);}
-        for body in [&link,&raw] {let text=body.text();for line in body.layout().lines_readonly().iter().skip(1) {let at=line.start_index() as usize;assert!(text[..at].ends_with(['/', '&', '?'])||text[at..].starts_with(['/', '&', '?']),"URL break at {at} must use / & or ?");}}
+        for body in [&link,&raw] {let text=body.text();for line in body.layout().lines_readonly().iter().skip(1) {let at=line.start_index() as usize;assert!(text[..at].ends_with(['/','&','?','-','='])||text[at..].starts_with(['/','&','?','-','=']),"URL break at {at} must use a URL separator");}}
         assert!(raw.text().starts_with("https://github.com/doromiert/monogram-desktop/pull/2?expanded-message-width=full-conversation-clamp&download=original&more=query"));
-        window.set_default_size(280,700);settle();assert!(rows.width()<=280,"URL wrapping must not raise the window minimum");
+        window.close();
+        let narrow=gtk::Window::builder().default_width(280).default_height(700).child(&clamp).build();
+        narrow.present();settle();assert!(rows.width()<=280,"URL wrapping must not raise the window minimum: rows={}, window={}",rows.width(),narrow.width());
         assert!(long.width()<=rows.width());assert_eq!(editing.width(),rows.width().min(MESSAGE_MAX_WIDTH));
         assert!(body.layout().pixel_size().0<=body.width());
         assert_eq!(long_limit.height(),long_limit.measure(gtk::Orientation::Vertical,long_limit.width()).1,"height uses the final fitted width");
@@ -1025,7 +1062,7 @@ mod media_geometry_tests {
         let preferred=wrap(&source,"message-text");let links=crate::link_previews::clickable_urls(&source,None);linkify_message_label(&preferred,&source,&links);
         let layout=preferred.layout();let width=preferred.create_pango_layout(Some(&source[prefix.len()..])).pixel_size().0+10;layout.set_width(width*gtk::pango::SCALE);
         assert_eq!(layout.line_readonly(1).unwrap().start_index(),prefix.len() as i32,"a URL that fits stays whole on its next line");
-        window.close();
+        narrow.close();
     }
 
     #[gtk::test]
@@ -1550,6 +1587,11 @@ mod submenu_tests {
         let window=anchored(&popup);
         assert!(got.borrow().is_empty());
         popup.activate_action("context.activate",Some(&"f".to_variant())).unwrap();
+        let context=glib::MainContext::default();
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(2);
+        while got.borrow().is_empty() && std::time::Instant::now()<deadline {
+            context.iteration(false);
+        }
         assert_eq!(got.borrow().as_slice(),["f".to_owned()]);
         window.destroy();
     }

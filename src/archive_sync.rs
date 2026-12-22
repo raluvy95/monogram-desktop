@@ -1,12 +1,10 @@
 use super::*;
 use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, params};
-use std::collections::VecDeque;
 
 #[derive(Default)]
 pub(super) struct ArchiveSync {
-    queue: VecDeque<String>,
-    scheduled: HashSet<String>,
+    pub(super) startup_peer: Option<String>,
     runs: HashMap<String, Run>,
 }
 
@@ -21,6 +19,8 @@ struct Coverage {
 // A crash can replay a page, but cannot turn a partial range into a closed gap.
 #[derive(Default)]
 struct Run {
+    startup: bool,
+    catch_up: bool,
     browsing: bool,
     previous: Option<Coverage>,
     floor: Option<DateTime<Utc>>,
@@ -114,44 +114,17 @@ impl Run {
 }
 
 impl Ui {
-    pub(super) fn queue_history(&self) {
-        let state = self.state.borrow();
+    pub(super) fn start_history(&self, peer: &str, initial: bool, catch_up: bool) -> bool {
         let mut sync = self.archive_sync.borrow_mut();
-        for chat in &state.chats {
-            if !chat.jid.is_empty()
-                && (!chat.group || chat.room_joined)
-                && !self.history_pages.borrow().contains_key(&chat.jid)
-                && !self.history_pending.borrow().contains(&chat.jid)
-                && sync.scheduled.insert(chat.jid.clone())
-            {
-                sync.queue.push_back(chat.jid.clone());
-            }
-        }
-        drop(sync);
-        drop(state);
-        self.next_history();
-    }
-
-    fn next_history(&self) {
-        while self.online.get() && self.history_pending.borrow().is_empty() {
-            let Some(peer) = self.archive_sync.borrow_mut().queue.pop_front() else {
-                break;
-            };
-            let needed = !self.history_pages.borrow().contains_key(&peer)
-                || self.archive_sync.borrow().runs.contains_key(&peer);
-            if needed {
-                self.request_server_history(&peer);
-            }
-        }
-    }
-
-    pub(super) fn start_history(&self, peer: &str, initial: bool) -> bool {
-        let mut sync = self.archive_sync.borrow_mut();
-        sync.scheduled.insert(peer.into());
         if initial {
-            let Ok(run) = Run::start(&self.store, &self.state.borrow().account, peer) else {
+            let Ok(mut run) = Run::start(&self.store, &self.state.borrow().account, peer) else {
                 return false;
             };
+            run.catch_up = catch_up;
+            run.startup = !catch_up && sync.startup_peer.as_deref() == Some(peer);
+            if sync.startup_peer.as_deref() == Some(peer) {
+                sync.startup_peer.take();
+            }
             sync.runs.insert(peer.into(), run);
         } else {
             sync.runs.entry(peer.into()).or_insert_with(|| Run {
@@ -179,6 +152,13 @@ impl Ui {
                     .iter()
                     .any(|a| run.pending.get(a) == Some(&true))
             })
+    }
+
+    pub(super) fn startup_archive_item(&self, peer: &str, aliases: &[String]) -> bool {
+        self.archive_sync.borrow().runs.get(peer).is_some_and(|run| {
+            run.startup && self.history_pending.borrow().contains(peer)
+                && aliases.iter().any(|alias| run.pending.contains_key(alias))
+        })
     }
 
     pub(super) fn archive_saved(self: &Rc<Self>, peer: &str, aliases: &[String], saved: bool) {
@@ -231,17 +211,19 @@ impl Ui {
             });
             return;
         }
-        if !complete && !run.cursors.insert(before.clone()) {
+        if !complete && (before.is_empty() || !run.cursors.insert(before.clone())) {
             error = true;
         }
         let bridge =
             !error && !complete && !run.overlap && (run.previous.is_some() || run.floor.is_some());
+        let continue_sync = bridge && run.catch_up;
         self.history_pending.borrow_mut().remove(&peer);
         if bridge {
+            run.startup = false;
             self.history_pages
                 .borrow_mut()
                 .insert(peer.clone(), (before, false));
-            sync.queue.push_back(peer.clone());
+            // A scroll pauses here. Retain the gap and checkpoint until the next request.
         } else {
             let run = sync.runs.remove(&peer).unwrap();
             if !error {
@@ -273,7 +255,9 @@ impl Ui {
                 self.notice("Could not finish syncing history. Try Sync History again.");
             }
         }
-        self.next_history();
+        if continue_sync {
+            self.request_history_page(&peer, true);
+        }
         if search {
             self.load_search_matches();
         }

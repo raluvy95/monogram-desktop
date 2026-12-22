@@ -36,7 +36,7 @@ fn offers_play(file: &crate::file_share::Attachment, status: Option<&Status>, in
 }
 /// While the video downloads, tapping the bubble plays it there; the separate ▶ is only for a video
 /// whose download has not started.
-fn plays_on_tap(file: &crate::file_share::Attachment, status: Option<&Status>, inline: bool) -> bool {
+pub(crate) fn plays_on_tap(file: &crate::file_share::Attachment, status: Option<&Status>, inline: bool) -> bool {
     offers_play(file, status, inline) && matches!(status, Some(Status::Running { .. }))
 }
 impl Ui {
@@ -298,13 +298,23 @@ impl Ui {
         // A click the download button or the player's own controls did not take.
         let tap = gtk::GestureClick::new();
         {
-            let (weak, play, file, owner, id) = (Rc::downgrade(self), play.downgrade(), file.clone(), owner.clone(), id.clone());
+            let (weak, play, stage, file, owner, id) = (
+                Rc::downgrade(self),
+                play.downgrade(),
+                overlay.downgrade(),
+                file.clone(),
+                owner.clone(),
+                id.clone(),
+            );
             tap.connect_released(move |gesture, _, _, _| {
-                let (Some(ui), Some(play)) = (weak.upgrade(), play.upgrade()) else { return };
+                let (Some(ui), Some(play), Some(stage)) = (weak.upgrade(), play.upgrade(), stage.upgrade()) else { return };
                 let status = ui.downloads.borrow().status(&owner, &file);
                 if plays_on_tap(&file, status.as_ref(), ui.progressive.is_inline(&id)) {
                     gesture.set_state(gtk::EventSequenceState::Claimed);
                     play.emit_clicked();
+                    if ui.progressive.is_inline(&id) {
+                        stage.set_cursor_from_name(None);
+                    }
                 }
             });
         }
@@ -881,10 +891,12 @@ pub(crate) mod bubble_progressive_tests {
     fn bubble_progressive_tap_plays_a_downloading_video() {
         on_gtk_thread(|| {
             let ui = fixture("BubbleProgressiveTap");
-            // A local server that never answers keeps the download running.
-            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let port = server.local_addr().unwrap().port();
-            let file = video(&format!("https://127.0.0.1:{port}/auto.mp4"), b"not downloaded");
+            // Use the download module's explicit test-only trust root: production correctly
+            // rejects IP-literal loopback URLs as unsafe attachment addresses.
+            let bytes = vec![0; 100_000];
+            let (port, pem) = throttled_server(bytes.clone(), 1, false);
+            let previous = crate::downloads::TEST_ROOT.lock().unwrap().replace(pem);
+            let file = video(&format!("https://localhost:{port}/auto.mp4"), &bytes);
             ui.downloads.borrow_mut().start(OWNER, file.clone()).unwrap();
             let (message, content) = bubble(&ui, file.clone());
             // In the chat's own scroller, so the bubble is in the chat's viewport.
@@ -903,7 +915,7 @@ pub(crate) mod bubble_progressive_tests {
             wait(Duration::from_millis(300), || false);
             assert!(stage.cursor().is_none(), "no pointer while it plays inline");
             window.close();
-            drop(server);
+            *crate::downloads::TEST_ROOT.lock().unwrap() = previous;
         });
     }
 

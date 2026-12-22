@@ -5,7 +5,8 @@
 //! Telegram does. X posts also have a video file that the page does not mention. FxEmbed's "direct
 //! media" address (`d.fxtwitter.com/user/status/id`) answers with a redirect to that file. That
 //! service learns the post's address and the asker's IP address, so it is used only after the
-//! user turned Enhanced preview on, and whatever it answers is accepted only if it names one of
+//! user turned Enhanced preview on and explicitly allowed that source, and whatever it answers
+//! is accepted only if it names one of
 //! the platform's own media servers.
 use crate::link_previews::{Permit, public_address};
 use reqwest::{Url, header};
@@ -85,9 +86,11 @@ async fn pinned_client(host: &str, total: Duration) -> Option<reqwest::Client> {
 /// The post's video file, if `page` is an X post that has one. One request that is not followed:
 /// only the `Location` header is read.
 pub(crate) async fn direct_media(page: &Url, permit: &Permit) -> Option<Url> {
+    permit.check_url(page).ok()?;
     let endpoint = endpoint(page)?;
+    permit.check_url(&endpoint).ok()?;
     let client = pinned_client(endpoint.host_str()?, Duration::from_secs(8)).await?;
-    permit.check().ok()?;
+    permit.check_url(&endpoint).ok()?;
     let response = client
         .get(endpoint)
         .header(header::USER_AGENT, "Monogram-LinkPreview/1")
@@ -99,20 +102,45 @@ pub(crate) async fn direct_media(page: &Url, permit: &Permit) -> Option<Url> {
     if ![301, 302, 303, 307, 308].contains(&response.status().as_u16()) {
         return None;
     }
-    target(response.headers().get(header::LOCATION)?.to_str().ok()?)
+    permitted_target(response.headers().get(header::LOCATION)?.to_str().ok()?, permit)
+}
+
+fn permitted_target(location: &str, permit: &Permit) -> Option<Url> {
+    let url = target(location)?;
+    permit.check_url(&url).ok()?;
+    Some(url)
 }
 
 /// The address the player should open for `video`: follows redirects itself, so each hop is
 /// checked (HTTPS, one of the platform's own media servers, a public address), and confirms the
 /// file is there with a one-byte range request. The player then makes its own connection to the
 /// final address.
+pub(crate) async fn resolve_stream_with_sources(video: &Url, permit: &Permit) -> Option<Url> {
+    tokio::select! {
+        biased;
+        _ = permit.cancellation() => None,
+        result = resolve_stream_inner(video, Some(permit)) => result,
+    }
+}
+
+#[cfg(test)]
 pub(crate) async fn resolve_stream(video: &Url) -> Option<Url> {
+    resolve_stream_inner(video, None).await
+}
+
+async fn resolve_stream_inner(video: &Url, permit: Option<&Permit>) -> Option<Url> {
     let mut url = video.clone();
     for _ in 0..=3 {
+        if let Some(permit) = permit {
+            permit.check_url(&url).ok()?;
+        }
         if url.scheme() != "https" || !platform_media_host(url.host_str()?) {
             return None;
         }
         let client = pinned_client(url.host_str()?, Duration::from_secs(10)).await?;
+        if let Some(permit) = permit {
+            permit.check_url(&url).ok()?;
+        }
         let response = client
             .get(url.clone())
             .header(header::USER_AGENT, "Monogram-LinkPreview/1")
@@ -142,6 +170,50 @@ pub(crate) async fn resolve_stream(video: &Url) -> Option<Url> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stream_source_denials_happen_before_dns() {
+        use crate::link_preview_sources::{Action, Rules};
+        let mut rules = Rules::default();
+        rules.set("video.twimg.com", Action::Block).unwrap();
+        let policy = crate::link_previews::Privacy::new("alice", true, true);
+        let permit = policy.ticket(false).unwrap().with_sources(rules, None);
+        let video = Url::parse("https://video.twimg.com/a.mp4").unwrap();
+        assert!(resolve_stream_with_sources(&video, &permit).await.is_none());
+        let unknown = Url::parse("https://unknown.invalid/a.mp4").unwrap();
+        assert!(resolve_stream_with_sources(&unknown, &permit).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn revoked_stream_permits_cannot_resolve_allowed_media() {
+        let policy = crate::link_previews::Privacy::new("alice", true, true);
+        let permit = policy.ticket(false).unwrap()
+            .with_sources(crate::link_preview_sources::Rules::default(), None);
+        let video = Url::parse("https://video.twimg.com/a.mp4").unwrap();
+        assert!(permit.check_url(&video).is_ok());
+        policy.cancel();
+        assert!(resolve_stream_with_sources(&video, &permit).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn direct_media_requires_explicit_helper_permission() {
+        let privacy = crate::link_previews::Privacy::new("alice", true, true);
+        let permit = privacy.ticket(false).unwrap()
+            .with_sources(crate::link_preview_sources::Rules::default(), None);
+        let page = Url::parse("https://x.com/user/status/1").unwrap();
+        assert!(direct_media(&page, &permit).await.is_none());
+        assert!(permit.check_url(&endpoint(&page).unwrap()).is_err());
+    }
+
+    #[test]
+    fn direct_media_target_obeys_source_blocks() {
+        use crate::link_preview_sources::{Action, Rules};
+        let mut rules = Rules::default();
+        rules.set("twimg.com", Action::Block).unwrap();
+        let privacy = crate::link_previews::Privacy::new("alice", true, true);
+        let permit = privacy.ticket(false).unwrap().with_sources(rules, None);
+        assert!(permitted_target("https://video.twimg.com/a.mp4", &permit).is_none());
+    }
 
     #[test]
     fn hosts_match_whole_domains_only() {

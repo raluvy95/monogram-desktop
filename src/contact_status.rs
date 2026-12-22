@@ -16,7 +16,7 @@ const CLOCK_SKEW_SECONDS: i64 = 300;
 /// An idle time older than this is nonsense for a connected client.
 const MAX_IDLE_DAYS: i64 = 365;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Show {
     /// Available, or "chat".
     Available,
@@ -27,7 +27,7 @@ pub enum Show {
 }
 
 /// What one connected device of a contact said.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Detail {
     pub show: Show,
     /// When they last used the device, if the presence said (XEP-0319).

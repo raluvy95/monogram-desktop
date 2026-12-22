@@ -40,11 +40,6 @@ pub fn next_due(previous: i64, period: i64, now: i64) -> i64 {
 }
 
 impl Store {
-    pub(crate) fn init_scheduled(&self) -> rusqlite::Result<()> {
-        self.db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS scheduled_messages(id INTEGER PRIMARY KEY AUTOINCREMENT,account TEXT NOT NULL,peer TEXT NOT NULL,body TEXT NOT NULL,formatting TEXT NOT NULL DEFAULT '',due INTEGER NOT NULL,occurrence INTEGER NOT NULL,repeat INTEGER NOT NULL DEFAULT 0,attempts INTEGER NOT NULL DEFAULT 0);CREATE INDEX IF NOT EXISTS scheduled_due ON scheduled_messages(account,due);",
-        )
-    }
     pub fn schedule_message(&self, owner: &str, peer: &str, body: &str, formatting: &str, due: i64, repeat: i64) -> rusqlite::Result<i64> {
         self.db.execute(
             "INSERT INTO scheduled_messages(account,peer,body,formatting,due,occurrence,repeat) VALUES(?,?,?,?,?,?,?)",

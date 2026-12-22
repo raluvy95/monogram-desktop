@@ -754,6 +754,11 @@ impl Ui {
                 ui.progressive.play_inline(&ui, &owner, &id, &file, &image, &stage, round, silent.replace(false));
                 let inline = ui.progressive.is_inline(&id);
                 play.set_visible(!inline);
+                let downloading = ui.downloads.borrow().status(&owner, &file);
+                stage.set_cursor_from_name(
+                    crate::attachment_ui::plays_on_tap(&file, downloading.as_ref(), inline)
+                        .then_some("pointer"),
+                );
                 if !inline && shown.replace(false) {
                     button.set_visible(false);
                 }

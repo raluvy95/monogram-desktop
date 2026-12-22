@@ -27,7 +27,7 @@ use tokio_xmpp::{jid::Jid, minidom::Element};
 const REPLY: &str = "urn:xmpp:reply:0";
 const FALLBACK: &str = "urn:xmpp:fallback:0";
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct LegacyReply {
     pub id: String,
     pub to: String,

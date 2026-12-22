@@ -2,7 +2,7 @@
 use crate::{iq, text_safety};
 use tokio_xmpp::{jid::Jid, minidom::Element};
 pub const NS: &str = "vcard-temp";
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Profile {
     pub fields: Vec<(String, String)>,
 }

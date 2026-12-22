@@ -153,7 +153,7 @@ fn catches_up_across_multiple_real_archive_pages() {
         let (desktop, rx) = connect(OWNER, ui.generation.get());
         ui.session.replace(Some(desktop));
         ui.online.set(true);
-        ui.load_history(true);
+        ui.sync_history();
         let deadline = Instant::now() + Duration::from_secs(45);
         let mut pages = 0;
         while ui.history_pending.borrow().contains(PEER) {

@@ -27,7 +27,7 @@ pub struct Entry {
     pub caption: String,
     pub published: i64,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Error {
     Invalid,
     Privacy,

@@ -17,7 +17,7 @@ const MAX_URI_BYTES: usize = 512;
 const MAX_HUE_TEXT: usize = 32;
 
 /// One hat an occupant wears.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Hat {
     /// Name shown to people, already cleaned of control and direction-changing characters.
     pub title: String,

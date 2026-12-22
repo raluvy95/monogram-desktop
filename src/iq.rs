@@ -17,7 +17,7 @@ fn valid_to(to: &str) -> bool {
         .ok()
         .is_some_and(|jid| jid.to_string() == to)
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Error {
     Closed,
     Timeout,
@@ -29,7 +29,7 @@ pub enum Error {
     },
 }
 pub type Reply = Result<Option<Element>, Error>;
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Kind {
     Get,
     Set,

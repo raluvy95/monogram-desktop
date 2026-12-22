@@ -149,7 +149,7 @@ fn room_backlog(mode: Mode) {
         assert_eq!(joined.blocking_recv().unwrap().unwrap().jid, room);
         ui.session.replace(Some(desktop));
         ui.online.set(true);
-        // Let real self-presence start UI history loading. Join history alone
+        // Request sync after real self-presence. Join history alone
         // must never satisfy the test, even if the server sends delayed rows.
         let deadline = Instant::now() + Duration::from_secs(120);
         let mut pages = 0;
@@ -212,7 +212,11 @@ fn room_backlog(mode: Mode) {
                 }
                 _ => {}
             }
+            let joined = matches!(&event, BackendEvent::RoomPresence(p) if p.jid == room && p.joined);
             ui.backend_event(generation, &owner, event);
+            if joined && pages == 0 {
+                ui.sync_history();
+            }
         }
         if mode.encrypted() {
             assert_eq!(

@@ -48,13 +48,21 @@ drafts, authorization requests or transport.
   requests another server page after local history runs out. Paging preserves
   the visible message position. The complete local history remains in SQLite
   for reply jumps, search and selection.
-- On reconnect, desktop checks known chats and joined rooms one page at a time.
-  It fetches back to the last saved archive ID. On the first sync it checks
-  for gaps back to the oldest local message, or fetches one page if the chat
-  is empty. Failed pages can replay on reconnect or manual sync. Incoming
+- Connecting or opening a chat fetches its latest server page once per connection,
+  after verified self presence for rooms. It does not sweep other conversations
+  or automatically backfill older pages. Scrolling up past local history requests
+  one additional server page. **Sync History** checks
+  the selected chat back to the last saved archive ID, or the oldest local
+  message on first sync. An empty chat starts with one page. Archive search
+  can request more pages while the query is active. Incoming
   messages newer than the previous checkpoint (initially the latest local
   timestamp) count as unread outside the focused chat, without replaying
   notifications. Conversations known only to the server are not discovered.
+- Only the initial startup page skips archived edits/reactions rejected by action
+  validation, without a save-failure toast or a failed sync for that item. The
+  rejected action is not stored or applied. Database failures still fail the
+  page without advancing its checkpoint; later scrolling, manual sync, reconnects
+  and live edits retain normal error reporting.
 - Outgoing delivery receipts are requested. The visible Delivered state means
   receipt by another client, never that a person read the message. Receipt sender
   and message ID must match the stored conversation. Sending direct receipts is on by default, with an explicit opt-out
@@ -182,7 +190,7 @@ and permissions, missing identity, invalid addresses and bounded resource lists.
 The visible group also resumes after reconnect once bookmark credentials and
 nicknames have loaded, including bookmarks with autojoin disabled. A private
 native GTK fixture checks immediate Joining feedback, no premature room MAM,
-and archive loading only after verified self presence.
+and the selected room's latest-page loading only after verified self presence.
 
 
 ### Complete recipient lists after affiliation changes

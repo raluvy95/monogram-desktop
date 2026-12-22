@@ -538,10 +538,42 @@ mod tests {
         }
         // A tap on the card body does nothing: no download starts and nothing opens.
         set(false, can_be_off.then_some(false).unwrap_or(true));
-        let m = gif(1);
+        let mut m = gif(1);
+        m.attachment.as_mut().unwrap().name = format!("{}.gif", "very-long-filename-".repeat(20));
         let row = ui.attachment_content(&m);
         let file = m.attachment.clone().unwrap();
         let card = find_class(row.upcast_ref(), "download-card").expect("card row");
+        // The compact media card needs an inset and a clear lane for the timestamp.
+        // Removing the card padding must fail this even when its filename is very long.
+        let css = gtk::CssProvider::new();
+        css.load_from_path(crate::widgets::asset("style.css"));
+        gtk::style_context_add_provider_for_display(
+            &gtk::gdk::Display::default().unwrap(), &css,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+        let bubble = crate::components::MessageBubble::new(crate::components::BubbleKind::Media);
+        let meta = bx(false, 4);
+        meta.add_css_class("message-meta");
+        meta.append(&text("15:09", ""));
+        bubble.append(&crate::components::overlay_meta(&row, &meta));
+        for width in [260, 380] {
+            let height = bubble.measure(gtk::Orientation::Vertical, width).1;
+            bubble.allocate(width, height, -1, None);
+            let icon = card.first_child().unwrap();
+            let button = card.last_child().unwrap();
+            let icon_bounds = icon.compute_bounds(&bubble).unwrap();
+            let button_bounds = button.compute_bounds(&bubble).unwrap();
+            let meta_bounds = meta.compute_bounds(&bubble).unwrap();
+            assert!(
+                button_bounds.y() + button_bounds.height() <= meta_bounds.y(),
+                "download button overlaps the timestamp at width {width}: {button_bounds:?} / {meta_bounds:?}",
+            );
+            assert!(icon_bounds.x() >= 8., "attachment icon touches the bubble edge");
+            assert!(
+                button_bounds.x() + button_bounds.width() <= bubble.width() as f32 - 8.,
+                "download button touches the bubble edge",
+            );
+        }
         let mut gestures = 0;
         gestures += card.observe_controllers().into_iter().filter(|c| c.as_ref().is_ok_and(|c| c.is::<gtk::GestureClick>())).count();
         assert_eq!(gestures, 0, "the card body has no click handler of its own");

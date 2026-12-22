@@ -85,8 +85,8 @@ fn reconnect_restores_visible_room_after_bookmarks_and_then_requests_history() {
     );
     assert!(
         std::iter::from_fn(|| rx.try_recv().ok())
-            .any(|c| matches!(c,Command::History{peer:p,..} if p==peer)),
-        "confirmed room join starts archive loading"
+            .any(|c| matches!(c, Command::History { peer: p, before } if p == peer && before.is_empty())),
+        "the selected room must fetch its latest page after joining"
     );
     assert!(ui.state.borrow().current().room_joined);
     ui.backend_event(generation, owner, BackendEvent::RoomBookmarks(vec![]));

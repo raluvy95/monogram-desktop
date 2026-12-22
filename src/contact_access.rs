@@ -15,7 +15,7 @@ use tokio_xmpp::{jid::Jid, minidom::Element};
 pub const ROSTER: &str = "jabber:iq:roster";
 type Result<T> = std::result::Result<T, String>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Action {
     Request,
     Allow,
@@ -24,7 +24,7 @@ pub enum Action {
     Cancel,
     Revoke,
 }
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Item {
     pub jid: String,
     pub name: String,
@@ -60,12 +60,12 @@ impl Item {
             .build()
     }
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct RosterUpdate {
     pub items: Vec<Item>,
     pub full: bool,
 }
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct State {
     pub listed: bool,
     pub sees_their_presence: bool,

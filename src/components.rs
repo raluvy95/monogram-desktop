@@ -1000,7 +1000,7 @@ impl ForwardedBanner {
         button.add_css_class("flat");
         button.set_halign(gtk::Align::Start);
         button.set_margin_bottom(4);
-        let title = text(&format!("Forwarded from {name}"), "caption");
+        let title = text(&format!("↪ Forwarded from {name}"), "caption");
         title.set_ellipsize(gtk::pango::EllipsizeMode::End);
         title.set_max_width_chars(36);
         title.set_single_line_mode(true);
@@ -1805,10 +1805,10 @@ mod edge_cases {
         let shown = banner.child().and_downcast::<gtk::Label>().unwrap();
         assert!(shown.is_single_line_mode() && shown.max_width_chars() == 36);
         assert_eq!(shown.ellipsize(), gtk::pango::EllipsizeMode::End);
-        assert!(shown.label().starts_with("Forwarded from "));
+        assert!(shown.label().starts_with("↪ Forwarded from "));
         assert!(!shown.uses_markup());
         let blank = ForwardedBanner::new("", || {});
-        assert_eq!(blank.child().and_downcast::<gtk::Label>().unwrap().label(), "Forwarded from ");
+        assert_eq!(blank.child().and_downcast::<gtk::Label>().unwrap().label(), "↪ Forwarded from ");
         // The callback runs once per click, however many times it is pressed.
         let n = Rc::new(Cell::new(0));
         let seen = n.clone();
@@ -2115,8 +2115,9 @@ mod edge_cases {
             context.iteration(false);
         }
         for dot in &dots {
-            assert!(dot.width() >= 12 && dot.height() >= 12, "{}x{}", dot.width(), dot.height());
-            assert_eq!(dot.width(), dot.height(), "a circle, not an oval");
+            let bounds = dot.compute_bounds(&row).unwrap();
+            assert!(bounds.width() >= 12. && bounds.height() >= 12., "{}x{}", bounds.width(), bounds.height());
+            assert_eq!(bounds.width(), bounds.height(), "a circle, not an oval");
         }
         window.close();
     }
