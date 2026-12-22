@@ -7,6 +7,20 @@ in `docs/FEATURE_PARITY.md` current. A fixture is not an implemented feature.
 
 For GTK/libadwaita UI changes, follow `docs/GNOME_UI_GUIDELINES.md`.
 
+## Rust linting
+
+Before handing off Rust changes, run:
+
+```sh
+python3 tools/clippy-warning-gate.py
+```
+
+This runs Clippy for all targets and fails if the checked-in warning baseline
+grows. Do not add warnings to the baseline to bypass a new diagnostic; use
+`python3 tools/clippy-warning-gate.py --update-baseline` only after reviewing
+the warnings and confirming that any increases are intentional. The baseline
+exists while the repository's existing warnings are cleaned up incrementally.
+
 ## Pull requests after a push (required)
 
 Applies only to commits that were actually pushed, never local ones.

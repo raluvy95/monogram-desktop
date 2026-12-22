@@ -5,6 +5,5 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: clippy (optional)
-        continue-on-error: true
-        run: cargo clippy
+      - name: Clippy warning gate
+        run: python3 tools/clippy-warning-gate.py
