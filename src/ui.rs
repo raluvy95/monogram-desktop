@@ -109,6 +109,8 @@ pub struct Ui {
     pub generation: Cell<u64>,
     quitting: Cell<bool>,
     pub online: Cell<bool>,
+    tray_host_available: Rc<Cell<bool>>,
+    _tray: RefCell<Option<crate::tray::Tray>>,
     pub crypto: RefCell<crate::crypto::service::Status>,
     pub legacy_crypto: RefCell<crate::crypto::service::Status>,
     pub pq_crypto: RefCell<crate::crypto::service::Status>,
@@ -473,6 +475,8 @@ impl Ui {
             generation: Cell::new(0),
             quitting: Cell::new(false),
             online: Cell::new(false),
+            tray_host_available: Rc::new(Cell::new(false)),
+            _tray: RefCell::new(None),
             crypto: RefCell::new(Default::default()),
             legacy_crypto: RefCell::new(Default::default()),
             pq_crypto: RefCell::new(Default::default()),
@@ -805,29 +809,16 @@ impl Ui {
         ui.picker_zoom.install(&ui);
         ui.window.connect_close_request(move |_| {
             if let Some(u) = weak.upgrade() {
-                u.save_draft();
-                if !u.quitting.get()
-                    && u.store.pref("keep-running-in-background", "true") == "true"
+                if crate::tray::should_hide_on_close(
+                    u.store.pref("keep-running-in-background", "true") == "true",
+                    u.tray_host_available.get(),
+                    u.quitting.get(),
+                )
                 {
-                    u.images.borrow_mut().clear();
-                    u.avatars.borrow_mut().clear();
-                    if let Some(media) = u.active_media.borrow_mut().take() {
-                        media.close_immediate();
-                    }
-                    if u.store.pref("background-notice-shown", "false") != "true" {
-                        // Persist before presenting either notification so a crash cannot repeat it.
-                        let _ = u.store.set_pref("background-notice-shown", "true");
-                        let message = "Monogram is still running in the background. To quit it, choose Quit from the tray icon or the application menu.";
-                        u.notice(message);
-                        if let Some(app) = u.window.application() {
-                            let notification = gio::Notification::new("Monogram");
-                            notification.set_body(Some(message));
-                            app.send_notification(Some("background-running"), &notification);
-                        }
-                    }
-                    u.window.hide();
+                    u.hide_to_background();
                     return glib::Propagation::Stop;
                 }
+                u.save_draft();
                 u.stop_uploads();
                 u.images.borrow_mut().clear();
                 u.avatars.borrow_mut().clear();
@@ -841,9 +832,112 @@ impl Ui {
             }
             glib::Propagation::Proceed
         });
+        ui.install_tray();
         // Keep the already-painted startup page visible until the complete interface is ready.
         ui.window.set_content(Some(&ui.toast));
         ui
+    }
+    fn install_tray(self: &Rc<Self>) {
+        let host_available = self.tray_host_available.clone();
+        let host_ui = Rc::downgrade(self);
+        let activate_ui = Rc::downgrade(self);
+        let open_ui = Rc::downgrade(self);
+        let quit_ui = Rc::downgrade(self);
+        let context_menu_ui = Rc::downgrade(self);
+        let open_action = gio::SimpleAction::new("tray-open", None);
+        let open_action_ui = Rc::downgrade(self);
+        open_action.connect_activate(move |_, _| {
+            if let Some(ui) = open_action_ui.upgrade() {
+                ui.window.present();
+            }
+        });
+        self.window.add_action(&open_action);
+        match crate::tray::Tray::install(
+            move || {
+                if let Some(ui) = activate_ui.upgrade() {
+                    ui.toggle_tray_window();
+                }
+            },
+            move || {
+                if let Some(ui) = open_ui.upgrade() {
+                    ui.window.present();
+                }
+            },
+            move || {
+                if let Some(ui) = quit_ui.upgrade() {
+                    ui.quit();
+                }
+            },
+            move || {
+                if let Some(ui) = context_menu_ui.upgrade() {
+                    ui.show_tray_context_menu();
+                }
+            },
+            move |available| {
+                host_available.set(available);
+                if !available
+                    && let Some(ui) = host_ui.upgrade()
+                    && !ui.window.is_visible()
+                {
+                    ui.window.present();
+                }
+            },
+        ) {
+            Ok(tray) => {
+                self._tray.replace(Some(tray));
+            }
+            Err(error) => {
+                eprintln!("Monogram tray unavailable: {error}");
+            }
+        }
+    }
+    fn show_tray_context_menu(self: &Rc<Self>) {
+        self.window.present();
+        let menu = gio::Menu::new();
+        menu.append(Some("Open Monogram"), Some("win.tray-open"));
+        menu.append(Some("Quit"), Some("win.quit"));
+        let popover = gtk::PopoverMenu::from_model(Some(&menu));
+        popover.set_parent(&self.window);
+        popover.connect_closed(|popover| popover.unparent());
+        let weak = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            if weak.upgrade().is_some() && popover.parent().is_some() {
+                popover.popup();
+            }
+        });
+    }
+    fn toggle_tray_window(self: &Rc<Self>) {
+        if self.window.is_visible() {
+            self.hide_to_background();
+        } else {
+            self.window.present();
+        }
+    }
+    fn hide_to_background(self: &Rc<Self>) {
+        self.save_draft();
+        if let Some(voice) = self.voice.borrow().as_ref() {
+            voice.cancel_all(self);
+        }
+        self.images.borrow_mut().clear();
+        self.avatars.borrow_mut().clear();
+        if let Some(media) = self.active_media.borrow_mut().take() {
+            media.close_immediate();
+        }
+        if let Some(story) = self.active_story.borrow().clone() {
+            story.close();
+        }
+        if self.store.pref("background-notice-shown", "false") != "true" {
+            // Persist before presenting either notification so a crash cannot repeat it.
+            let _ = self.store.set_pref("background-notice-shown", "true");
+            let message = "Monogram is still running in the background. To quit it, choose Quit from the tray icon or the application menu.";
+            self.notice(message);
+            if let Some(app) = self.window.application() {
+                let notification = gio::Notification::new("Monogram");
+                notification.set_body(Some(message));
+                app.send_notification(Some("background-running"), &notification);
+            }
+        }
+        self.window.set_visible(false);
     }
     pub fn weak_button(self: &Rc<Self>, b: &gtk::Button, f: impl Fn(&Rc<Self>) + 'static) {
         let weak = Rc::downgrade(self);
@@ -4426,5 +4520,15 @@ mod search_result_activation_tests {
         assert!(y.is_some_and(|y| y >= top - 1. && y < top + height), "y={y:?} viewport={top}+{height}");
         ui.window.close();
         let _ = std::fs::remove_dir_all(state_home);
+    }
+}
+#[cfg(test)]
+mod tray_close_tests {
+    #[test]
+    fn background_close_hides_only_when_a_tray_host_can_reopen_the_window() {
+        assert!(crate::tray::should_hide_on_close(true, true, false));
+        assert!(!crate::tray::should_hide_on_close(true, false, false));
+        assert!(!crate::tray::should_hide_on_close(false, true, false));
+        assert!(!crate::tray::should_hide_on_close(true, true, true));
     }
 }

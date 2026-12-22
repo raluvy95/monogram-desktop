@@ -98,15 +98,13 @@ pub enum WireError {
     VersionMismatch(String),
     Protocol(String),
     Unsupported(String),
-    Transport(String),
 }
 impl fmt::Display for WireError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::VersionMismatch(message)
             | Self::Protocol(message)
-            | Self::Unsupported(message)
-            | Self::Transport(message) => f.write_str(message),
+            | Self::Unsupported(message) => f.write_str(message),
         }
     }
 }
@@ -304,12 +302,6 @@ pub enum ClientPending {
     CryptoProbe(oneshot::Sender<crypto::Result<bool>>),
     LegacyProbe(oneshot::Sender<crypto::Result<bool>>),
     PqProbe(oneshot::Sender<crypto::Result<bool>>),
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-#[serde(tag = "tool", content = "data")]
-pub enum WireTools {
-    Nothing,
 }
 
 #[derive(Serialize, Deserialize, Debug)]

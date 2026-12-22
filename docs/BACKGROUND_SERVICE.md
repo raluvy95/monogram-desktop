@@ -1,16 +1,18 @@
 # Background service, tray icon and client-server split
 
 **Status: Milestone 1 in progress; Milestone 3 partial and unverified; milestones 2, 4 and 5 not implemented.** The GTK process still owns
-the XMPP backend; closing the window ends its session and stops uploads. There is no service or
-tray icon. `src/wire.rs` now provides a versioned in-process command/reply/event adapter with
+the XMPP backend; closing the window ends its session and stops uploads. A StatusNotifierItem tray
+MVP now registers when a host is present, with Open/Quit menu actions and runtime host detection;
+native host acceptance is still unverified. `src/wire.rs` now provides a versioned in-process command/reply/event adapter with
 handshake checks, and `Session::start_with_rooms` uses it. Its protocol tests and the non-native
 transport test suite pass. This does **not** yet satisfy the full security boundary: an incoming
 protected-room invitation still serializes its room password toward the client, which currently
 stores it in the keyring. Password custody must move to the service before Milestone 1 can be
 declared complete or the adapter can be exposed on a Unix socket. The GTK client now has the
-default-on background preference, explicit Quit/Ctrl+Q, close-to-hide behavior, hide cleanup, and
-durable one-time notice code, but no-host/reopen capability and real GTK notification acceptance
-remain unverified. Secure Unix runtime directory, lock, peer authentication, and newline-delimited
+default-on background preference, explicit Quit/Ctrl+Q, close-to-hide only with a registered tray
+host, hide cleanup, and durable one-time notice code. If the host disappears while hidden, the
+window is restored; without a host, closing quits normally. Real GTK notification acceptance
+remains unverified. Secure Unix runtime directory, lock, peer authentication, and newline-delimited
 frame helpers are now tested, including primary-instance/attach behavior, but no service process
 consumes the socket yet.
 
@@ -44,9 +46,9 @@ consumes the socket yet.
 ### 3. Tray icon
 
 - A StatusNotifierItem (`org.kde.StatusNotifierItem` on the session bus; GTK 4 has no tray API of its
-  own). The icon is visible whenever the service runs, not only while the window is hidden.
-- Left click toggles the window. Menu: **Open Monogram**, connection status (read-only), **Mute
-  notifications**, **Quit**.
+  own). The current MVP publishes the icon while the application runs when a host is available.
+- Left click toggles the window. The MVP menu provides **Open Monogram** and **Quit**; connection
+  status and **Mute notifications** are not implemented yet.
 - The icon shows an unread indicator and a disconnected state, with the same meaning as the window
   header, and has an accessible name and tooltip. Muted chats do not count.
 - Where no tray host exists (stock GNOME without an AppIndicator extension), the background mode
@@ -116,7 +118,7 @@ focused automated coverage before the next begins.
    - Clean up window-bound resources on hide and add the installation-wide one-time notice.
    - Verify close, reopen, preference toggling, repeated closes, second-account behavior and service
      continuity.
-4. **Add the StatusNotifierItem.**
+4. **Add the StatusNotifierItem.** (MVP implemented; native host integration still needs acceptance.)
    - Register the SNI while the service is running, wire its actions to client show/hide, notification
      mute and service quit, and publish connection/unread state with accessible metadata.
    - Detect a registered, usable host at runtime and enforce the no-stranded-window close behavior;

@@ -318,6 +318,7 @@ pub mod unix {
                 directory: root.clone(),
             };
             let primary = PrimaryInstance::bind(paths.clone()).unwrap();
+            assert!(primary.listener().local_addr().is_ok());
             assert!(matches!(
                 PrimaryInstance::bind(paths.clone()),
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock
@@ -340,7 +341,29 @@ pub mod unix {
             };
             let primary = PrimaryInstance::bind(paths.clone()).unwrap();
             let endpoint = attach_or_bind(paths.clone()).unwrap();
-            assert!(matches!(endpoint, Endpoint::Client(_)));
+            let Endpoint::Client(stream) = endpoint else {
+                panic!("existing primary should produce a client endpoint");
+            };
+            assert!(stream.peer_addr().is_ok());
+            drop(primary);
+            assert!(!paths.socket.exists());
+            assert!(!paths.lock.exists());
+            fs::remove_dir(root).unwrap();
+        }
+
+        #[test]
+        fn attach_or_bind_starts_a_primary_when_no_socket_exists() {
+            let root = temp_dir();
+            let paths = RuntimePaths {
+                socket: root.join("service.sock"),
+                lock: root.join("service.lock"),
+                directory: root.clone(),
+            };
+            let endpoint = attach_or_bind(paths.clone()).unwrap();
+            let Endpoint::Primary(primary) = endpoint else {
+                panic!("missing service should produce a primary endpoint");
+            };
+            assert!(primary.listener().local_addr().is_ok());
             drop(primary);
             assert!(!paths.socket.exists());
             assert!(!paths.lock.exists());

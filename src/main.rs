@@ -97,6 +97,13 @@ mod preview_cache;
 mod polls;
 mod polls_ui;
 mod protocol;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Unix socket primitives are staged until the backend service is integrated"
+    )
+)]
 mod service_transport;
 mod wire;
 mod profiles;
@@ -149,6 +156,7 @@ mod smoke;
 mod spoilers;
 mod stories;
 mod stories_ui;
+mod tray;
 mod storage;
 mod transport;
 mod ui;

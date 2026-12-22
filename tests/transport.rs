@@ -59,6 +59,8 @@ mod crypto;
 mod dialogs;
 #[path = "../src/translation.rs"]
 mod translation;
+#[path = "../src/tray.rs"]
+mod tray;
 #[path = "../src/download_smoke.rs"]
 mod download_smoke;
 #[path = "../src/download_card.rs"]
