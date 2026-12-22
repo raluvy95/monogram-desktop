@@ -44,6 +44,14 @@ status of each item as it ships and keep the row in `FEATURE_PARITY.md` current.
   still works, the one-time notice names the application menu as the way to quit, and Monogram does
   not hide a window it cannot bring back: with no tray host **and** no way to reopen it from the
   shell, closing quits instead.
+- Tray availability is determined at runtime from a usable StatusNotifierItem host, not inferred
+  from the desktop name alone. Do not require users to install a shell extension or change their
+  desktop configuration to avoid being stranded with a hidden window.
+- Keep a tested desktop-environment / window-manager support matrix in this document. It must
+  distinguish environments with a tray host by default from those that need optional user-installed
+  integration, and state the actual fallback behavior for each. In particular, stock GNOME without
+  an AppIndicator host is a no-tray case; the application menu and normal close behavior remain
+  available without an extension.
 
 ### 4. Client-server architecture
 
@@ -74,15 +82,50 @@ Monogram is split into a long-lived **service** and one or more **clients**.
   unlocking a password-protected profile is only possible from a client; no message content leaves the
   service for a notification unless the user enabled previews.
 
-## Migration
+## Migration plan
 
-1. Define a serialisable client-service protocol from `Command`/`BackendEvent`; run it in-process
-   first behind a channel, so the existing tests keep working unchanged.
-2. Move the backend into `monogram-service` and connect over the socket; the GUI becomes a client.
-3. Hide-on-close, the preference and the one-time notice.
-4. Tray icon, then autostart and the Flatpak background portal.
+Deliver these milestones in order. Each milestone must leave the application usable and have
+focused automated coverage before the next begins.
 
-Each step must keep the application usable on its own.
+1. **Stabilise the client-service boundary in-process.**
+   - Define a serialisable, versioned protocol from `Command` and `BackendEvent`.
+   - Route the existing backend through the protocol over an in-process channel without changing
+     user-visible behavior.
+   - Add round-trip, version-rejection and sensitive-data-boundary tests; keep existing backend
+     tests running against this adapter.
+2. **Extract and launch the service.**
+   - Move long-lived backend ownership into `monogram-service`; keep GTK and window-only state in
+     the client.
+   - Add the authenticated per-user Unix socket, single-instance lock, startup/attach behavior,
+     disconnect handling and client retry.
+   - Verify that a second launch attaches to the running instance, another user is rejected, and
+     client loss does not stop queued work. Preserve the in-process adapter where useful for tests.
+3. **Implement background window lifecycle.**
+   - Add the default-on background preference and explicit Quit action / `Ctrl+Q`.
+   - Hide only when background mode is enabled and there is a supported way to reopen the app;
+     otherwise preserve quit-on-close.
+   - Clean up window-bound resources on hide and add the installation-wide one-time notice.
+   - Verify close, reopen, preference toggling, repeated closes, second-account behavior and service
+     continuity.
+4. **Add the StatusNotifierItem.**
+   - Register the SNI while the service is running, wire its actions to client show/hide, notification
+     mute and service quit, and publish connection/unread state with accessible metadata.
+   - Detect a registered, usable host at runtime and enforce the no-stranded-window close behavior;
+     do not use a desktop-name allowlist as a substitute for host detection.
+   - Maintain and test a support matrix across representative DE/WM combinations, including KDE
+     Plasma, XFCE, Cinnamon, and stock GNOME without extensions. Record whether each has a host by
+     default, whether optional integration is needed, and the behavior when it is absent.
+   - Verify tray actions and state updates with a test host, plus no-host fallback and reopen paths
+     on each supported environment. The feature must remain usable on environments without a host.
+5. **Add distribution background integration.**
+   - Add autostart/service activation and the Flatpak Background portal flow, including required
+     notification and SNI permissions; verify AppImage behavior as well.
+   - Confirm logout, shutdown, `SIGTERM` and update handling stop or restart the service safely,
+     without interrupting in-flight sends, uploads or key operations.
+
+Update this document's status and the `FEATURE_PARITY.md` row as each milestone is verified. Do not
+mark a milestone complete from fixtures alone; record any host or distribution acceptance still
+outstanding.
 
 ## Verification (to add as it ships)
 
